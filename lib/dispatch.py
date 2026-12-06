@@ -211,6 +211,10 @@ def add_dispatch_parser(commands):
     parser.add_argument("--writer-company")
 
 EXIT_BUDGET = 77  # distinct from 2, 75, 76 and 124 used by dispatch
+# Exit statuses af gives its own meaning (2 error/blocked, 3 owner, 4 waiting_for_ci, 5 escalate,
+# 75 waiting_for_quota, 76 blocked failover, 77 budget, 124 timeout). A worker exiting with one
+# of these is reported as 1 so it never reads as an af outcome; attempts[].exit_status keeps it.
+RESERVED_EXIT_STATUSES = frozenset({2, 3, 4, 5, 75, 76, EXIT_BUDGET, 124})
 
 def count_dispatch(worktree, flow_id, limit):
     """Count one dispatch in the flow record, or return the refusal when the budget is spent."""
@@ -258,7 +262,9 @@ def run_dispatch(args):
                      "attempts": [], **selection}, 75)
     if not selection["selected"]:
         return emit({"status": "error", "attempts": [], **selection}, 2)
-    exhausted = count_dispatch(worktree, args.flow_id, config.get("max_dispatches", 40))
+    # only writer/implementer dispatches spend max_dispatches; review roles never count
+    counted = args.role not in REVIEW_ROLES
+    exhausted = counted and count_dispatch(worktree, args.flow_id, config.get("max_dispatches", 40))
     if exhausted:
         return emit(exhausted, EXIT_BUDGET)
 
@@ -296,15 +302,14 @@ def run_dispatch(args):
             return emit(output, 124)
         if exit_status == 0: return emit(output, 0)
         if not quota_stop(exit_status, stderr, config, prompt):
-            # a worker's own 77 must not read as budget_exhausted (EXIT_BUDGET)
-            return emit(output, exit_status if exit_status and exit_status != EXIT_BUDGET else 1)
+            return emit(output, 1 if exit_status in RESERVED_EXIT_STATUSES else exit_status)
         if changed:
             output.update({"status": "blocked",
                            "message": "quota stop followed by worktree changes; refusing failover",
                            "worktree_changed": True})
             return emit(output, 76)
 
-    refund_dispatch(worktree, args.flow_id)
+    if counted: refund_dispatch(worktree, args.flow_id)
     return emit({"status": "waiting_for_quota", "role": args.role,
                  "retry_after_minutes": config.get("quota_retry_minutes", 15),
                  "attempts": attempts, "review": selection["review"],
