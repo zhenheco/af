@@ -422,6 +422,70 @@ class AutonomousLoopTests(unittest.TestCase):
         self.assertNotIn("budget_exhausted", output)
         self.assertEqual(output["attempts"][0]["exit_status"], 77)
 
+    def test_worker_exit_on_any_af_reserved_code_is_reported_as_1(self):
+        # quota_stop moved off 75 so a worker's own 75 reaches the generic failure path
+        worktree = self.create_flow(max_dispatches=20, quota_stop={"exit_statuses": [99]})
+        for code in (2, 3, 4, 5, 75, 76, 77, 124):
+            with self.subTest(code=code):
+                self.write_exe("pi", f"#!/bin/sh\nexit {code}\n")
+                result = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                                     "--role", "writer", "--prompt", "do it")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                output = json.loads(result.stdout)
+                self.assertEqual(output["attempts"][0]["exit_status"], code)
+                self.assertFalse(output["attempts"][0]["timed_out"])
+        self.write_exe("pi", "#!/bin/sh\nexit 9\n")
+        other = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                            "--role", "writer", "--prompt", "do it")
+        self.assertEqual(other.returncode, 9, other.stdout + other.stderr)
+
+    def test_review_dispatches_do_not_spend_the_writer_budget(self):
+        roles = {**self.settings["roles"],
+                 "big_review": [{"via": "pi", "provider": "x", "model": "reviewer", "company": "Reviewer Co"}]}
+        worktree = self.create_flow(max_dispatches=1, roles=roles)
+        for _ in range(3):
+            review = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                                 "--role", "big_review", "--prompt", "review it", "--writer-company", "OpenAI")
+            self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
+        self.assertEqual(self.record().get("dispatches", 0), 0)
+        writer = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                             "--role", "writer", "--prompt", "do it")
+        self.assertEqual(writer.returncode, 0, writer.stdout + writer.stderr)
+        self.assertEqual(self.record()["dispatches"], 1)
+        refused = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                              "--role", "writer", "--prompt", "do it")
+        self.assertEqual(refused.returncode, 77)
+        review = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                             "--role", "big_review", "--prompt", "review it", "--writer-company", "OpenAI")
+        self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
+        self.assertEqual(self.record()["dispatches"], 1)
+
+    def review_roles(self):
+        return {**self.settings["roles"],
+                "big_review": [{"via": "pi", "provider": "x", "model": "reviewer", "company": "Reviewer Co"}]}
+
+    def test_review_waiting_on_quota_gives_back_no_writer_dispatch(self):
+        worktree = self.create_flow(max_dispatches=5, roles=self.review_roles())
+        writer = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                             "--role", "writer", "--prompt", "do it")
+        self.assertEqual(writer.returncode, 0, writer.stdout + writer.stderr)
+        self.assertEqual(self.record()["dispatches"], 1)
+        self.write_exe("pi", "#!/bin/sh\nexit 75\n")
+        review = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                             "--role", "big_review", "--prompt", "review it", "--writer-company", "OpenAI")
+        self.assertEqual(review.returncode, 75, review.stdout + review.stderr)
+        self.assertEqual(json.loads(review.stdout)["status"], "waiting_for_quota")
+        self.assertEqual(self.record()["dispatches"], 1)
+
+    def test_review_worker_exit_124_is_reported_as_1_not_timeout(self):
+        worktree = self.create_flow(roles=self.review_roles())
+        self.write_exe("pi", "#!/bin/sh\nexit 124\n")
+        review = self.run_af("dispatch", "--worktree", worktree, "--flow-id", "loop-001",
+                             "--role", "big_review", "--prompt", "review it", "--writer-company", "OpenAI")
+        self.assertEqual(review.returncode, 1, review.stdout + review.stderr)
+        attempt = json.loads(review.stdout)["attempts"][0]
+        self.assertEqual((attempt["exit_status"], attempt["timed_out"]), (124, False))
+
     def test_gate_test_keeps_its_result_when_evidence_cannot_be_written(self):
         worktree = self.create_flow()
         self.evidence().mkdir(parents=True)

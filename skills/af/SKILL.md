@@ -237,7 +237,7 @@ Before each writer fix, run `af repair --worktree "$W" --flow-id <id> --issue <f
 
 - Exit 5 with `escalate`: dispatch an independent diagnosis agent (a different model, read-only), save its diagnosis to a file inside the flow's `evidence_dir` (from `af state status`), then call `af repair ... --escalated-by <model> --diagnosis <file>` and fix from that diagnosis.
 - Exit 5 with `blocked`: stop and report to the owner.
-- Exit 77 from `af dispatch` (`budget_exhausted`): stop and report; there is no override. A worker's own exit 77 is reported as exit 1, so 77 always means the budget.
+- Exit 77 from `af dispatch` (`budget_exhausted`): stop and report; there is no override. Only writer dispatches count toward `max_dispatches`; review dispatches never spend it. A worker's own exit on a status af reserves (2, 3, 4, 5, 75, 76, 77, 124) is reported as exit 1 (real status in `attempts[].exit_status`), so 77 always means the budget and 124 always means af's timeout.
 - Log host judgment calls with `af decision --worktree "$W" --flow-id <id> --what <text> --why <text>`. `af state status` shows `repairs`, `dispatches` and `evidence_dir` after a restart.
 
 ## 6. Decide, PR, merge, clean up

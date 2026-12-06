@@ -90,7 +90,7 @@ Unknown config fields are rejected. These are exactly the supported fields:
 | `record_retention.delete_after_days` | Age before eligible records and logs are deleted; default: `180`; `null` disables deletion. |
 | `max_repair_attempts` | Repair attempts `af repair` allows per finding before it demands an escalation; default: `3`. |
 | `max_escalations` | Escalations (independent diagnosis, then `--escalated-by`) allowed per finding before `af repair` blocks for the owner; default: `1`; `0` blocks at the first exhausted window. |
-| `max_dispatches` | Dispatches allowed per flow; `af dispatch` exits 77 once spent; a call that only waits on quota does not count; default: `40`. |
+| `max_dispatches` | Writer dispatches allowed per flow (review roles do not count); `af dispatch` exits 77 once spent; a call that only waits on quota does not count; default: `40`. |
 | `require_reflection` | Whether `gate decide` and `gate merge` block until `af reflect` has written a nonempty lesson to the flow's `lessons.md`; recorded per flow at `af state start`, so flows started before this setting existed are not blocked; default: `true`. |
 | `lessons_path` | Global lessons file `af reflect` appends to; must be absolute or start with `~` (`~` expanded, parent folders created); default: `~/.config/af/lessons.md`. |
 
