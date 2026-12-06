@@ -6,10 +6,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 
 from config import load_recorded_config
-from state import add_flow_args, read_record, state_path
+from loop import append_decision, decision_target, flow_head, has_reflection, log_decision
+from state import add_flow_args, evidence_directory, read_record, state_path
 from worktree import common_dir, git, remove_flow, repository_root
 
 SECRET_PATTERNS = [
@@ -48,14 +52,26 @@ def run_test_suite(repo, config, suite):
     command = config.get("tests", {}).get(suite)
     if not command: raise RuntimeError(f"tests.{suite} is not configured")
     timeout = float(config.get("test_timeout_minutes", 30)) * 60
+    started = time.monotonic()
     try:
         result = subprocess.run(command, cwd=repo, shell=True, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-        code, timed_out = result.returncode, False
-    except subprocess.TimeoutExpired:
-        code, timed_out = 124, True
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        code, timed_out, output = result.returncode, False, result.stdout
+    except subprocess.TimeoutExpired as exc:
+        code, timed_out, output = 124, True, exc.output or ""
+    if isinstance(output, bytes): output = output.decode(errors="replace")
     return code, {"suite": suite, "command": command, "exit_status": code,
-                  "passed": code == 0, "timed_out": timed_out}
+                  "passed": code == 0, "timed_out": timed_out}, {
+                      "duration_seconds": round(time.monotonic() - started, 3),
+                      "output_tail": output.splitlines()[-200:]}
+
+def write_test_evidence(repo, flow_id, result, run):
+    directory = evidence_directory(repo, flow_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    evidence = {"command": result["command"], "scope": result["suite"], "exit_status": result["exit_status"],
+                "timed_out": result["timed_out"], **run, "head": flow_head(repo, flow_id)}
+    (directory / f"gate-test-{stamp}.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
 
 def safe_commit_paths(repo, requested):
     root = Path(repo).resolve()
@@ -207,6 +223,9 @@ def evaluate(root, args):
         decision, reasons = "blocked", ["tests and reviews must pass"]
     elif base_off_origin(worktree, base):
         decision, reasons = "blocked", [OFF_ORIGIN]
+    # flows started before the reflection gate carry no require_reflection field and are not blocked
+    elif record.get("require_reflection", False) and not has_reflection(evidence_directory(root, args.flow_id)):
+        decision, reasons = "blocked", ["no reflection recorded: run af reflect"]
     elif owner:
         decision, reasons = "owner", ["payment paths need the owner's approval before merging"]
     elif high:
@@ -368,15 +387,26 @@ def run_gate(args):
 
     if args.gate_action == "decide":
         result, status, _ = evaluate(root, args)
+        log_decision(root, args.flow_id, "gate-decide", result["decision"], "; ".join(result["reasons"]))
         return emit(result, status)
     if args.gate_action == "merge":
-        return emit(*merge_flow(root, args))
+        target = decision_target(root, args.flow_id)  # resolve before merge_flow removes the worktree and branch
+        result, status = merge_flow(root, args)
+        append_decision(target, "gate-merge", result.get("merge", result["decision"]),
+                        "; ".join(result.get("reasons", [])))
+        return emit(result, status)
 
     try:
         record, worktree = flow_context(root, args.flow_id)
         config = load_recorded_config(record, root)
-        code, result = run_test_suite(worktree, config, args.suite)
+        code, result, run = run_test_suite(worktree, config, args.suite)
+        try:
+            write_test_evidence(root, args.flow_id, result, run)
+        except OSError as exc:
+            print(f"af: warning: test evidence not written: {exc}", file=sys.stderr)
+        reason = f"{args.suite} suite exited {code}" + (" (timed out)" if result["timed_out"] else "")
     except (RuntimeError, ValueError) as exc:
         result = {"suite": args.suite, "passed": False, "timed_out": False, "error": str(exc)}
-        code = 2
+        code, reason = 2, str(exc)
+    log_decision(root, args.flow_id, "gate-test", "pass" if result["passed"] else "fail", reason)
     return emit(result, code)

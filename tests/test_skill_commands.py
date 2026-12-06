@@ -99,6 +99,7 @@ class SkillCommandContractTests(unittest.TestCase):
             "stale_after_minutes", "skill_dirs", "auto_merge", "high_risk_paths", "owner_approval_paths",
             "tests.focused", "tests.full", "record_retention.archive_after_days",
             "record_retention.archive_dir", "record_retention.delete_after_days",
+            "max_repair_attempts", "max_escalations", "max_dispatches", "require_reflection", "lessons_path",
         }
         self.assertEqual(documented, expected)
         example = json.loads((ROOT / "af.config.example.json").read_text())

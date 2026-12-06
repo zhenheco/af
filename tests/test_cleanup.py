@@ -143,6 +143,21 @@ class CleanupCommandTests(unittest.TestCase):
         self.assertTrue(active.exists())
         self.assertTrue((self.common_dir / ".af" / "logs" / "active-with-logs" /
                          active_logs[0].name).is_file())
+
+    def test_cleanup_archives_and_deletes_flow_evidence_with_their_records(self):
+        evidence = self.common_dir / ".af" / "evidence"
+        self.write_record("archive-evidence", 40)
+        self.write_logs("archive-evidence", evidence)
+        self.write_record("delete-evidence", 181)
+        self.write_logs("delete-evidence", evidence)
+        result = self.run_af("cleanup", "--repo", self.repo, "--config", self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        key = f"project-{hashlib.sha256(str(self.common_dir.resolve()).encode()).hexdigest()[:12]}"
+        archive = self.common_dir / ".af" / "archive" / key
+        self.assertTrue((archive / "archive-evidence.evidence").is_dir())
+        self.assertFalse((evidence / "archive-evidence").exists())
+        self.assertFalse((evidence / "delete-evidence").exists())
+
     def flow_worktree(self, flow_id, status, age_days=1):
         created = self.run_af("worktree", "create", "--repo", str(self.repo), "--flow-id", flow_id)
         self.assertEqual(created.returncode, 0, created.stderr)

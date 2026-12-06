@@ -1,4 +1,4 @@
-"""Archive and delete old completed or stopped flows and their logs."""
+"""Archive and delete old completed or stopped flows, their logs, and their evidence."""
 
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -37,6 +37,7 @@ def cleanup_records(repo, config, keep=()):
     delete_days = retention.get("delete_after_days", 180)
     flows = flow_records_directory(repo)
     logs = common_dir(repo) / ".af" / "logs"
+    evidence = common_dir(repo) / ".af" / "evidence"
     archive = archive_location(repo, retention)
     moved, deleted = [], []
     sources = [(path, False) for path in sorted(flows.glob("*.json"))]
@@ -59,8 +60,10 @@ def cleanup_records(repo, config, keep=()):
             continue
 
         log_path = (archive / f"{path.stem}.logs" if archived else logs / path.stem)
+        evidence_path = (archive / f"{path.stem}.evidence" if archived else evidence / path.stem)
         if delete_days is not None and age >= timedelta(days=delete_days):
-            if log_path.is_dir(): shutil.rmtree(log_path)
+            for directory in (log_path, evidence_path):
+                if directory.is_dir(): shutil.rmtree(directory)
             path.unlink()
             deleted.append(path.stem)
             continue
@@ -74,6 +77,8 @@ def cleanup_records(repo, config, keep=()):
         saved_logs = archive / f"{path.stem}.logs"
         if log_path.exists():
             shutil.move(str(log_path), saved_logs)
+        if evidence_path.exists():
+            shutil.move(str(evidence_path), archive / f"{path.stem}.evidence")
         destination.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
         path.unlink()
         moved.append(path.stem)

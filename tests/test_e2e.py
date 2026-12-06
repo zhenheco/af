@@ -63,7 +63,7 @@ class FlowEndToEndTests(unittest.TestCase):
         value = {"roles": roles,
                  "quota_stop": {"exit_statuses": [75], "patterns": ["quota exceeded", "rate limit exceeded"]},
                  "tests": {"focused": "true", "full": "true"},
-                 "auto_merge": True, "high_risk_paths": [], **extra}
+                 "require_reflection": False, "auto_merge": True, "high_risk_paths": [], **extra}
         self.config.write_text(json.dumps(value))
 
     def run_af(self, *args, env=None):

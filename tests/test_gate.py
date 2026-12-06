@@ -47,7 +47,7 @@ class GateCommandTests(unittest.TestCase):
         self.config = self.base / "af.config.json"
         self.config.write_text(json.dumps({"tests": {
             "focused": "fake-test focused", "full": "fake-test full"
-        }, "auto_merge": True, "high_risk_paths": []}))
+        }, "require_reflection": False, "auto_merge": True, "high_risk_paths": []}))
 
     def fake_gitleaks(self, exit_code=0):
         path = self.bin / "gitleaks"
@@ -79,7 +79,7 @@ class GateCommandTests(unittest.TestCase):
 
     def test_commit_fails_closed_when_recorded_config_changes(self):
         worktree = self.create_flow("gate-config-change")
-        self.config.write_text(json.dumps({"auto_merge": True, "high_risk_paths": []}))
+        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": []}))
         (worktree / "change.txt").write_text("change\n")
         committed = self.run_af("gate", "commit", "--repo", worktree, "--flow-id", "gate-config-change",
                                 "--message", "change", "--paths", "change.txt")
@@ -230,7 +230,7 @@ class GateCommandTests(unittest.TestCase):
         for suffix, baseline, local, expected_decision, expected_paths in cases:
             with self.subTest(suffix=suffix):
                 global_config.write_text(json.dumps({"high_risk_paths": baseline}))
-                self.config.write_text(json.dumps({"auto_merge": True, "high_risk_paths": local}))
+                self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": local}))
                 flow_id = f"gate-global-negation-{suffix}"
                 worktree = self.create_flow(flow_id)
                 path = worktree / "scripts" / "ci-local.sh"
@@ -252,7 +252,7 @@ class GateCommandTests(unittest.TestCase):
         global_config.write_text(json.dumps({"high_risk_paths": ["secrets/"]}))
         self.config.write_text(json.dumps({
             "tests": {"focused": "fake-test focused", "full": "fake-test full"},
-            "auto_merge": True, "high_risk_paths": ["!secrets/", "secrets/"]}))
+            "require_reflection": False, "auto_merge": True, "high_risk_paths": ["!secrets/", "secrets/"]}))
         worktree = self.create_flow("gate-reinclude")
         (worktree / "secrets").mkdir()
         (worktree / "secrets" / "x").write_text("fixture\n")
@@ -272,7 +272,7 @@ class GateCommandTests(unittest.TestCase):
         template = self.base / "git-template"
         template.mkdir()
         (self.home / ".gitconfig").write_text(f"[init]\n\ttemplateDir = {template}\n")
-        self.config.write_text(json.dumps({"auto_merge": True, "high_risk_paths": ["config/secrets"]}))
+        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": ["config/secrets"]}))
         worktree = self.create_flow("gate-template")
         (worktree / "config" / "secrets").mkdir(parents=True)
         (worktree / "config" / "secrets" / "token.json").write_text("fixture\n")
@@ -289,7 +289,7 @@ class GateCommandTests(unittest.TestCase):
         self.assertEqual(decision["high_risk_paths"], ["config/secrets/token.json"])
 
     def test_high_risk_paths_remain_visible_after_host_commit(self):
-        self.config.write_text(json.dumps({"auto_merge": True, "high_risk_paths": ["payments/**"]}))
+        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": ["payments/**"]}))
         worktree = self.create_flow("gate-risk")
         (worktree / "payments").mkdir()
         (worktree / "payments" / "api.py").write_text("value = 1\n")
@@ -337,7 +337,7 @@ class GateCommandTests(unittest.TestCase):
 
     def write_gate_config(self, **extra):
         self.config.write_text(json.dumps({"tests": {"focused": "fake-test focused", "full": "fake-test full"},
-                                           "auto_merge": True, "high_risk_paths": [], **extra}))
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": [], **extra}))
 
     def test_payment_diff_needs_the_owner_and_exits_three(self):
         self.write_gate_config(owner_approval_paths=["payments/", "*stripe*"])
@@ -754,6 +754,17 @@ class GateCommandTests(unittest.TestCase):
         done = self.run_af("state", "complete", "--repo", self.repo, "--flow-id", "gate-merge-clean")
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_merge_logs_a_merged_row_after_the_worktree_is_removed(self):
+        worktree, tip = self.merge_flow("gate-merge-log")
+        self.merged_proof(tip)
+        result, report = self.gate_merge(worktree, "gate-merge-log")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), result.stderr)
+        self.assertFalse(worktree.exists())
+        common = Path(git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        rows = (common / ".af" / "evidence" / "gate-merge-log" / "decisions.tsv").read_text().splitlines()
+        self.assertEqual(rows[-1].split("\t")[1:3], ["gate-merge", "merged"])
+        self.assertEqual(rows[-1].split("\t")[4], tip)
+
     def test_merge_keeps_the_worktree_and_still_succeeds_when_cleanup_is_refused(self):
         worktree, tip = self.merge_flow("gate-merge-keep")
         # No merge proof: the fake gh reports the PR still OPEN when removal asks.
@@ -826,7 +837,7 @@ class GateCommandTests(unittest.TestCase):
         self.assertEqual(json.loads(merged.stdout)["decision"], "merge")
 
     def test_decide_with_flow_id_reads_committed_changes_from_flow_branch(self):
-        self.config.write_text(json.dumps({"auto_merge": True, "high_risk_paths": ["src/auth"]}))
+        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": ["src/auth"]}))
         worktree = self.create_flow("gate-flow-head")
         status = self.run_af("state", "status", "--repo", str(self.repo), "--flow-id", "gate-flow-head")
         self.assertEqual(json.loads(status.stdout)["worktree_path"], str(worktree))
@@ -846,7 +857,7 @@ class GateCommandTests(unittest.TestCase):
     def test_high_risk_paths_follow_git_check_ignore_for_slash_patterns(self):
         patterns = ["src/auth", "src/auth/", "db/*", "config/secrets", "a/**/b",
                     "**/secrets", "/db/*.sql", "ignored/"]
-        self.config.write_text(json.dumps({"auto_merge": True, "high_risk_paths": patterns}))
+        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": patterns}))
         worktree = self.create_flow("gate-patterns")
         paths = ["src/auth/token.py", "db/migrations/1.sql", "config/secrets/client.json",
                  "a/x/b/file.txt", "nested/secrets/key.txt", "db/direct.sql", "nested/db/direct.sql",
@@ -1049,7 +1060,7 @@ class GateCommandTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(git(worktree, "status", "--porcelain"), "?? review.txt")
 
-        self.config.write_text(json.dumps({"auto_merge": False, "high_risk_paths": []}))
+        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": False, "high_risk_paths": []}))
         worktree = self.create_flow("gate-auto-merge")
         decision = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "gate-auto-merge",
                                "--tests", "pass", "--reviews", "pass")
