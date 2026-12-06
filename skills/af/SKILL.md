@@ -231,7 +231,18 @@ Before the gate decision, review any final repair diff (MEDIUM: one `medium_revi
 
 Done when the required reviews of the latest round (two for HIGH, one for MEDIUM, none for LOW) return no blocking findings and the round log shows every finding closed.
 
+### Repair caps
+
+Before each writer fix, run `af repair --worktree "$W" --flow-id <id> --issue <finding-key>` once per finding.
+
+- Exit 5 with `escalate`: dispatch an independent diagnosis agent (a different model, read-only), save its diagnosis to a file inside the flow's `evidence_dir` (from `af state status`), then call `af repair ... --escalated-by <model> --diagnosis <file>` and fix from that diagnosis.
+- Exit 5 with `blocked`: stop and report to the owner.
+- Exit 77 from `af dispatch` (`budget_exhausted`): stop and report; there is no override. A worker's own exit 77 is reported as exit 1, so 77 always means the budget.
+- Log host judgment calls with `af decision --worktree "$W" --flow-id <id> --what <text> --why <text>`. `af state status` shows `repairs`, `dispatches` and `evidence_dir` after a restart.
+
 ## 6. Decide, PR, merge, clean up
+
+Before the decision, run `af reflect --worktree "$W" --flow-id <id> --lesson <text> [--proposal <text>]`; without it `gate decide` is `blocked` (`no reflection recorded: run af reflect`).
 
 The full suite must pass on the HEAD you decide on. A passing full-suite run on that same HEAD (for example the last high-risk round's committed SHA in `$S/rounds.md`) is reused; run it again only when HEAD differs from that SHA:
 

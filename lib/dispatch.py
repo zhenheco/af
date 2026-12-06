@@ -15,7 +15,7 @@ import tempfile
 
 from config import load_recorded_config
 from selection import REVIEW_ROLES, choose
-from state import read_record, state_path
+from state import locked, now, read_record, state_path, write_record
 from worktree import common_dir, git, validate_flow_id
 
 WRITER_ROLE = ("ROLE: You are the WRITER, started non-interactively for this worktree. Implement directly here; "
@@ -210,6 +210,29 @@ def add_dispatch_parser(commands):
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--writer-company")
 
+EXIT_BUDGET = 77  # distinct from 2, 75, 76 and 124 used by dispatch
+
+def count_dispatch(worktree, flow_id, limit):
+    """Count one dispatch in the flow record, or return the refusal when the budget is spent."""
+    path = state_path(worktree, flow_id)
+    with locked(path):
+        record = read_record(path)
+        used = record.get("dispatches", 0)
+        if used >= limit:
+            return {"budget_exhausted": True, "flow_id": flow_id, "dispatches": used, "max_dispatches": limit,
+                    "reason": "the flow used its dispatch budget: stop and report to the owner"}
+        record.update({"dispatches": used + 1, "updated_at": now()})
+        write_record(path, record)
+    return None
+
+def refund_dispatch(worktree, flow_id):
+    """Give back the dispatch counted for a call that only waited on quota and launched no work."""
+    path = state_path(worktree, flow_id)
+    with locked(path):
+        record = read_record(path)
+        record.update({"dispatches": max(record.get("dispatches", 0) - 1, 0), "updated_at": now()})
+        write_record(path, record)
+
 def run_dispatch(args):
     if args.config is not None:
         raise RuntimeError("dispatch does not accept --config; it uses the config recorded by `af state start` for this flow")
@@ -235,6 +258,9 @@ def run_dispatch(args):
                      "attempts": [], **selection}, 75)
     if not selection["selected"]:
         return emit({"status": "error", "attempts": [], **selection}, 2)
+    exhausted = count_dispatch(worktree, args.flow_id, config.get("max_dispatches", 40))
+    if exhausted:
+        return emit(exhausted, EXIT_BUDGET)
 
     prompt = worker_prompt(args.role, config, args.prompt)
     candidates = list(selection["candidates"])
@@ -270,13 +296,15 @@ def run_dispatch(args):
             return emit(output, 124)
         if exit_status == 0: return emit(output, 0)
         if not quota_stop(exit_status, stderr, config, prompt):
-            return emit(output, exit_status or 1)
+            # a worker's own 77 must not read as budget_exhausted (EXIT_BUDGET)
+            return emit(output, exit_status if exit_status and exit_status != EXIT_BUDGET else 1)
         if changed:
             output.update({"status": "blocked",
                            "message": "quota stop followed by worktree changes; refusing failover",
                            "worktree_changed": True})
             return emit(output, 76)
 
+    refund_dispatch(worktree, args.flow_id)
     return emit({"status": "waiting_for_quota", "role": args.role,
                  "retry_after_minutes": config.get("quota_retry_minutes", 15),
                  "attempts": attempts, "review": selection["review"],

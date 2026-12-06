@@ -11,7 +11,8 @@ import subprocess
 
 FIELDS = {"roles", "quota_stop", "quota_ceiling_percent", "quota_retry_minutes",
           "worker_timeout_minutes", "test_timeout_minutes", "stale_after_minutes",
-          "skill_dirs", "auto_merge", "high_risk_paths", "owner_approval_paths", "tests", "record_retention"}
+          "skill_dirs", "auto_merge", "high_risk_paths", "owner_approval_paths", "tests", "record_retention",
+          "max_repair_attempts", "max_escalations", "max_dispatches", "require_reflection", "lessons_path"}
 
 # Global lists of gitignore-style globs that every project config inherits.
 PATH_BASELINES = ("high_risk_paths", "owner_approval_paths")
@@ -248,13 +249,21 @@ def validate_config(config):
     for field in ("skill_dirs", *PATH_BASELINES):
         if field in config:
             require_strings(config[field], field)
-    if "auto_merge" in config and not isinstance(config["auto_merge"], bool):
-        raise ValueError("auto_merge must be a boolean")
+    for field in ("auto_merge", "require_reflection"):
+        if field in config and not isinstance(config[field], bool):
+            raise ValueError(f"{field} must be a boolean")
+    if "lessons_path" in config and (not isinstance(config["lessons_path"], str) or not config["lessons_path"]):
+        raise ValueError("lessons_path must be a nonempty path string")
+    if "lessons_path" in config and not Path(config["lessons_path"]).expanduser().is_absolute():
+        raise ValueError("lessons_path must be absolute (or start with ~)")
 
     for field in ("worker_timeout_minutes", "test_timeout_minutes"):
         require_number(config.get(field), field, 0)
     for field in ("stale_after_minutes", "quota_retry_minutes"):
         require_number(config.get(field), field, 0, integer=True)
+    for field in ("max_repair_attempts", "max_dispatches"):
+        require_number(config.get(field), field, 0, integer=True)
+    require_number(config.get("max_escalations"), "max_escalations", -1, integer=True)
 
     if "quota_ceiling_percent" in config:
         ceiling = config["quota_ceiling_percent"]

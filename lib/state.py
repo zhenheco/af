@@ -6,12 +6,17 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 
 from config import config_digest, load_config, load_recorded_config
 from worktree import common_dir, git_output, repository_root, reused_from, validate_flow_id
 
 def flow_records_directory(repo):
     return common_dir(repo) / ".af" / "flows"
+
+def evidence_directory(repo, flow_id):
+    validate_flow_id(flow_id)
+    return common_dir(repo) / ".af" / "evidence" / flow_id
 
 def state_path(repo, flow_id):
     validate_flow_id(flow_id)
@@ -79,6 +84,9 @@ def start_flow(args):
     with locked(path):
         if path.exists():
             raise RuntimeError(f"flow already exists: {args.flow_id}")
+        stale_evidence = evidence_directory(root, args.flow_id)  # a reused flow id must not inherit old lessons or decisions
+        if stale_evidence.is_symlink(): stale_evidence.unlink()  # never follow a link out of the evidence tree
+        elif stale_evidence.is_dir(): shutil.rmtree(stale_evidence)
         base = git_output(args.repo, "rev-parse", "--verify", f"{args.base_sha}^{{commit}}")
         timestamp = now()
         original = reused_from(root, f"af/{args.flow_id}")
@@ -86,6 +94,7 @@ def start_flow(args):
                 "config_sha256": config_digest(config),
                 "worktree_path": str(root), "updated_at": timestamp,
                 "status": "active", "current_step": 0,
+                "require_reflection": config.get("require_reflection", True),
                 "steps": [step_record(name) for name in args.chain]}
         if original is not None:
             data.update({"reused": True, "original_branch": original or None})
@@ -150,7 +159,13 @@ def complete(args):
     emit({"flow_id": args.flow_id, "status": data["status"], "step": step})
 
 def status(args):
-    emit(read_record(state_path(args.repo, args.flow_id)))
+    data = read_record(state_path(args.repo, args.flow_id))
+    try:
+        limit = load_recorded_config(data, args.repo).get("max_dispatches", 40)
+    except (OSError, RuntimeError, ValueError):
+        limit = None
+    emit({**data, "repairs": data.get("repairs", {}), "dispatches": data.get("dispatches", 0),
+          "max_dispatches": limit, "evidence_dir": str(evidence_directory(args.repo, args.flow_id))})
 
 def stop(args):
     with edit_flow(args.repo, args.flow_id) as (_, data):

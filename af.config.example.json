@@ -41,5 +41,10 @@
     "archive_after_days": 30,
     "archive_dir": null,
     "delete_after_days": 180
-  }
+  },
+  "max_repair_attempts": 3,
+  "max_escalations": 1,
+  "max_dispatches": 40,
+  "require_reflection": true,
+  "lessons_path": "~/.config/af/lessons.md"
 }
