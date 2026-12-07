@@ -8,7 +8,7 @@ import shutil
 
 from config import load_config
 from state import edit_flow, flow_records_directory, now
-from worktree import (common_dir, flow_path, git, git_output, merged_branch_pull_request, merged_pull_request,
+from worktree import (common_dir, flow_path, git, git_output, local_squash_proven, merged_branch_pull_request, merged_pull_request,
                       primary_checkout, remove_flow, reused_from, validate_flow_id)
 
 def record_age(record, now):
@@ -180,7 +180,8 @@ def cleanup_worktrees(repo):
         if status == "active":
             # Ancestry proves nothing for a live flow (a fresh branch sits at its base): require a MERGED PR at the tip.
             tip = git(repo, "rev-parse", f"refs/heads/af/{path.stem}", check=False).stdout.strip()
-            if not tip or not merged_pull_request(repo, f"af/{path.stem}", tip):
+            squashed = local_squash_proven(repo, path.stem, record, tip)  # af gate merge without a remote
+            if not tip or not (squashed or merged_pull_request(repo, f"af/{path.stem}", tip)):
                 continue
             # Same worktree and clean rule as remove_flow, decided under the record lock after the proof.
             blocker = close_active_flow(repo, path.stem, tip)
