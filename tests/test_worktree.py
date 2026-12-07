@@ -85,24 +85,98 @@ class WorktreeCommandTests(unittest.TestCase):
         self.assertFalse(worktree.exists())
         self.assertEqual(git(self.repo, "branch", "--list", f"af/{flow_id}"), "")
 
-    def test_remove_ignores_gitignored_files_after_flow_branch_is_merged(self):
-        flow_id = "ignored-build"
-        created = self.run_af("worktree", "create", "--repo", str(self.repo),
-                              "--flow-id", flow_id)
+    def merged_flow(self, flow_id, ignore=""):
+        created = self.run_af("worktree", "create", "--repo", str(self.repo), "--flow-id", flow_id)
         worktree = Path(json.loads(created.stdout)["path"])
-        (worktree / ".gitignore").write_text("ignored-output/\n")
-        git(worktree, "add", ".gitignore")
-        git(worktree, "commit", "-qm", "ignore generated output")
+        if ignore:
+            (worktree / ".gitignore").write_text(ignore)
+            git(worktree, "add", ".gitignore")
+            git(worktree, "commit", "-qm", "ignore local files")
+            git(self.repo, "merge", "--ff-only", f"af/{flow_id}")
+        return worktree
+
+    def assert_kept(self, removed, worktree, flow_id, reason):
+        self.assertNotEqual(removed.returncode, 0)
+        self.assertIn(reason, removed.stderr)
+        self.assertTrue(worktree.is_dir())
+        self.assertEqual(git(self.repo, "branch", "--list", "--format=%(refname:short)", f"af/{flow_id}"),
+                         f"af/{flow_id}")
+        self.assertIn(str(worktree), git(self.repo, "worktree", "list"))
+
+    def merged_flow_with_submodule(self, flow_id, name=".env"):
+        sub = self.base / f"{flow_id}-sub-origin"
+        sub.mkdir()
+        git(sub, "init", "-q")
+        git(sub, "-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "s")
+        worktree = self.merged_flow(flow_id)
+        git(worktree, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub")
+        git(worktree, "commit", "-qm", "add submodule")
         git(self.repo, "merge", "--ff-only", f"af/{flow_id}")
-        output = worktree / "ignored-output" / "bundle.js"
-        output.parent.mkdir()
-        output.write_text("generated\n")
+        exclude = Path(git(worktree / "sub", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(".env\n")
+        (worktree / "sub" / name).write_text("SECRET=1\n")
+        return worktree
 
-        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", flow_id)
+    def assert_submodule_env_kept(self, *extra):
+        worktree = self.merged_flow_with_submodule("sub-env")
+        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", "sub-env", *extra)
+        self.assert_kept(removed, worktree, "sub-env", "has ignored files (e.g. .env); remove manually: sub/.env")
+        self.assertEqual((worktree / "sub" / ".env").read_text(), "SECRET=1\n")
 
+    def test_remove_force_keeps_a_worktree_with_untracked_files_in_a_submodule(self):
+        worktree = self.merged_flow_with_submodule("sub-notes", "notes.txt")
+        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", "sub-notes", "--force")
+        self.assert_kept(removed, worktree, "sub-notes", "remove manually: sub/notes.txt")
+        self.assertEqual((worktree / "sub" / "notes.txt").read_text(), "SECRET=1\n")
+
+    def test_remove_keeps_a_worktree_with_ignored_files_in_a_submodule(self):
+        self.assert_submodule_env_kept()
+
+    def test_remove_force_keeps_a_worktree_with_ignored_files_in_a_submodule(self):
+        self.assert_submodule_env_kept("--force")
+
+    def test_remove_keeps_a_worktree_with_ignored_files(self):
+        worktree = self.merged_flow("keep-env", ".env\nignored-output/\n")
+        (worktree / ".env").write_bytes(b"SECRET=1\r\n")
+        (worktree / "ignored-output").mkdir()
+        (worktree / "ignored-output" / "bundle.js").write_text("generated\n")
+        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", "keep-env")
+        self.assert_kept(removed, worktree, "keep-env", "has ignored files (e.g. .env); remove manually")
+        self.assertIn(".env", removed.stderr.split("remove manually", 1)[1])
+        self.assertEqual((worktree / ".env").read_bytes(), b"SECRET=1\r\n")
+
+    def test_remove_deletes_a_clean_merged_worktree(self):
+        worktree = self.merged_flow("clean-flow")
+        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", "clean-flow")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertNotIn("ignored_backup", json.loads(removed.stdout))
+        self.assertFalse(worktree.exists())
+        self.assertEqual(git(self.repo, "branch", "--list", "af/clean-flow"), "")
+
+    def test_remove_deletes_a_clean_worktree_when_untracked_files_are_hidden_by_config(self):
+        git(self.repo, "config", "status.showUntrackedFiles", "no")  # makes a bare --ignored=matching exit 128
+        worktree = self.merged_flow("hidden-untracked")
+        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", "hidden-untracked")
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertFalse(worktree.exists())
-        self.assertEqual(git(self.repo, "branch", "--list", f"af/{flow_id}"), "")
+
+    def test_remove_keeps_a_locked_worktree(self):
+        worktree = self.merged_flow("locked-flow")
+        git(self.repo, "worktree", "lock", str(worktree))
+        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", "locked-flow")
+        self.assert_kept(removed, worktree, "locked-flow", "locked")
+
+    def test_remove_keeps_the_worktree_when_ignored_file_detection_fails(self):
+        worktree = self.merged_flow("detect-fails")
+        real_git = shutil.which("git")
+        (self.bin / "git").write_text("#!/bin/sh\n"
+                                      'case "$*" in *--ignored=matching*) echo "status broke" >&2; exit 1;; esac\n'
+                                      f'exec "{real_git}" "$@"\n')
+        (self.bin / "git").chmod(0o755)
+        removed = self.run_af("worktree", "remove", "--repo", str(self.repo), "--flow-id", "detect-fails")
+        (self.bin / "git").unlink()
+        self.assert_kept(removed, worktree, "detect-fails", "status broke")
 
     def test_remove_refuses_tracked_changes_and_untracked_nonignored_files(self):
         flow_id = "dirty-flow"
@@ -413,6 +487,23 @@ class WorktreeCommandTests(unittest.TestCase):
         self.assertIn(str(app.resolve()), git(self.repo, "worktree", "list"))
         self.assertEqual(git(app, "branch", "--show-current"), "claude/app")
         self.assertEqual(git(self.repo, "branch", "--list", "af/reuse-done"), "")
+
+    def test_remove_reused_flow_never_overwrites_an_ignored_file_on_restore(self):
+        app = self.app_worktree()
+        self.commit_in(app, ".env")  # the session branch tracks .env; the flow ignores its own local copy
+        self.assertEqual(self.reuse(app, "reuse-env").returncode, 0)
+        (app / ".gitignore").write_text(".env\n")
+        git(app, "rm", "-q", "--cached", ".env")
+        git(app, "add", ".gitignore")
+        git(app, "commit", "-qm", "ignore .env")
+        head = git(app, "rev-parse", "HEAD")
+        (app / ".env").write_text("local secret\n")
+        self.squash_merge("reuse-env")
+        self.gh_reports("MERGED", head)
+        removed = self.remove("reuse-env")
+        self.assertNotEqual(removed.returncode, 0)
+        self.assertEqual((app / ".env").read_text(), "local secret\n")
+        self.assertEqual(git(app, "branch", "--show-current"), "af/reuse-env")
 
     def set_origin_head(self, name="trunk"):
         git(self.repo, "remote", "add", "origin", "https://example.invalid/project.git")

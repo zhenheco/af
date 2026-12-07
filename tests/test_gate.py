@@ -488,6 +488,17 @@ class GateCommandTests(unittest.TestCase):
         git(self.repo, "remote", "remove", "gh-fixture")
         return worktree, git(worktree, "rev-parse", f"refs/heads/af/{flow_id}")
 
+    def test_merge_cleanup_keeps_a_worktree_with_ignored_files(self):
+        worktree, _ = self.local_flow("gate-keep-env")
+        with open(self.repo / ".git" / "info" / "exclude", "a") as exclude: exclude.write(".env\n")
+        (worktree / ".env").write_text("SECRET=1\n")
+
+        result, report = self.gate_merge(worktree, "gate-keep-env")
+
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), result.stderr)
+        self.assertIn("has ignored files (e.g. .env); remove manually", report["cleanup"]["kept"])
+        self.assertEqual((worktree / ".env").read_text(), "SECRET=1\n")
+
     def test_merge_without_a_remote_squashes_locally_and_cleans_up(self):
         base = git(self.repo, "rev-parse", "HEAD")
         branch = git(self.repo, "branch", "--show-current")
