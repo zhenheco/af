@@ -296,6 +296,19 @@ class CleanupCommandTests(unittest.TestCase):
         self.assertEqual(report["worktrees"]["removed"], ["from-inside"])
         self.assertFalse(worktree.exists())
 
+    def test_worktrees_flag_skips_a_flow_with_ignored_files_on_every_run(self):
+        self.fake_merged_gh("af/expired-env")
+        worktree = self.flow_worktree("expired-env", "complete", age_days=200)
+        with open(self.common_dir / "info" / "exclude", "a") as exclude: exclude.write(".env\n")
+        (worktree / ".env").write_text("SECRET=1\n")
+        for _ in range(2):
+            report = self.cleanup_worktrees()
+            self.assertEqual(report["worktrees"]["removed"], [])
+            [skipped] = [item for item in report["worktrees"]["skipped"] if item["flow_id"] == "expired-env"]
+            self.assertIn("has ignored files (e.g. .env); remove manually", skipped["reason"])
+            self.assertEqual((worktree / ".env").read_text(), "SECRET=1\n")
+        self.assertIn(str(worktree), git(self.repo, "worktree", "list"))
+
     def test_worktrees_flag_keeps_skipped_records_past_the_archive_threshold(self):
         self.fake_merged_gh()
         self.flow_worktree("open-archive", "complete", age_days=40)
@@ -321,6 +334,32 @@ class CleanupCommandTests(unittest.TestCase):
         record = self.record_status("merged-active")
         self.assertEqual(record["status"], "complete")
         self.assertIn("closed_by_cleanup_at", record)
+
+    def test_worktrees_flag_skips_a_flow_whose_status_fails_and_cleans_the_next(self):
+        self.fake_merged_gh("af/a-corrupt", "af/b-fine")
+        corrupt = self.flow_worktree("a-corrupt", "active")
+        fine = self.flow_worktree("b-fine", "active")
+        Path(git(corrupt, "rev-parse", "--path-format=absolute", "--git-path", "index")).write_bytes(b"garbage")
+        report = self.cleanup_worktrees()["worktrees"]
+        self.assertEqual([item["flow_id"] for item in report["skipped"]], ["a-corrupt"])
+        self.assertEqual(report["removed"], ["b-fine"])
+        self.assertTrue(corrupt.is_dir())
+        self.assertFalse(fine.exists())
+
+    def test_worktrees_flag_skips_a_flow_with_a_non_utf8_path_and_cleans_the_next(self):
+        self.fake_merged_gh("af/a-active", "af/b-complete", "af/c-fine")
+        bad = [self.flow_worktree("a-active", "active"), self.flow_worktree("b-complete", "complete")]
+        fine = self.flow_worktree("c-fine", "active")
+        for worktree in bad:  # an index entry whose name is not UTF-8 (macOS refuses such file names on disk)
+            blob = subprocess.run(["git", "-C", str(worktree), "hash-object", "-w", "--stdin"], input=b"x",
+                                  stdout=subprocess.PIPE, check=True).stdout.strip()
+            subprocess.run([b"git", b"-C", os.fsencode(worktree), b"update-index", b"--add", b"--cacheinfo",
+                            b"100644," + blob + b",bad\xff.txt"], check=True)
+        report = self.cleanup_worktrees()["worktrees"]
+        self.assertEqual(sorted(item["flow_id"] for item in report["skipped"]), ["a-active", "b-complete"])
+        self.assertEqual(report["removed"], ["c-fine"])
+        self.assertTrue(all(worktree.is_dir() for worktree in bad))
+        self.assertFalse(fine.exists())
 
     def test_worktrees_flag_skips_a_merged_active_flow_whose_worktree_is_detached(self):
         self.fake_merged_gh("af/merged-detached")

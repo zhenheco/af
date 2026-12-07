@@ -173,6 +173,26 @@ def local_squash_proven(repo, flow_id, record, tip):
     return bool(tip and base and squash.get("tip") == tip and squash.get("commit")
                 and git(repo, "merge-base", "--is-ancestor", squash["commit"], base, check=False).returncode == 0)
 
+def git_bytes(cwd, *args):
+    result = subprocess.run(["git", "-C", str(cwd), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError("cannot check worktree files: "
+                           + (result.stderr.decode(errors="replace").strip() or f"git {args[0]} failed"))
+    return result.stdout
+
+def has_ignored(target):
+    """Up to 3 paths git worktree remove would delete: ignored ones, plus any change inside an initialized submodule
+    (--force skips git's submodule protection)."""
+    # The parent's status never lists files inside a submodule, so each one is asked on its own.
+    listed = git_bytes(target, "submodule", "foreach", "--quiet", "--recursive", 'printf "%s\\0" "$displaypath"')
+    found = []
+    for prefix in [b""] + [path + b"/" for path in listed.split(b"\0") if path]:
+        status = git_bytes(target / prefix.decode(errors="surrogateescape"), "status", "--porcelain=v1", "-z", "--ignored=matching",
+                           "--untracked-files=all")  # explicit: status.showUntrackedFiles=no makes --ignored fail
+        found += [(prefix + entry[3:]).decode(errors="replace") for entry in status.split(b"\0")
+                  if entry.startswith(b"!! ") or (prefix and entry)]
+    return found[:3]
+
 def remove_flow(repo_arg, flow_id, force=False, merged_tip=None):
     validate_flow_id(flow_id)
     repo = primary_checkout(repo_arg)
@@ -196,7 +216,7 @@ def remove_flow(repo_arg, flow_id, force=False, merged_tip=None):
     if not entry or entry.get("branch") != f"refs/heads/{branch}":
         raise RuntimeError(f"flow worktree not found on {branch}: {target}")
 
-    dirty = git(target, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+    dirty = git_bytes(target, "status", "--porcelain=v1", "-z", "--untracked-files=all")  # bytes: names may not be UTF-8
     if dirty and (not force or original is not None):
         # A reused worktree belongs to the session, so even --force never discards its changes.
         raise RuntimeError("refusing to remove a flow worktree with tracked changes or untracked non-ignored files; review it"
@@ -214,9 +234,13 @@ def remove_flow(repo_arg, flow_id, force=False, merged_tip=None):
                            "use --force after reviewing it")
 
     if original is None:
+        ignored = has_ignored(target)
+        if ignored:
+            raise RuntimeError(f"has ignored files (e.g. .env); remove manually: {', '.join(ignored)}")
         git(repo, "worktree", "remove", *(["--force"] if force else []), str(target))
     else:
-        git(target, "switch", "-q", *([original] if original else ["--detach", tip]))
+        # Never let the restored branch overwrite an ignored file such as .env; git refuses and the worktree stays.
+        git(target, "switch", "-q", "--no-overwrite-ignore", *([original] if original else ["--detach", tip]))
     # Compare-and-delete: fails if the ref moved, so a tip advanced after the proof is never lost.
     if git(repo, "update-ref", "-d", f"refs/heads/{branch}", tip, check=False).returncode:
         raise RuntimeError(f"{branch} moved after its merge was proven; review it")

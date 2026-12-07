@@ -8,7 +8,7 @@ import shutil
 
 from config import load_config
 from state import edit_flow, flow_records_directory, now
-from worktree import (common_dir, flow_path, git, git_output, local_squash_proven, merged_branch_pull_request, merged_pull_request,
+from worktree import (common_dir, flow_path, git, git_bytes, git_output, local_squash_proven, merged_branch_pull_request, merged_pull_request,
                       primary_checkout, remove_flow, reused_from, validate_flow_id)
 
 def record_age(record, now):
@@ -128,7 +128,11 @@ def closing_blocker(repo, flow_id, record, tip):
     if target is None:
         # A worktree registered but not on the flow branch (e.g. detached): report it; none registered: nothing to review.
         return "merged, but its worktree is not on the flow branch; review it" if worktree_listed(repo, flow_id, record) else ""
-    if git(target, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout:
+    try:  # bytes: names may not be UTF-8; a corrupt index skips this flow, the sweep goes on
+        status = git_bytes(target, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    except RuntimeError as exc:
+        return f"merged, but its worktree status cannot be read; review it: {exc}"
+    if status:
         return "merged, but its worktree has changes; review it"
     if git(target, "rev-parse", "HEAD", check=False).stdout.strip() != tip:
         return "merged, but its worktree HEAD differs from the merged tip; review it"
