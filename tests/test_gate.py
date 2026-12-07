@@ -439,6 +439,9 @@ class GateCommandTests(unittest.TestCase):
                       "esac\n"
                       "printf '%s' \"$out\"; printf '%s' \"$err\" >&2; exit \"$code\"\n")
         gh.chmod(0o755)
+        # gh needs a remote; without any remote gate merge squashes locally instead.
+        if "gh-fixture" not in git(self.repo, "remote").split():
+            git(self.repo, "remote", "add", "gh-fixture", "https://example.invalid/o/r.git")
         self.env["GH_LOG"] = str(self.gh_log)
         self.env["FAKE_GH_STATE_OUT"] = json.dumps({"state": "MERGED"})
         self.required_checks()
@@ -474,6 +477,274 @@ class GateCommandTests(unittest.TestCase):
         result = self.run_af("gate", "merge", "--repo", worktree, "--flow-id", flow_id,
                              "--tests", tests, "--reviews", reviews, *extra)
         return result, json.loads(result.stdout)
+
+    def local_flow(self, flow_id, relative="docs/notes.md"):
+        """A flow in a repo with no remote, full suite run at the tip; gh is installed but must not be called."""
+        worktree = self.create_flow(flow_id)
+        self.commit_file(worktree, flow_id, relative)
+        tested = self.run_af("gate", "test", "--repo", worktree, "--flow-id", flow_id, "--suite", "full")
+        self.assertEqual(tested.returncode, 0, tested.stderr)
+        self.install_gh()
+        git(self.repo, "remote", "remove", "gh-fixture")
+        return worktree, git(worktree, "rev-parse", f"refs/heads/af/{flow_id}")
+
+    def test_merge_without_a_remote_squashes_locally_and_cleans_up(self):
+        base = git(self.repo, "rev-parse", "HEAD")
+        branch = git(self.repo, "branch", "--show-current")
+        worktree, tip = self.local_flow("gate-local")
+
+        result, report = self.gate_merge(worktree, "gate-local")
+
+        self.assertEqual((result.returncode, report["decision"], report["merge"]), (0, "merge", "merged"), result.stderr)
+        self.assertEqual(report["cleanup"], {"removed": True, "remote_branch": "kept: local squash never touches the remote"})
+        self.assertEqual(git(self.repo, "branch", "--show-current"), branch)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^"), base)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^{tree}"), git(self.repo, "rev-parse", f"{tip}^{{tree}}"))
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "add docs/notes.md")
+        self.assertEqual(report["commit"], git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual((self.repo / "docs" / "notes.md").read_text(), "value = 1\n")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertFalse(worktree.exists())
+        self.assertEqual(git(self.repo, "branch", "--list", "af/gate-local"), "")
+        self.assertEqual(self.gh_calls(), [])
+
+    def assert_local_blocked(self, worktree, flow_id, reason):
+        head = git(self.repo, "rev-parse", "HEAD")
+        result, report = self.gate_merge(worktree, flow_id)
+        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+        self.assertIn(reason, report["reasons"][0])
+        self.assertNotIn("merge", report)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertNotEqual(git(self.repo, "branch", "--list", f"af/{flow_id}"), "")
+        self.assertTrue(worktree.exists())
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_merge_without_a_remote_blocks_a_dirty_base_checkout(self):
+        worktree, _ = self.local_flow("gate-local-dirty")
+        (self.repo / "README.md").write_text("edited\n")
+        self.assert_local_blocked(worktree, "gate-local-dirty", "base checkout has uncommitted changes")
+        self.assertEqual((self.repo / "README.md").read_text(), "edited\n")
+
+    def test_merge_without_a_remote_blocks_when_the_base_moved(self):
+        worktree, _ = self.local_flow("gate-local-moved")
+        (self.repo / "other.txt").write_text("moved\n")
+        git(self.repo, "add", "other.txt")
+        git(self.repo, "commit", "-qm", "base moved")
+        self.assert_local_blocked(worktree, "gate-local-moved", "base branch moved")
+
+    def test_merge_without_a_remote_blocks_an_untested_tip(self):
+        worktree, _ = self.local_flow("gate-local-untested")
+        self.commit_file(worktree, "gate-local-untested", "docs/more.md")
+        self.assert_local_blocked(worktree, "gate-local-untested", "no passing full-suite test run at the tip")
+
+    def test_merge_without_a_remote_blocks_a_focused_only_test_run(self):
+        worktree = self.create_flow("gate-local-focused")
+        self.commit_file(worktree, "gate-local-focused", "docs/notes.md")
+        tested = self.run_af("gate", "test", "--repo", worktree, "--flow-id", "gate-local-focused", "--suite", "focused")
+        self.assertEqual(tested.returncode, 0, tested.stderr)
+        self.install_gh()
+        git(self.repo, "remote", "remove", "gh-fixture")
+        self.assert_local_blocked(worktree, "gate-local-focused", "no passing full-suite test run at the tip")
+
+    def test_gate_test_records_the_head_from_before_the_run_and_fails_if_it_moved(self):
+        mover = self.bin / "move-test"
+        mover.write_text("#!/bin/sh\ngit commit -q --allow-empty -m moved\nexit 0\n")  # runs in the flow worktree
+        mover.chmod(0o755)
+        self.config.write_text(json.dumps({"tests": {"focused": "move-test", "full": "move-test"},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": []}))
+        worktree = self.create_flow("gate-moving")
+        self.commit_file(worktree, "gate-moving", "docs/notes.md")
+        start = git(worktree, "rev-parse", "HEAD")
+        tested = self.run_af("gate", "test", "--repo", worktree, "--flow-id", "gate-moving", "--suite", "full")
+        self.assertNotEqual(tested.returncode, 0, tested.stdout)
+        self.assertFalse(json.loads(tested.stdout)["passed"], tested.stdout)
+        self.assertNotEqual(git(worktree, "rev-parse", "HEAD"), start)
+        evidence = sorted((self.repo / ".git" / ".af").rglob("gate-test-*.json"))
+        self.assertEqual(json.loads(evidence[-1].read_text())["head"], start)
+
+    def test_merge_without_a_remote_blocks_when_the_base_checkout_is_on_another_branch(self):
+        worktree, _ = self.local_flow("gate-local-other")
+        git(self.repo, "switch", "-q", "-c", "other")
+        self.assert_local_blocked(worktree, "gate-local-other", "the flow's base branch is main")
+        self.assertEqual(git(self.repo, "branch", "--list", "main", "--format=%(objectname)"),
+                         git(self.repo, "rev-parse", "other"))
+
+    def test_merge_without_a_remote_blocks_overwriting_an_ignored_file(self):
+        worktree, _ = self.local_flow("gate-local-ignored")
+        (self.repo / ".git" / "info").mkdir(exist_ok=True)
+        (self.repo / ".git" / "info" / "exclude").write_text("docs/notes.md\n")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "notes.md").write_text("mine\n")
+        self.assert_local_blocked(worktree, "gate-local-ignored", "would overwrite ignored files: docs/notes.md")
+        self.assertEqual((self.repo / "docs" / "notes.md").read_text(), "mine\n")
+
+    def test_merge_without_a_remote_changes_nothing_when_the_base_ref_is_locked(self):
+        worktree, _ = self.local_flow("gate-local-locked")
+        lock = self.repo / ".git" / "refs" / "heads" / "main.lock"
+        lock.write_text("")
+        self.assert_local_blocked(worktree, "gate-local-locked", "could not move main")
+        lock.unlink()
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertFalse((self.repo / "docs" / "notes.md").exists())
+
+    def test_merge_without_a_remote_ignores_merge_options_config(self):
+        base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "config", "branch.main.mergeOptions", "--squash")
+        worktree, _ = self.local_flow("gate-local-options")
+        result, report = self.gate_merge(worktree, "gate-local-options")
+        self.assertEqual((result.returncode, report.get("merge")), (0, "merged"), result.stdout)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), report["commit"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^"), base)
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all"), "")
+
+    def test_merge_uses_gh_when_only_the_primary_checkout_config_has_a_remote(self):
+        worktree, _ = self.local_flow("gate-local-wtconfig")
+        git(self.repo, "config", "extensions.worktreeConfig", "true")
+        git(self.repo, "config", "--worktree", "remote.origin.url", "https://example.invalid/o/r.git")
+        self.assertEqual(git(worktree, "remote"), "")
+        result, report = self.gate_merge(worktree, "gate-local-wtconfig")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("no open pull request", report["reasons"][0])
+        self.assertTrue(self.gh_calls())
+
+    def test_local_squash_cleanup_refuses_a_branch_that_moved_past_the_merged_tip(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        from worktree import remove_flow
+        worktree, merged = self.local_flow("gate-local-advanced")
+        self.commit_file(worktree, "gate-local-advanced", "docs/more.md")
+        with self.assertRaisesRegex(RuntimeError, "moved past the merged tip"):
+            remove_flow(self.repo, "gate-local-advanced", merged_tip=merged)
+        self.assertTrue(worktree.exists())
+        self.assertNotEqual(git(self.repo, "branch", "--list", "af/gate-local-advanced"), "")
+
+    def test_merge_without_a_remote_keeps_the_flow_when_the_checkout_update_fails_and_cleanup_retries(self):
+        worktree, tip = self.local_flow("gate-local-index")
+        lock = self.repo / ".git" / "index.lock"
+        lock.write_text("")
+        result, report = self.gate_merge(worktree, "gate-local-index")
+        self.assertEqual((result.returncode, report.get("merge")), (1, "merged"), result.stdout)
+        self.assertNotIn("cleanup", report)
+        self.assertIn("af cleanup --repo", report["checkout"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), report["commit"])
+        self.assertTrue(worktree.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "af/gate-local-index"), tip)
+        lock.unlink()
+        git(self.repo, "read-tree", "-u", "-m", report["commit"] + "^", report["commit"])
+        cleaned = self.run_af("cleanup", "--repo", self.repo, "--worktrees")
+        self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
+        self.assertIn("gate-local-index", json.loads(cleaned.stdout)["worktrees"]["removed"], cleaned.stdout)
+        self.assertFalse(worktree.exists())
+        self.assertEqual(git(self.repo, "branch", "--list", "af/gate-local-index"), "")
+
+    def deferred_local_merge(self, flow_id):
+        worktree, tip = self.local_flow(flow_id)
+        lock = self.repo / ".git" / "index.lock"
+        lock.write_text("")
+        result, report = self.gate_merge(worktree, flow_id)
+        self.assertEqual((result.returncode, report.get("merge")), (1, "merged"), result.stdout)
+        lock.unlink()
+        return worktree, tip, report
+
+    def test_cleanup_refuses_a_recorded_local_squash_that_left_the_base(self):
+        worktree, _, report = self.deferred_local_merge("gate-local-undone")
+        git(self.repo, "update-ref", "refs/heads/main", report["commit"] + "^")
+        cleaned = self.run_af("cleanup", "--repo", self.repo, "--worktrees")
+        self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
+        self.assertNotIn("gate-local-undone", json.loads(cleaned.stdout)["worktrees"]["removed"], cleaned.stdout)
+        self.assertTrue(worktree.exists())
+        self.assertNotEqual(git(self.repo, "branch", "--list", "af/gate-local-undone"), "")
+
+    def test_cleanup_of_a_local_squash_keeps_the_remote_branch(self):
+        _, tip, report = self.deferred_local_merge("gate-local-remote")
+        git(self.repo, "read-tree", "-u", "-m", report["commit"] + "^", report["commit"])
+        origin = self.base / "origin.git"
+        git(self.base, "init", "-q", "--bare", str(origin))
+        git(self.repo, "remote", "add", "origin", str(origin))
+        git(self.repo, "push", "-q", "origin", "af/gate-local-remote")
+        cleaned = self.run_af("cleanup", "--repo", self.repo, "--worktrees")
+        self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
+        self.assertIn("gate-local-remote", json.loads(cleaned.stdout)["worktrees"]["removed"], cleaned.stdout)
+        self.assertEqual(git(origin, "rev-parse", "refs/heads/af/gate-local-remote"), tip)
+
+    def test_merge_without_a_remote_leaves_the_checkout_alone_when_it_switched_branch_after_the_ref_moved(self):
+        worktree, _ = self.local_flow("gate-local-switch")
+        base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "branch", "other")
+        hooks = self.base / "switch-hooks"
+        hooks.mkdir()
+        hook = hooks / "reference-transaction"
+        hook.write_text("#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n"
+                        "grep -q ' refs/heads/main$' && git symbolic-ref HEAD refs/heads/other\nexit 0\n")
+        hook.chmod(0o755)
+        git(self.repo, "config", "core.hooksPath", str(hooks))
+        result, report = self.gate_merge(worktree, "gate-local-switch")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertNotIn("cleanup", report)
+        self.assertIn("switched", report["checkout"])
+        self.assertEqual(git(self.repo, "symbolic-ref", "HEAD"), "refs/heads/other")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), base)
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertTrue(worktree.exists())
+
+    def test_merge_without_a_remote_blocks_overwriting_an_ignored_parent_path(self):
+        worktree, _ = self.local_flow("gate-local-parent", relative="cache/item")
+        (self.repo / ".git" / "info").mkdir(exist_ok=True)
+        (self.repo / ".git" / "info" / "exclude").write_text("cache\n")
+        (self.repo / "cache").write_text("mine\n")
+        self.assert_local_blocked(worktree, "gate-local-parent", "would overwrite ignored files: cache")
+        self.assertEqual((self.repo / "cache").read_text(), "mine\n")
+
+    def assert_no_recorded_pass(self, tested):
+        self.assertEqual(tested.returncode, 0, tested.stdout)  # the run itself passed; only the evidence refuses it
+        self.assertTrue(json.loads(tested.stdout)["dirty"])
+        evidence = sorted((self.repo / ".git" / ".af").rglob("gate-test-*.json"))
+        self.assertFalse(json.loads(evidence[-1].read_text())["passed"])
+
+    def test_gate_test_records_no_pass_for_a_dirty_worktree(self):
+        worktree = self.create_flow("gate-dirty")
+        self.commit_file(worktree, "gate-dirty", "docs/notes.md")
+        (worktree / "scratch.txt").write_text("not committed\n")
+        self.assert_no_recorded_pass(self.run_af("gate", "test", "--repo", worktree, "--flow-id", "gate-dirty", "--suite", "full"))
+
+    def test_gate_test_records_no_pass_for_a_worktree_the_run_left_dirty(self):
+        dirtier = self.bin / "dirty-test"
+        dirtier.write_text("#!/bin/sh\necho x > left-behind.txt\nexit 0\n")  # runs in the flow worktree
+        dirtier.chmod(0o755)
+        self.config.write_text(json.dumps({"tests": {"focused": "dirty-test", "full": "dirty-test"},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": []}))
+        worktree = self.create_flow("gate-dirtied")
+        self.commit_file(worktree, "gate-dirtied", "docs/notes.md")
+        self.assert_no_recorded_pass(self.run_af("gate", "test", "--repo", worktree, "--flow-id", "gate-dirtied", "--suite", "full"))
+
+    def test_merge_without_a_remote_blocks_a_tip_that_does_not_contain_the_base(self):
+        worktree = self.create_flow("gate-local-orphan")
+        self.commit_file(worktree, "gate-local-orphan", "docs/notes.md")
+        orphan = git(worktree, "commit-tree", "HEAD^{tree}", "-m", "orphan")
+        git(worktree, "reset", "-q", "--hard", orphan)
+        tested = self.run_af("gate", "test", "--repo", worktree, "--flow-id", "gate-local-orphan", "--suite", "full")
+        self.assertEqual(tested.returncode, 0, tested.stderr)
+        self.install_gh()
+        git(self.repo, "remote", "remove", "gh-fixture")
+        self.assert_local_blocked(worktree, "gate-local-orphan", "rebase onto")
+
+    def test_primary_checkout_comes_from_the_worktree_list_not_the_git_dir_parent(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        from worktree import primary_checkout
+        linked = self.base / "linked"
+        git(self.repo, "worktree", "add", "-q", str(linked), "-b", "linked")
+        self.assertEqual(primary_checkout(linked), self.repo.resolve())
+        moved = self.base / "separate-gitdir"  # a git dir named .git would make git itself report its parent as the worktree
+        git(self.repo, "init", "-q", "--separate-git-dir", str(moved))
+        with self.assertRaisesRegex(RuntimeError, "working tree"):
+            primary_checkout(self.repo)
+
+    def test_merge_without_a_remote_keeps_the_existing_gates(self):
+        worktree, _ = self.local_flow("gate-local-gates")
+        result, report = self.gate_merge(worktree, "gate-local-gates", reviews="pending")
+        self.assertEqual((result.returncode, report["reasons"]), (2, ["tests and reviews must pass"]))
+        self.assertTrue(worktree.exists())
 
     def test_merge_stops_without_calling_gh_when_blocked_or_owner_approval_is_missing(self):
         self.write_gate_config(owner_approval_paths=["payments/"])

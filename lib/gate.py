@@ -13,8 +13,8 @@ from datetime import datetime, timezone
 
 from config import load_recorded_config
 from loop import append_decision, decision_target, flow_head, has_reflection, log_decision
-from state import add_flow_args, evidence_directory, read_record, state_path
-from worktree import common_dir, git, remove_flow, repository_root
+from state import add_flow_args, edit_flow, evidence_directory, read_record, state_path
+from worktree import common_dir, git, primary_checkout, remove_flow, repository_root
 
 SECRET_PATTERNS = [
     ("private-key", re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----")),
@@ -65,12 +65,12 @@ def run_test_suite(repo, config, suite):
                       "duration_seconds": round(time.monotonic() - started, 3),
                       "output_tail": output.splitlines()[-200:]}
 
-def write_test_evidence(repo, flow_id, result, run):
+def write_test_evidence(repo, flow_id, result, run, head):
     directory = evidence_directory(repo, flow_id)
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     evidence = {"command": result["command"], "scope": result["suite"], "exit_status": result["exit_status"],
-                "timed_out": result["timed_out"], **run, "head": flow_head(repo, flow_id)}
+                "timed_out": result["timed_out"], "passed": result["passed"], **run, "head": head}
     (directory / f"gate-test-{stamp}.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
 
 def safe_commit_paths(repo, requested):
@@ -202,7 +202,7 @@ def base_off_origin(worktree, base):
     return default.returncode == 0 and git(worktree, "merge-base", "--is-ancestor", str(base),
                                            default.stdout.strip(), check=False).returncode != 0
 
-def evaluate(root, args):
+def evaluate(root, args, tip=None):
     """Return (decision result, exit status, flow worktree or None); shared by gate decide and gate merge."""
     try:
         record, worktree = flow_context(root, args.flow_id)
@@ -213,7 +213,7 @@ def evaluate(root, args):
     base = record.get("base_sha")
     if git(worktree, "status", "--porcelain=v1", "-z").stdout:
         return {"decision": "blocked", "reasons": ["uncommitted changes: run af gate commit first"]}, 2, worktree
-    head = f"refs/heads/af/{args.flow_id}"
+    head = tip or f"refs/heads/af/{args.flow_id}"
     try:
         high = high_risk_paths(worktree, config.get("high_risk_paths", []), base, head)
         owner = high_risk_paths(worktree, config.get("owner_approval_paths", []), base, head)
@@ -309,7 +309,9 @@ def required_checks(worktree, base):
     return names
 
 def merge_flow(root, args):
-    result, status, worktree = evaluate(root, args)
+    # One tip SHA for every check and the merge itself, so a branch moved mid-gate cannot slip through.
+    tip = flow_head(root, args.flow_id)
+    result, status, worktree = evaluate(root, args, tip)
     result.setdefault("high_risk_paths", [])
     result.setdefault("owner_approval_paths", [])
     if status == 2 or result["decision"] == "owner" and not args.owner_approved:
@@ -318,7 +320,13 @@ def merge_flow(root, args):
     def blocked(reason):
         return {**result, "decision": "blocked", "reasons": [reason]}, 2
 
-    tip = git(worktree, "rev-parse", f"refs/heads/af/{args.flow_id}").stdout.strip()
+    # A remote in either the primary checkout's or the flow worktree's config means the PR path.
+    try:
+        checkouts = (primary_checkout(root), worktree)
+    except RuntimeError:
+        checkouts = (worktree,)  # merge_locally blocks on the same error if there is no remote either
+    if not any(git(path, "remote").stdout.split() for path in checkouts):
+        return merge_locally(root, args, result, tip)
     need_pr = "push the tested tip and open the PR first"
     view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json",
                   "id,number,url,state,headRefOid,baseRefName,statusCheckRollup")
@@ -371,13 +379,92 @@ def merge_flow(root, args):
         done = False
     if not done:
         return {**result, "merge": "queued"}, 0
+    return {**result, "merge": "merged", "cleanup": clean_up(root, args.flow_id)}, 0
+
+def clean_up(root, flow_id, merged_tip=None):
     # The merge already happened: a refused or failed cleanup is reported, never raised, and `af cleanup --worktrees` retries it.
     try:
-        removed = remove_flow(root, args.flow_id)
-        cleanup = {"removed": True, "remote_branch": removed["remote_branch"]}
+        removed = remove_flow(root, flow_id, merged_tip=merged_tip)
+        return {"removed": True, "remote_branch": removed["remote_branch"]}
     except Exception as exc:
-        cleanup = {"kept": str(exc) or type(exc).__name__}
-    return {**result, "merge": "merged", "cleanup": cleanup}, 0
+        return {"kept": str(exc) or type(exc).__name__}
+
+def tested_tip(root, flow_id):
+    """Head of the latest gate test evidence when it was a passing full-suite run, else None."""
+    runs = sorted(evidence_directory(root, flow_id).glob("gate-test-*.json"))
+    try:
+        last = json.loads(runs[-1].read_text()) if runs else {}
+    except (OSError, ValueError):
+        return None
+    passed = last.get("scope") == "full" and last.get("exit_status") == 0 and last.get("passed") is True
+    return last.get("head") if passed else None
+
+def merge_locally(root, args, result, tip):
+    """No remote, so no PR: squash af/<id> onto the clean primary checkout's base branch, then clean up."""
+    def blocked(reason):
+        return {**result, "decision": "blocked", "reasons": [reason]}, 2
+    if not tip or tested_tip(root, args.flow_id) != tip:
+        return blocked(f"no passing full-suite test run at the tip {tip[:12]}: run af gate test --suite full")
+    try:
+        primary = primary_checkout(root)
+    except RuntimeError as exc:
+        return blocked(str(exc))
+    # af worktree create records the base as the flow branch's upstream.
+    base_ref = git(primary, "config", "--get", f"branch.af/{args.flow_id}.merge", check=False).stdout.strip()
+    if not base_ref.startswith("refs/heads/"):
+        return blocked(f"af/{args.flow_id} has no recorded base branch; merge it by hand")
+    name = base_ref.removeprefix("refs/heads/")
+    def on_base():
+        return git(primary, "symbolic-ref", "--quiet", "HEAD", check=False).stdout.strip()
+    current = on_base()
+    if current != base_ref:
+        return blocked(f"base checkout is on {current.removeprefix('refs/heads/') or 'a detached HEAD'}; "
+                       f"the flow's base branch is {name}: switch the primary checkout to it")
+    if git(primary, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout:
+        return blocked("base checkout has uncommitted changes; commit or move them first")
+    head = git(primary, "rev-parse", "HEAD").stdout.strip()
+    base = read_record(state_path(root, args.flow_id)).get("base_sha")
+    if head != base:
+        return blocked(f"base branch moved: {name} is at {head[:12]}, the flow was tested on {str(base)[:12]}; "
+                       "rebase af/<id> and test again")
+    if git(primary, "merge-base", "--is-ancestor", base, tip, check=False).returncode:
+        return blocked(f"af/{args.flow_id} does not contain {name} at {base[:12]}: rebase onto base and rerun tests")
+    paths = [p for p in git(primary, "diff", "--no-renames", "--name-only", "-z", base, tip).stdout.split("\0") if p]
+    # A changed path collides with an ignored file at the path, under it, or at any parent directory of it.
+    parents = {"/".join(p.split("/")[:i]) for p in paths for i in range(1, p.count("/") + 1)}
+    listed = paths and git(primary, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                           "--", *paths, *parents).stdout.split("\0")
+    ignored = [p for p in listed or [] if p and (p in parents or p in paths or any(p.startswith(f"{q}/") for q in paths))]
+    if ignored:
+        return blocked(f"merge would overwrite ignored files: {', '.join(ignored)}; move them first")
+    subjects = git(primary, "log", "--reverse", "--format=%s", f"{base}..{tip}").stdout.splitlines()
+    message = (git(primary, "log", "-1", "--format=%B", tip).stdout if len(subjects) == 1 else
+               f"af/{args.flow_id}\n\n" + "".join(f"* {line}\n" for line in subjects))
+    commit = git(primary, "commit-tree", f"{tip}^{{tree}}", "-p", base, "-m", message.strip()).stdout.strip()
+    if on_base() != base_ref:
+        return blocked(f"base checkout switched away from {name}; switch it back and merge again")
+    # Compare-and-swap on the ref alone: nothing in the checkout changes unless the base still sits at base_sha.
+    moved = git(primary, "update-ref", "-m", f"af gate merge af/{args.flow_id}", base_ref, commit, base, check=False)
+    if moved.returncode:
+        return blocked(f"could not move {name}: {moved.stderr.strip() or 'update-ref failed'}")
+    if git(primary, "rev-parse", base_ref).stdout.strip() != commit:
+        return blocked(f"{name} did not move to {commit[:12]}; check it by hand")
+    merged = {**result, "merge": "merged", "commit": commit}
+    try:
+        with edit_flow(root, args.flow_id) as (_, record):
+            record["local_merge"] = {"tip": tip, "commit": commit}
+    except (OSError, RuntimeError, ValueError):
+        pass  # the in-call proof below still holds; only an af cleanup retry would lack it
+    # The ref moved, so the merge stands; from here a failure leaves the flow in place with the way to finish by hand.
+    recover = (f"{name} is at {commit[:12]} but the files still show {base[:12]}: run git -C {primary} read-tree -u -m "
+               f"{base} {commit} on {name}, then af cleanup --repo {primary} --worktrees")
+    # shortcut: the checkout can still switch between this check and read-tree; git offers no lock spanning both.
+    if on_base() != base_ref:
+        return {**merged, "checkout": f"skipped: the base checkout switched away from {name}; {recover}"}, 1
+    checkout = git(primary, "read-tree", "-u", "-m", base, commit, check=False)
+    if checkout.returncode:
+        return {**merged, "checkout": f"failed: {checkout.stderr.strip()}; {recover}"}, 1
+    return {**merged, "cleanup": clean_up(root, args.flow_id, merged_tip=tip)}, 0
 
 def run_gate(args):
     root = repository_root(args.repo)
@@ -399,12 +486,27 @@ def run_gate(args):
     try:
         record, worktree = flow_context(root, args.flow_id)
         config = load_recorded_config(record, root)
+        start = flow_head(root, args.flow_id)
+        def dirty():
+            return bool(git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout)
+        was_dirty = dirty()
         code, result, run = run_test_suite(worktree, config, args.suite)
+        if flow_head(root, args.flow_id) != start:
+            # The result belongs to the start head; a branch moved mid-run never inherits a pass.
+            result, code = {**result, "passed": False, "head_moved": True}, code or 2
+        evidence = result
+        if was_dirty or dirty():
+            # Evidence is recorded against the commit, so files outside it never count as a pass there.
+            # af runs suites on the writer's uncommitted work before `gate commit`, so the run keeps its own result.
+            evidence = {**result, "passed": False, "dirty": True}
+            result = {**result, "dirty": True}
         try:
-            write_test_evidence(root, args.flow_id, result, run)
+            write_test_evidence(root, args.flow_id, evidence, run, start)
         except OSError as exc:
             print(f"af: warning: test evidence not written: {exc}", file=sys.stderr)
-        reason = f"{args.suite} suite exited {code}" + (" (timed out)" if result["timed_out"] else "")
+        reason = (f"{args.suite} suite exited {code}" + (" (timed out)" if result["timed_out"] else "")
+                  + (" (flow branch moved during the run)" if result.get("head_moved") else "")
+                  + (" (worktree had uncommitted or untracked files)" if result.get("dirty") else ""))
     except (RuntimeError, ValueError) as exc:
         result = {"suite": args.suite, "passed": False, "timed_out": False, "error": str(exc)}
         code, reason = 2, str(exc)

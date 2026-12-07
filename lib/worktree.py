@@ -23,9 +23,13 @@ def common_dir(repo):
     return Path(path).resolve()
 
 def primary_checkout(repo):
-    common = common_dir(repo)
-    if common.name != ".git": raise RuntimeError("af worktrees require a non-bare Git checkout")
-    return common.parent
+    # The first `git worktree list` entry is the main worktree, wherever its git dir lives.
+    first = git_output(repo, "worktree", "list", "--porcelain").split("\n\n")[0].splitlines()
+    path = Path(first[0].partition(" ")[2]).resolve()
+    # With --separate-git-dir git reports the git dir itself, so the main working tree cannot be located.
+    if "bare" in first or path == common_dir(repo):
+        raise RuntimeError("af worktrees require a main working tree that git can locate (not bare, not a separate git dir)")
+    return path
 
 def flow_path(repo, flow_id):
     return repo.parent / f"{repo.name}-{flow_id}"
@@ -162,13 +166,21 @@ def delete_remote_branch(repo, branch, tip):
     except (OSError, RuntimeError) as exc:
         return f"kept: {exc}"
 
-def remove_flow(repo_arg, flow_id, force=False):
+def local_squash_proven(repo, flow_id, record, tip):
+    # The recorded squash proves the tip only while its commit is still on the flow's base branch.
+    squash = record.get("local_merge") or {}
+    base = git(repo, "config", "--get", f"branch.af/{flow_id}.merge", check=False).stdout.strip()
+    return bool(tip and base and squash.get("tip") == tip and squash.get("commit")
+                and git(repo, "merge-base", "--is-ancestor", squash["commit"], base, check=False).returncode == 0)
+
+def remove_flow(repo_arg, flow_id, force=False, merged_tip=None):
     validate_flow_id(flow_id)
     repo = primary_checkout(repo_arg)
     branch = f"af/{flow_id}"
     original = reused_from(repo, branch)
     record_path = common_dir(repo) / ".af" / "flows" / f"{flow_id}.json"
-    if record_path.exists() and bool(json.loads(record_path.read_text()).get("reused")) != (original is not None):
+    record = json.loads(record_path.read_text()) if record_path.exists() else {}
+    if record_path.exists() and bool(record.get("reused")) != (original is not None):
         # Guessing wrong would run git worktree remove on a session-owned worktree.
         raise RuntimeError(f"flow record and branch config disagree on whether {branch} reused its worktree; "
                            "resolve it by hand")
@@ -191,7 +203,12 @@ def remove_flow(repo_arg, flow_id, force=False):
                            + ("" if original is not None else " or use --force"))
     # Read the tip once: the proof, the local delete and the remote lease are all bound to this SHA.
     tip = git_output(repo, "rev-parse", f"refs/heads/{branch}")
-    proof = None if force else merge_proof(repo, target, branch, tip)
+    # A caller that just squashed the tip itself (local merge) proves exactly that SHA, nothing later.
+    if merged_tip and tip != merged_tip:
+        raise RuntimeError(f"{branch} moved past the merged tip {merged_tip[:12]}; review it")
+    # af gate merge records the tip it squashed locally, so a later af cleanup can retry with the same proof.
+    squashed = merged_tip or local_squash_proven(repo, flow_id, record, tip)
+    proof = "local-squash" if squashed else None if force else merge_proof(repo, target, branch, tip)
     if not force and not proof:
         raise RuntimeError("flow branch is not merged into its base and no merged pull request has the same head; "
                            "use --force after reviewing it")
@@ -205,7 +222,9 @@ def remove_flow(repo_arg, flow_id, force=False):
         raise RuntimeError(f"{branch} moved after its merge was proven; review it")
     git(repo, "config", "--remove-section", f"branch.{branch}", check=False)
     # Only a removal backed by a merge proof may touch the remote.
-    remote = "kept: --force removals never touch the remote" if force else delete_remote_branch(repo, branch, tip)
+    remote = ("kept: --force removals never touch the remote" if force
+              else "kept: local squash never touches the remote" if proof == "local-squash"
+              else delete_remote_branch(repo, branch, tip))
     return {"flow_id": flow_id, "removed": True, "branch": branch, "path": str(target),
             "reused": original is not None, "remote_branch": remote}
 
