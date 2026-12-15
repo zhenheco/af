@@ -353,6 +353,17 @@ class CleanupCommandTests(unittest.TestCase):
         self.assertFalse(worktree.exists())
         self.assertEqual(self.record_status("orca-path")["status"], "complete")
 
+    def test_worktrees_flag_ignores_a_non_string_recorded_path_and_uses_the_sibling(self):
+        # A hand-edited record must not crash the sweep; like cleanup's lookup, fall back to <repo>-<flow>.
+        self.fake_merged_gh("af/bad-path")
+        worktree = self.flow_worktree("bad-path", "complete")
+        record = json.loads((self.flows / "bad-path.json").read_text())
+        record["worktree_path"] = 123
+        (self.flows / "bad-path.json").write_text(json.dumps(record))
+        report = self.cleanup_worktrees()["worktrees"]
+        self.assertEqual(report["removed"], ["bad-path"], report)
+        self.assertFalse(worktree.exists())
+
     def test_worktrees_flag_skips_a_flow_whose_status_fails_and_cleans_the_next(self):
         self.fake_merged_gh("af/a-corrupt", "af/b-fine")
         corrupt = self.flow_worktree("a-corrupt", "active")
