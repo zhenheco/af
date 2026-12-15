@@ -209,7 +209,8 @@ def remove_flow(repo_arg, flow_id, force=False, merged_tip=None):
                for block in output.split("\n\n")]
     if original is None:
         # The recorded path covers worktrees created outside <repo>-<flow>, such as Orca workspaces.
-        target = Path(record["worktree_path"]) if record.get("worktree_path") else flow_path(repo, flow_id)
+        recorded = record.get("worktree_path")
+        target = Path(recorded) if isinstance(recorded, str) and recorded else flow_path(repo, flow_id)
         entry = next((item for item in entries if Path(item.get("worktree", "")).resolve() == target.resolve()), None)
     else:
         entry = next((item for item in entries if item.get("branch") == f"refs/heads/{branch}"), None)
