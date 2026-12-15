@@ -335,6 +335,24 @@ class CleanupCommandTests(unittest.TestCase):
         self.assertEqual(record["status"], "complete")
         self.assertIn("closed_by_cleanup_at", record)
 
+    def test_worktrees_flag_closes_and_removes_a_merged_flow_at_its_recorded_non_sibling_path(self):
+        # Orca creates worktrees outside <repo>-<flow>; the sweep must use the record's worktree_path.
+        self.fake_merged_gh("af/orca-path")
+        worktree = self.base / "workspaces" / "repo-x" / "orca-path"
+        worktree.parent.mkdir(parents=True)
+        git(self.repo, "worktree", "add", "-q", "-b", "af/orca-path", str(worktree))
+        (worktree / "orca-path.txt").write_text("change\n")
+        git(worktree, "add", ".")
+        git(worktree, "commit", "-qm", "orca-path")
+        record = json.loads(self.write_record("orca-path", 1).read_text())
+        record.update({"status": "active", "worktree_path": str(worktree)})
+        (self.flows / "orca-path.json").write_text(json.dumps(record))
+        report = self.cleanup_worktrees()["worktrees"]
+        self.assertEqual(report["closed"], ["orca-path"], report)
+        self.assertEqual(report["removed"], ["orca-path"], report)
+        self.assertFalse(worktree.exists())
+        self.assertEqual(self.record_status("orca-path")["status"], "complete")
+
     def test_worktrees_flag_skips_a_flow_whose_status_fails_and_cleans_the_next(self):
         self.fake_merged_gh("af/a-corrupt", "af/b-fine")
         corrupt = self.flow_worktree("a-corrupt", "active")

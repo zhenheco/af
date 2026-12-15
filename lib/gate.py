@@ -181,7 +181,7 @@ def add_gate_parser(commands):
             action.add_argument("--reviews", choices=("pass", "fail", "pending"), required=True)
         if name == "merge":
             action.add_argument("--owner-approved", action="store_true",
-                                help="the owner approved merging a diff that touches owner_approval_paths")
+                                help="the owner approved merging an ask decision or a diff that touches owner_approval_paths")
     commit = add_flow_args(actions.add_parser("commit"))
     commit.add_argument("--paths", nargs="+", required=True)
     commit.add_argument("--message", required=True)

@@ -268,7 +268,7 @@ For `merge` (and for `ask` or `owner` once the owner approved, adding `--owner-a
    af gate merge --repo "$W" --flow-id <id> --tests pass --reviews pass
    ```
 
-   After the owner OKs an `owner` decision, run the same command with `--owner-approved`:
+   After the owner OKs an `ask` or `owner` decision, run the same command with `--owner-approved`:
 
    ```sh
    af gate merge --repo "$W" --flow-id <id> --tests pass --reviews pass --owner-approved
@@ -281,8 +281,8 @@ For `merge` (and for `ask` or `owner` once the owner approved, adding `--owner-a
 | `merged` | 0 | Clean up now. |
 | `auto` | 0 | Auto-merge is enabled; this does not prove the PR merged. Follow "After `auto` or `queued`" below. Read the rule below before pushing anything else to `af/<id>`. |
 | `queued` | 0 | The request was accepted but GitHub has not merged yet (merge queue); this does not prove the PR merged. Follow "After `auto` or `queued`" below. Do not push to `af/<id>`; read the rule below. |
-| `waiting_for_ci` | 4 | Nothing was enabled or merged. `gate merge` enters the waiting branch when a check is pending or unregistered (`gate.py:321`); the JSON `reasons` say which (a pending check is not required, a pending check shares its name with another, CI has not registered checks, or auto-merge could not be enabled). Do "The CI wait" below, then re-run `af gate merge` and handle whatever it returns by this table (it can still return `blocked`, `queued`, `auto` or `waiting_for_ci`). The CI wait is already used by then: for `auto` or `queued` read the PR with `gh pr view` instead of waiting again, and a second `waiting_for_ci` is reported to the owner, not waited on again. Report to the owner when a check fails. A reason that the required checks could not be read (`gate.py:331-333`) is not about pending checks: a re-run does not fix it, so report it to the owner at once. |
-| blocked or `owner` | 2 or 3 | Stop. The JSON `reasons` say why (missing PR at the tested tip, failing CI, merge refused, owner approval missing). |
+| `waiting_for_ci` | 4 | Nothing was enabled or merged. `gate merge` enters the waiting branch when a check is pending or unregistered (`gate.py:352`); the JSON `reasons` say which (a pending check is not required, a pending check shares its name with another, CI has not registered checks, or auto-merge could not be enabled). Do "The CI wait" below, then re-run `af gate merge` and handle whatever it returns by this table (it can still return `blocked`, `queued`, `auto` or `waiting_for_ci`). The CI wait is already used by then: for `auto` or `queued` read the PR with `gh pr view` instead of waiting again, and a second `waiting_for_ci` is reported to the owner, not waited on again. Report to the owner when a check fails. A reason that the required checks could not be read (`gate.py:361-364`) is not about pending checks: a re-run does not fix it, so report it to the owner at once. |
+| blocked, or `ask` or `owner` without `--owner-approved` | 2 or 3 | Stop. Nothing was merged. The JSON `reasons` say why (missing PR at the tested tip, failing CI, merge refused, owner approval missing). |
 
 **The CI wait** (the only wait, used by `waiting_for_ci` and by "After `auto` or `queued`"): run `gh pr checks <n> --watch --fail-fast` as one background command with a 30-minute time limit set through the host's background-command timeout (macOS has no `timeout` binary; do not require one). The wait happens at most once per flow. No polling loop, no scheduled wake-ups, no second wait. When it ends for any reason, including the limit, read `gh pr view <n> --json state,mergedAt,mergeStateStatus`. If the limit was hit and the PR is not merged, leave the flow `active` and report to the owner which checks are still pending.
 

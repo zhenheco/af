@@ -84,14 +84,16 @@ def cleanup_records(repo, config, keep=()):
         moved.append(path.stem)
     return {"moved": moved, "deleted": deleted}
 
-def flow_worktree(repo, flow_id):
+def flow_worktree(repo, flow_id, record=None):
     """The worktree remove_flow would act on for this flow, or None when none is registered on its branch."""
     branch = f"af/{flow_id}"
     original = reused_from(repo, branch)
     entries = [dict(line.partition(" ")[::2] for line in block.splitlines() if line)
                for block in git_output(repo, "worktree", "list", "--porcelain").split("\n\n")]
     if original is None:
-        target = flow_path(Path(repo), flow_id)
+        recorded = record.get("worktree_path") if isinstance(record, dict) else None
+        # Same target as remove_flow: the recorded path (Orca workspaces), else the <repo>-<flow> sibling.
+        target = Path(recorded) if isinstance(recorded, str) and recorded else flow_path(Path(repo), flow_id)
         entry = next((item for item in entries if Path(item.get("worktree", "")).resolve() == target.resolve()), None)
     else:
         entry = next((item for item in entries if item.get("branch") == f"refs/heads/{branch}"), None)
@@ -124,7 +126,7 @@ def closing_blocker(repo, flow_id, record, tip):
         if found.returncode != 1: return ""
         return "merged, but its worktree still exists; review it" if worktree_listed(repo, flow_id, record) else None
     if found.stdout.strip() != tip: return ""
-    target = flow_worktree(repo, flow_id)
+    target = flow_worktree(repo, flow_id, record)
     if target is None:
         # A worktree registered but not on the flow branch (e.g. detached): report it; none registered: nothing to review.
         return "merged, but its worktree is not on the flow branch; review it" if worktree_listed(repo, flow_id, record) else ""
