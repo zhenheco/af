@@ -254,11 +254,11 @@ af gate decide --repo "$W" --flow-id <id> --tests pass --reviews pass
 | Decision | Exit | What to do |
 |---|---|---|
 | `merge` | 0 | Continue. |
-| `ask` | 0 | Continue. The owner approved high-risk and `auto_merge: false` merges on 2026-11-06. High-risk paths still get two reviews per round and the full suite every round, as in section 5. |
+| `ask` | 0 | High-risk paths or `auto_merge: false`. Push and open the PR, then stop and ask the owner; `af gate merge` without `--owner-approved` refuses with exit 3 and merges nothing. After their OK, run `af gate merge` with `--owner-approved`. High-risk paths still get two reviews per round and the full suite every round, as in section 5. |
 | `owner` | 3 | The diff touches payment code (`owner_approval_paths`). Push and open the PR, then stop and ask the owner. After their OK, run `af gate merge` with `--owner-approved`. |
 | `blocked` | 2 | Fix the cause (failed tests or reviews, dirty worktree, config error, a base that is not on origin) and decide again. Never merge. |
 
-For `merge` and `ask`, steps 1-3 and the clean-up are mandatory and run in the same turn, without asking; the only stop reasons are in `rules/authorization-scope.md`:
+For `merge` (and for `ask` or `owner` once the owner approved, adding `--owner-approved` in step 3), steps 1-3 and the clean-up are mandatory and run in the same turn, without asking; the only stop reasons are in `rules/authorization-scope.md`:
 
 1. Push the branch: `git -C "$W" push origin "af/<id>"`. Do not use `-u`: af never treats a branch as merged because it matches its own remote copy.
 2. Open the PR with the `pr` skill (`gh pr create --base <default> --head af/<id>`). In the Claude desktop app, bind it with the `ccd_pr` tool `bind_pr`. Do not poll CI in a loop and do not schedule CI checks or wake-ups; the only allowed wait is the one defined under "The CI wait" below.
