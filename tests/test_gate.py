@@ -780,11 +780,43 @@ class GateCommandTests(unittest.TestCase):
         self.assertEqual((report["decision"], report["merge"]), ("owner", "merged"))
         self.assertEqual(self.gh_calls()[-3], f"pr merge 7 --squash --match-head-commit {tip}")
 
-    def test_merge_treats_ask_as_approved_and_reports_pr_details(self):
+    def test_merge_does_not_merge_ask_without_owner_approval(self):
+        for label, extra in (("high-risk", {"high_risk_paths": ["docs/"]}), ("auto-off", {"auto_merge": False})):
+            with self.subTest(label):
+                self.write_gate_config(**extra)
+                flow_id = f"gate-merge-ask-{label}"
+                worktree, tip = self.merge_flow(flow_id)
+                self.merged_proof(tip)
+
+                result, report = self.gate_merge(worktree, flow_id)
+
+                self.assertEqual((result.returncode, report["decision"]), (3, "ask"), result.stdout)
+                self.assertNotIn("merge", report)
+                self.assertTrue(any(reason.startswith("not merged:") for reason in report["reasons"]), report)
+                self.assertEqual(self.gh_calls(), [])
+                self.assertTrue(worktree.exists())
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/af/{flow_id}"), tip)
+                common = Path(git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+                row = (common / ".af" / "evidence" / flow_id / "decisions.tsv").read_text().splitlines()[-1].split("\t")
+                self.assertEqual(row[1:3], ["gate-merge", "ask"])
+                self.assertIn("not merged", row[3])
+
+    def test_merge_without_a_remote_does_not_merge_ask_without_owner_approval(self):
+        self.write_gate_config(high_risk_paths=["docs/"])
+        worktree, tip = self.local_flow("gate-local-ask")
+        base = git(self.repo, "rev-parse", "HEAD")
+        result, report = self.gate_merge(worktree, "gate-local-ask")
+        self.assertEqual((result.returncode, report["decision"]), (3, "ask"), result.stdout)
+        self.assertNotIn("merge", report)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), base)
+        self.assertTrue(worktree.exists())
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_merge_with_owner_approval_merges_ask_and_reports_pr_details(self):
         self.write_gate_config(high_risk_paths=["docs/"], auto_merge=False)
         worktree, tip = self.merge_flow("gate-merge-ask")
 
-        result, report = self.gate_merge(worktree, "gate-merge-ask")
+        result, report = self.gate_merge(worktree, "gate-merge-ask", "--owner-approved")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((report["decision"], report["merge"]), ("ask", "merged"))
@@ -796,6 +828,31 @@ class GateCommandTests(unittest.TestCase):
             f"pr merge 7 --squash --match-head-commit {tip}",
             "pr view af/gate-merge-ask --json state",
             "pr view af/gate-merge-ask --json state,headRefOid"])
+        common = Path(git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        row = (common / ".af" / "evidence" / "gate-merge-ask" / "decisions.tsv").read_text().splitlines()[-1].split("\t")
+        self.assertEqual(row[1:3], ["gate-merge", "merged"])
+        self.assertIn("decision ask", row[3])
+
+    def test_merge_cleans_up_the_recorded_worktree_outside_the_sibling_path(self):
+        flow_id = "gate-merge-orca"
+        worktree = self.base / "workspaces" / "repo-x" / flow_id  # an Orca-style path, not <repo>-<flow>
+        worktree.parent.mkdir(parents=True)
+        git(self.repo, "worktree", "add", "-q", "-b", f"af/{flow_id}", str(worktree))
+        started = self.run_af("state", "start", "--repo", worktree, "--flow-id", flow_id,
+                              "--base-sha", git(worktree, "rev-parse", "HEAD"),
+                              "--config", self.config, "--chain", "tdd")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.commit_file(worktree, flow_id, "docs/notes.md")
+        self.install_gh()
+        tip = git(worktree, "rev-parse", f"refs/heads/af/{flow_id}")
+        self.gh_pr(tip)
+        self.merged_proof(tip)
+
+        result, report = self.gate_merge(worktree, flow_id)
+
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), result.stderr)
+        self.assertEqual(report["cleanup"].get("removed"), True, report["cleanup"])
+        self.assertFalse(worktree.exists())
 
     def test_merge_requires_an_open_pr_at_the_tested_tip(self):
         worktree, tip = self.merge_flow("gate-merge-pr")

@@ -181,7 +181,7 @@ def add_gate_parser(commands):
             action.add_argument("--reviews", choices=("pass", "fail", "pending"), required=True)
         if name == "merge":
             action.add_argument("--owner-approved", action="store_true",
-                                help="the owner approved merging a diff that touches owner_approval_paths")
+                                help="the owner approved merging an ask decision or a diff that touches owner_approval_paths")
     commit = add_flow_args(actions.add_parser("commit"))
     commit.add_argument("--paths", nargs="+", required=True)
     commit.add_argument("--message", required=True)
@@ -314,8 +314,12 @@ def merge_flow(root, args):
     result, status, worktree = evaluate(root, args, tip)
     result.setdefault("high_risk_paths", [])
     result.setdefault("owner_approval_paths", [])
-    if status == 2 or result["decision"] == "owner" and not args.owner_approved:
+    if status == 2:
         return result, status
+    if result["decision"] in ("ask", "owner") and not args.owner_approved:
+        # ask and owner both need the owner's OK; only --owner-approved lets either merge.
+        return {**result, "reasons": [*result["reasons"], "not merged: rerun af gate merge with --owner-approved "
+                                      "after the owner approves"]}, OWNER_STATUS
 
     def blocked(reason):
         return {**result, "decision": "blocked", "reasons": [reason]}, 2
@@ -479,8 +483,9 @@ def run_gate(args):
     if args.gate_action == "merge":
         target = decision_target(root, args.flow_id)  # resolve before merge_flow removes the worktree and branch
         result, status = merge_flow(root, args)
+        # The row keeps the decision next to the merge outcome, so an approved ask never reads as a plain merge.
         append_decision(target, "gate-merge", result.get("merge", result["decision"]),
-                        "; ".join(result.get("reasons", [])))
+                        "; ".join([f"decision {result['decision']}", *result.get("reasons", [])]))
         return emit(result, status)
 
     try:
