@@ -268,5 +268,33 @@ class StateCommandTests(unittest.TestCase):
         self.assertNotEqual(refreshed.returncode, 0)
         self.assertEqual(state_path.read_text(), before)
 
+    def test_refresh_config_releases_a_step_left_running_by_stop(self):
+        record = self.start()
+        state_path = Path(record["state_path"])
+        self.run_af("state", "advance", "--repo", str(self.repo), "--flow-id", "state-001")
+        self.run_af("state", "stop", "--repo", str(self.repo), "--flow-id", "state-001")
+        (self.repo / "af.config.json").write_text('{"stale_after_minutes": 1}\n')
+        refreshed = self.run_af("state", "resume", "--repo", str(self.repo), "--flow-id", "state-001",
+                                "--refresh-config")
+        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+        data = json.loads(state_path.read_text())
+        self.assertEqual((data["status"], data["steps"][0]["status"]), ("active", "pending"))
+        advanced = self.run_af("state", "advance", "--repo", str(self.repo), "--flow-id", "state-001")
+        self.assertEqual(advanced.returncode, 0, advanced.stderr)
+
+    def test_refresh_config_refuses_a_completed_flow_without_suggesting_stop(self):
+        record = self.start()
+        state_path = Path(record["state_path"])
+        for _ in range(2):
+            self.run_af("state", "advance", "--repo", str(self.repo), "--flow-id", "state-001")
+            self.run_af("state", "complete", "--repo", str(self.repo), "--flow-id", "state-001")
+        before = state_path.read_text()
+        self.assertEqual(json.loads(before)["status"], "complete")
+        refreshed = self.run_af("state", "resume", "--repo", str(self.repo), "--flow-id", "state-001",
+                                "--refresh-config")
+        self.assertNotEqual(refreshed.returncode, 0)
+        self.assertIn("completed flow cannot be refreshed", refreshed.stderr)
+        self.assertEqual(state_path.read_text(), before)
+
 if __name__ == "__main__":
     unittest.main()

@@ -140,7 +140,9 @@ def advance(args):
         step.update({"status": "running", "started": now(), "result": None})
     emit({"flow_id": args.flow_id, "current_step": index, "step": step})
 
-def refresh_config(path, data, repo):
+def refresh_config(data, repo):
+    if data["status"] == "complete":
+        raise RuntimeError("completed flow cannot be refreshed")
     if data["status"] != "stopped":
         raise RuntimeError(f"flow is {data['status']}; run af state stop before --refresh-config")
     if not data.get("config_path"):
@@ -150,15 +152,18 @@ def refresh_config(path, data, repo):
     data.setdefault("config_refreshes", []).append(
         {"at": now(), "old_sha256": data.get("config_sha256"), "new_sha256": new})
     data.update({"config_sha256": new, "status": "active"})
-    save(path, data)
-    return config.get("stale_after_minutes", 30)
+    index = data["current_step"]
+    # The stop ended the old runner, so its claim is released instead of waiting for stale_after_minutes.
+    if index < len(data["steps"]) and data["steps"][index]["status"] == "running":
+        data["steps"][index].update({"status": "pending", "result": "runner released by refresh-config"})
 
 def resume(args):
     path = state_path(args.repo, args.flow_id)
     with locked(path):
         data = read_record(path)
         if getattr(args, "refresh_config", False):
-            args.stale_after_minutes = refresh_config(path, data, args.repo)
+            refresh_config(data, args.repo)
+            save(path, data)
         index = data["current_step"]
         if data["status"] == "active" and index < len(data["steps"]):
             step = data["steps"][index]
@@ -215,8 +220,10 @@ def flow_config(args):
     return load_recorded_config(read_record(state_path(args.repo, args.flow_id)), args.repo)
 
 def run_state(args):
-    if args.state_action == "advance" or args.state_action == "resume" and not args.refresh_config:
-        args.stale_after_minutes = flow_config(args).get("stale_after_minutes", 30)
+    if args.state_action in ("advance", "resume"):
+        # --refresh-config replaces the digest, so a changed config must not be refused before it runs.
+        refreshing = getattr(args, "refresh_config", False)
+        args.stale_after_minutes = 30 if refreshing else flow_config(args).get("stale_after_minutes", 30)
     actions = {"start": start_flow, "advance": advance, "complete": complete,
                "stop": stop, "status": status, "resume": resume, "add-steps": add_steps}
     actions[args.state_action](args)
