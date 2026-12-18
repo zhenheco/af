@@ -487,5 +487,13 @@ af.config.json""".splitlines()
         self.assertEqual(config_digest(config), config_digest({**raw, "high_risk_paths": ["billing/", "auth/"]}))
 
 
+    def test_independent_override_loads_and_changes_digest(self):
+        role = lambda **extra: {"roles": {"big_review": [
+            {"via": "host", "model": "claude-fable-5-2", "company": "Anthropic", **extra}]}}
+        first, _ = load_config(self.write_json(self.base / "a.json", role()), env=self.env)
+        second, _ = load_config(self.write_json(self.base / "b.json", role(independent_override=True)), env=self.env)
+        self.assertTrue(second["roles"]["big_review"][0]["independent_override"])
+        self.assertNotEqual(config_digest(first), config_digest(second))
+
 if __name__ == "__main__":
     unittest.main()

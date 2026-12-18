@@ -72,8 +72,10 @@ def choose(role, config, writer_company=None):
         writer = writer_company.strip().casefold()
         if not writer or writer == "unknown":
             raise RuntimeError("writer company must be known for reviewer selection")
+        # independent_override: the owner vouches for this reviewer even when it shares the writer's company
         independent = [item for item in configured
-                       if item["company"].strip().casefold() not in ("unknown", writer)]
+                       if item.get("independent_override") is True
+                       or item["company"].strip().casefold() not in ("unknown", writer)]
         if not independent and not (configured and all(
                 item["company"].strip().casefold() == writer for item in configured)):
             raise RuntimeError(f"reviewer independence unavailable for role {role}: no known distinct company")

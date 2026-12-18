@@ -64,8 +64,11 @@ def add_state_parser(commands):
     start.add_argument("--config")
     start.add_argument("--chain", nargs="+", required=True)
 
-    for action in ("advance", "resume", "status", "stop"):
+    for action in ("advance", "status", "stop"):
         add_flow_args(actions.add_parser(action))
+    resume_parser = add_flow_args(actions.add_parser("resume"))
+    resume_parser.add_argument("--refresh-config", action="store_true",
+                               help="reactivate a stopped flow under the current config digest")
 
     complete = add_flow_args(actions.add_parser("complete"))
     complete.add_argument("--result", default="completed")
@@ -137,10 +140,25 @@ def advance(args):
         step.update({"status": "running", "started": now(), "result": None})
     emit({"flow_id": args.flow_id, "current_step": index, "step": step})
 
+def refresh_config(path, data, repo):
+    if data["status"] != "stopped":
+        raise RuntimeError(f"flow is {data['status']}; run af state stop before --refresh-config")
+    if not data.get("config_path"):
+        raise RuntimeError(f"flow {data['flow_id']} has no recorded config path")
+    config, _ = load_config(data["config_path"], cwd=repo)
+    new = config_digest(config)
+    data.setdefault("config_refreshes", []).append(
+        {"at": now(), "old_sha256": data.get("config_sha256"), "new_sha256": new})
+    data.update({"config_sha256": new, "status": "active"})
+    save(path, data)
+    return config.get("stale_after_minutes", 30)
+
 def resume(args):
     path = state_path(args.repo, args.flow_id)
     with locked(path):
         data = read_record(path)
+        if getattr(args, "refresh_config", False):
+            args.stale_after_minutes = refresh_config(path, data, args.repo)
         index = data["current_step"]
         if data["status"] == "active" and index < len(data["steps"]):
             step = data["steps"][index]
@@ -197,7 +215,7 @@ def flow_config(args):
     return load_recorded_config(read_record(state_path(args.repo, args.flow_id)), args.repo)
 
 def run_state(args):
-    if args.state_action in ("advance", "resume"):
+    if args.state_action == "advance" or args.state_action == "resume" and not args.refresh_config:
         args.stale_after_minutes = flow_config(args).get("stale_after_minutes", 30)
     actions = {"start": start_flow, "advance": advance, "complete": complete,
                "stop": stop, "status": status, "resume": resume, "add-steps": add_steps}

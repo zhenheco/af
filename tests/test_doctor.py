@@ -235,5 +235,12 @@ class DoctorCommandTests(unittest.TestCase):
         self.assertFalse(json.loads(result.stdout)["git"]["available"])
 
 
+    def test_config_with_independent_override_is_valid(self):
+        self.write_config(roles={"big_review": [
+            {"via": "host", "model": "claude-fable-5-2", "company": "Anthropic", "independent_override": True}]})
+        result = self.run_af("doctor", "--repo", self.repo, "--config", self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["config"]["valid"])
+
 if __name__ == "__main__":
     unittest.main()

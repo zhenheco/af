@@ -220,5 +220,53 @@ class StateCommandTests(unittest.TestCase):
         self.assertIn("config changed since flow start", advanced.stderr)
 
 
+    def test_stopped_flow_resumes_with_refreshed_config(self):
+        record = self.start()
+        state_path = Path(record["state_path"])
+        old = json.loads(state_path.read_text())["config_sha256"]
+        stopped = self.run_af("state", "stop", "--repo", str(self.repo), "--flow-id", "state-001")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        (self.repo / "af.config.json").write_text('{"stale_after_minutes": 1}\n')
+        plain = self.run_af("state", "resume", "--repo", str(self.repo), "--flow-id", "state-001")
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("config changed since flow start", plain.stderr)
+        refreshed = self.run_af("state", "resume", "--repo", str(self.repo), "--flow-id", "state-001",
+                                "--refresh-config")
+        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+        self.assertEqual(json.loads(refreshed.stdout)["status"], "active")
+        data = json.loads(state_path.read_text())
+        self.assertEqual(data["status"], "active")
+        self.assertNotEqual(data["config_sha256"], old)
+        [entry] = data["config_refreshes"]
+        self.assertEqual((entry["old_sha256"], entry["new_sha256"]), (old, data["config_sha256"]))
+        self.assertTrue(entry["at"])
+        decided = self.run_af("gate", "decide", "--repo", str(self.worktree), "--flow-id", "state-001",
+                              "--tests", "pass", "--reviews", "pass")
+        self.assertNotIn("config changed since flow start", decided.stdout + decided.stderr)
+        advanced = self.run_af("state", "advance", "--repo", str(self.repo), "--flow-id", "state-001")
+        self.assertEqual(advanced.returncode, 0, advanced.stderr)
+
+    def test_refresh_config_refuses_a_flow_that_is_not_stopped(self):
+        record = self.start()
+        state_path = Path(record["state_path"])
+        before = state_path.read_text()
+        (self.repo / "af.config.json").write_text('{"stale_after_minutes": 1}\n')
+        refreshed = self.run_af("state", "resume", "--repo", str(self.repo), "--flow-id", "state-001",
+                                "--refresh-config")
+        self.assertNotEqual(refreshed.returncode, 0)
+        self.assertIn("af state stop", refreshed.stderr)
+        self.assertEqual(state_path.read_text(), before)
+
+    def test_refresh_config_rejects_an_invalid_new_config(self):
+        record = self.start()
+        state_path = Path(record["state_path"])
+        self.run_af("state", "stop", "--repo", str(self.repo), "--flow-id", "state-001")
+        before = state_path.read_text()
+        (self.repo / "af.config.json").write_text('{"stale_after_minutes": "soon"}\n')
+        refreshed = self.run_af("state", "resume", "--repo", str(self.repo), "--flow-id", "state-001",
+                                "--refresh-config")
+        self.assertNotEqual(refreshed.returncode, 0)
+        self.assertEqual(state_path.read_text(), before)
+
 if __name__ == "__main__":
     unittest.main()
