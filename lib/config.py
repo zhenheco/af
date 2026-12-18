@@ -188,7 +188,7 @@ def validate_config(config):
                 raise ValueError(f"role {role} candidate must be an object")
             via = candidate.get("via")
             required = settings.get(via)
-            allowed = required | {"via", "company", "quota_provider", "quota_windows"} if required is not None else set()
+            allowed = required | {"via", "company", "quota_provider", "quota_windows", "independent_override"} if required is not None else set()
             if via in ("pi", "claude"):
                 allowed |= {"tools", "env_allow"}
             if via == "claude":
@@ -206,6 +206,8 @@ def validate_config(config):
             if "quota_provider" in candidate and (
                     not isinstance(candidate["quota_provider"], str) or not candidate["quota_provider"]):
                 raise ValueError(f"role {role} candidate quota_provider must be a nonempty string")
+            if "independent_override" in candidate and not isinstance(candidate["independent_override"], bool):
+                raise ValueError(f"role {role} candidate independent_override must be true or false")
             if "quota_windows" in candidate:
                 windows = candidate["quota_windows"]
                 if (not isinstance(windows, list) or not windows

@@ -64,8 +64,11 @@ def add_state_parser(commands):
     start.add_argument("--config")
     start.add_argument("--chain", nargs="+", required=True)
 
-    for action in ("advance", "resume", "status", "stop"):
+    for action in ("advance", "status", "stop"):
         add_flow_args(actions.add_parser(action))
+    resume_parser = add_flow_args(actions.add_parser("resume"))
+    resume_parser.add_argument("--refresh-config", action="store_true",
+                               help="reactivate a stopped flow under the current config digest")
 
     complete = add_flow_args(actions.add_parser("complete"))
     complete.add_argument("--result", default="completed")
@@ -137,10 +140,30 @@ def advance(args):
         step.update({"status": "running", "started": now(), "result": None})
     emit({"flow_id": args.flow_id, "current_step": index, "step": step})
 
+def refresh_config(data, repo):
+    if data["status"] == "complete":
+        raise RuntimeError("completed flow cannot be refreshed")
+    if data["status"] != "stopped":
+        raise RuntimeError(f"flow is {data['status']}; run af state stop before --refresh-config")
+    if not data.get("config_path"):
+        raise RuntimeError(f"flow {data['flow_id']} has no recorded config path")
+    config, _ = load_config(data["config_path"], cwd=repo)
+    new = config_digest(config)
+    data.setdefault("config_refreshes", []).append(
+        {"at": now(), "old_sha256": data.get("config_sha256"), "new_sha256": new})
+    data.update({"config_sha256": new, "status": "active"})
+    index = data["current_step"]
+    # The stop ended the old runner, so its claim is released instead of waiting for stale_after_minutes.
+    if index < len(data["steps"]) and data["steps"][index]["status"] == "running":
+        data["steps"][index].update({"status": "pending", "result": "runner released by refresh-config"})
+
 def resume(args):
     path = state_path(args.repo, args.flow_id)
     with locked(path):
         data = read_record(path)
+        if getattr(args, "refresh_config", False):
+            refresh_config(data, args.repo)
+            save(path, data)
         index = data["current_step"]
         if data["status"] == "active" and index < len(data["steps"]):
             step = data["steps"][index]
@@ -198,7 +221,9 @@ def flow_config(args):
 
 def run_state(args):
     if args.state_action in ("advance", "resume"):
-        args.stale_after_minutes = flow_config(args).get("stale_after_minutes", 30)
+        # --refresh-config replaces the digest, so a changed config must not be refused before it runs.
+        refreshing = getattr(args, "refresh_config", False)
+        args.stale_after_minutes = 30 if refreshing else flow_config(args).get("stale_after_minutes", 30)
     actions = {"start": start_flow, "advance": advance, "complete": complete,
                "stop": stop, "status": status, "resume": resume, "add-steps": add_steps}
     actions[args.state_action](args)

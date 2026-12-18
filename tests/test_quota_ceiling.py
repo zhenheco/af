@@ -200,6 +200,39 @@ class ChooseQuotaTests(unittest.TestCase):
         self.assertEqual(server.hits, 0)
 
 
+    def review_pair(self):
+        return [cand(via="host", name="codex", company="OpenAI", quota_provider="codex"),
+                cand(via="host", name="fable", company="Anthropic", independent_override=True)]
+
+    def test_override_reviewer_waits_behind_other_company_with_quota(self):
+        self.serve(self.data({"provider": "codex", "windows": [W("5 hours", 10)]}))
+        result = self.run_choose(self.review_pair(), role="big_review", writer_company="Anthropic")
+        self.assertEqual(result["selected"]["model"], "codex")
+        self.assertEqual([c["model"] for c in result["candidates"]], ["codex", "fable"])
+        self.assertEqual(result["review"], "independent")
+
+    def test_override_reviewer_is_selected_when_other_company_is_over_ceiling(self):
+        self.serve(self.data({"provider": "codex", "windows": [W("5 hours", 99)]}))
+        result = self.run_choose(self.review_pair(), role="big_review", writer_company="Anthropic")
+        self.assertEqual(result["selected"]["model"], "fable")
+        self.assertNotIn("quota_ceiling_reached", result)
+
+    def test_same_company_reviewer_without_override_is_still_excluded(self):
+        self.serve(self.data({"provider": "codex", "windows": [W("5 hours", 99)]}))
+        pair = self.review_pair()
+        del pair[1]["independent_override"]
+        result = self.run_choose(pair, role="big_review", writer_company="Anthropic")
+        self.assertIsNone(result["selected"])
+        self.assertTrue(result["quota_ceiling_reached"])
+
+    def test_false_override_does_not_count_as_independent(self):
+        self.serve(self.data({"provider": "codex", "windows": [W("5 hours", 99)]}))
+        pair = self.review_pair()
+        pair[1]["independent_override"] = False
+        result = self.run_choose(pair, role="big_review", writer_company="Anthropic")
+        self.assertIsNone(result["selected"])
+
+
 class ConfigValidationTests(unittest.TestCase):
     roles = lambda self, **extra: {"roles": {"writer": [cand(**extra)]}}
 
@@ -225,6 +258,18 @@ class ConfigValidationTests(unittest.TestCase):
                           {"via": "claude", "model": "m"}, {"via": "host", "model": "m"}):
             validate_config({"roles": {"writer": [{**candidate, "company": "X", "quota_provider": "codex"}]}})
 
+
+    def test_independent_override_accepts_true_on_every_candidate_kind(self):
+        for candidate in ({"via": "codex", "profile": "p"}, {"via": "claude", "model": "m"},
+                          {"via": "host", "model": "m"}, {"via": "pi", "provider": "p", "model": "m"},
+                          {"via": "gemini", "model": "m"}):
+            validate_config({"roles": {"big_review": [{**candidate, "company": "X", "independent_override": True}]}})
+
+    def test_independent_override_rejects_non_boolean(self):
+        for bad in ("true", 1, None, []):
+            with self.assertRaises(ValueError):
+                validate_config({"roles": {"big_review": [
+                    {"via": "host", "model": "m", "company": "X", "independent_override": bad}]}})
 
 if __name__ == "__main__":
     unittest.main()
