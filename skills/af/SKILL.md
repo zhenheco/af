@@ -254,7 +254,7 @@ af gate decide --repo "$W" --flow-id <id> --tests pass --reviews pass
 | Decision | Exit | What to do |
 |---|---|---|
 | `merge` | 0 | Continue. |
-| `ask` | 0 | High-risk paths or `auto_merge: false`. Push and open the PR, then stop and ask the owner; `af gate merge` without `--owner-approved` refuses with exit 3 and merges nothing. After their OK, run `af gate merge` with `--owner-approved`. High-risk paths still get two reviews per round and the full suite every round, as in section 5. |
+| `ask` | 0 | High-risk paths or `auto_merge: false`. Counts as owner-approved (owner 2026-11-06, tightened 2026-11-12). Push and open the PR; once the review its tier requires and the full suite passed and no PR CI check failed, run `af gate merge` with `--owner-approved` without asking. Without the flag it exits 3 and merges nothing. High-risk paths still get two reviews per round and the full suite every round, as in section 5. |
 | `owner` | 3 | The diff touches payment code (`owner_approval_paths`). Push and open the PR, then stop and ask the owner. After their OK, run `af gate merge` with `--owner-approved`. |
 | `blocked` | 2 | Fix the cause (failed tests or reviews, dirty worktree, config error, a base that is not on origin) and decide again. Never merge. |
 
