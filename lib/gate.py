@@ -213,12 +213,15 @@ def flow_remotes(root, worktree):
         for name in git(path, "remote").stdout.split(): remotes.setdefault(name, path)
     return remotes
 
-def network_git(repo, *args):
+def network_git(repo, remote, *args):
     try:
         result = subprocess.run(["git", "-C", str(repo), *args], text=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
                                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        # A killed fetch keeps nothing, so a plain retry would time out again.
+        raise RuntimeError(f"git {args[0]} failed: {exc}; run git fetch {remote} by hand in {repo} and retry") from exc
+    except OSError as exc:
         raise RuntimeError(f"git {args[0]} failed: {exc}") from exc
     if result.returncode: raise RuntimeError(result.stderr.strip() or f"git {args[0]} failed")
     return result.stdout
@@ -233,10 +236,10 @@ def change_base(root, worktree, flow_id, recorded, head):
     remote = "origin" if "origin" in remotes else next(iter(remotes))
     # Ask the remote: the local refs/remotes/<remote>/HEAD can be missing or stale.
     found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$",
-                      network_git(remotes[remote], "ls-remote", "--symref", remote, "HEAD"), re.M)
+                      network_git(remotes[remote], remote, "ls-remote", "--symref", remote, "HEAD"), re.M)
     if not found: raise RuntimeError(f"{remote} does not report a default branch")
     default, tracking = found[1], f"refs/remotes/{remote}/{found[1]}"
-    network_git(remotes[remote], "fetch", "--no-tags", remote, f"+refs/heads/{default}:{tracking}")
+    network_git(remotes[remote], remote, "fetch", "--no-tags", remote, f"+refs/heads/{default}:{tracking}")
     merged = git(worktree, "merge-base", "--all", head, tracking, check=False)
     if merged.returncode > 1: raise RuntimeError(merged.stderr.strip() or "git merge-base failed")
     bases = merged.stdout.split()

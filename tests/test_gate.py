@@ -1276,7 +1276,19 @@ class GateCommandTests(unittest.TestCase):
         flow, base_sha = self.origin_flow("gate-unreachable")
         (self.base / "origin.git").rename(self.base / "gone.git")
         self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), base_sha)
-        self.assert_base_blocked(flow, "gate-unreachable", "origin")
+        self.assert_base_blocked(flow, "gate-unreachable", "does not appear to be a git repository")
+
+    def test_a_failed_fetch_blocks_even_when_ls_remote_works_and_a_tracking_ref_exists(self):
+        flow, base_sha = self.origin_flow("gate-fetch-fails")
+        landed = self.push_main({"auth/login.py": "new\n"})
+        origin = self.base / "origin.git"
+        # Without its tree the new tip is still advertised but cannot be packed.
+        tree = git(origin, "rev-parse", f"{landed}^{{tree}}")
+        (origin / "objects" / tree[:2] / tree[2:]).unlink()
+        self.assertIn(landed, git(flow, "ls-remote", "--symref", "origin", "HEAD"))
+        self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), base_sha)
+        self.assert_base_blocked(flow, "gate-fetch-fails", tree)
+        self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), base_sha)
 
     def test_a_remote_without_a_default_branch_blocks(self):
         flow, base_sha = self.origin_flow("gate-no-default")
@@ -1286,6 +1298,7 @@ class GateCommandTests(unittest.TestCase):
     def test_several_remotes_without_origin_block(self):
         flow, _ = self.origin_flow("gate-two-remotes")
         git(self.repo, "remote", "rename", "origin", "upstream")
+        git(self.repo, "remote", "add", "fork", str(self.bare_remote("fork.git")))
         self.assert_base_blocked(flow, "gate-two-remotes", "several remotes and none is named origin")
 
     def test_unrelated_histories_block(self):
@@ -1309,8 +1322,10 @@ class GateCommandTests(unittest.TestCase):
         import gate
         for error in (subprocess.TimeoutExpired("git", 60), OSError("no git")):
             with self.subTest(error=error), mock.patch.object(gate.subprocess, "run", side_effect=error) as run:
-                with self.assertRaises(RuntimeError):
-                    gate.network_git(self.repo, "ls-remote", "origin")
+                with self.assertRaises(RuntimeError) as raised:
+                    gate.network_git(self.repo, "origin", "ls-remote", "origin")
+                self.assertEqual("run git fetch origin by hand" in str(raised.exception),
+                                 isinstance(error, subprocess.TimeoutExpired), raised.exception)
                 self.assertEqual(run.call_args.kwargs["timeout"], 60)
                 self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
 
