@@ -380,12 +380,19 @@ class GateCommandTests(unittest.TestCase):
         self.assertEqual(report["owner_approval_paths"], [])
 
 
+    def bare_remote(self, name):
+        """A bare repo holding the current branch, with HEAD pointing at it."""
+        remote = self.base / name
+        branch = git(self.repo, "branch", "--show-current")
+        git(self.base, "init", "-q", "--bare", str(remote))
+        git(self.repo, "push", "-q", str(remote), branch)
+        git(remote, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        return remote
+
     def add_origin(self, set_head=True):
-        origin = self.base / "origin.git"
-        git(self.base, "init", "-q", "--bare", str(origin))
+        origin = self.bare_remote("origin.git")
         git(self.repo, "remote", "add", "origin", str(origin))
         branch = git(self.repo, "branch", "--show-current")
-        git(self.repo, "push", "-q", "origin", branch)
         git(self.repo, "fetch", "-q", "origin")
         if set_head:
             git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{branch}")
@@ -441,7 +448,7 @@ class GateCommandTests(unittest.TestCase):
         gh.chmod(0o755)
         # gh needs a remote; without any remote gate merge squashes locally instead.
         if "gh-fixture" not in git(self.repo, "remote").split():
-            git(self.repo, "remote", "add", "gh-fixture", "https://example.invalid/o/r.git")
+            git(self.repo, "remote", "add", "gh-fixture", str(self.bare_remote("gh-fixture.git")))
         self.env["GH_LOG"] = str(self.gh_log)
         self.env["FAKE_GH_STATE_OUT"] = json.dumps({"state": "MERGED"})
         self.required_checks()
@@ -611,7 +618,7 @@ class GateCommandTests(unittest.TestCase):
     def test_merge_uses_gh_when_only_the_primary_checkout_config_has_a_remote(self):
         worktree, _ = self.local_flow("gate-local-wtconfig")
         git(self.repo, "config", "extensions.worktreeConfig", "true")
-        git(self.repo, "config", "--worktree", "remote.origin.url", "https://example.invalid/o/r.git")
+        git(self.repo, "config", "--worktree", "remote.origin.url", str(self.bare_remote("origin.git")))
         self.assertEqual(git(worktree, "remote"), "")
         result, report = self.gate_merge(worktree, "gate-local-wtconfig")
         self.assertEqual(result.returncode, 2, result.stdout)
@@ -1161,6 +1168,180 @@ class GateCommandTests(unittest.TestCase):
         self.assertTrue(app.exists())
         self.assertEqual(git(app, "branch", "--show-current"), "feature")
         self.assertEqual(git(self.repo, "branch", "--list", "af/gate-merge-reuse"), "")
+
+    def push_main(self, files):
+        """Another PR lands on origin's main; nothing in self.repo learns about it."""
+        other = self.base / "other-clone"
+        if not other.exists():
+            git(self.base, "clone", "-q", str(self.base / "origin.git"), str(other))
+            for key, value in (("user.email", "other@example.invalid"), ("user.name", "Other"),
+                               ("core.hooksPath", str(self.hooks))):
+                git(other, "config", key, value)
+        for relative, text in files.items():
+            (other / relative).parent.mkdir(parents=True, exist_ok=True)
+            (other / relative).write_text(text)
+        git(other, "add", "-A")
+        git(other, "commit", "-qm", "another PR")
+        git(other, "push", "-q", "origin", "HEAD")
+        return git(other, "rev-parse", "HEAD")
+
+    def merge_main(self, flow, *args):
+        # Fetch by path so no remote-tracking ref moves.
+        git(flow, "fetch", "-q", str(self.base / "origin.git"), "main")
+        git(flow, "merge", "-q", "--no-edit", *args, "FETCH_HEAD")
+
+    def origin_flow(self, flow_id):
+        self.write_gate_config(owner_approval_paths=["payments/"], high_risk_paths=["auth/"])
+        (self.repo / "payments").mkdir()
+        (self.repo / "payments" / "api.py").write_text("old\n")
+        git(self.repo, "add", "payments/api.py")
+        git(self.repo, "commit", "-qm", "payment code")
+        self.add_origin()
+        flow = self.create_flow(flow_id)
+        self.commit_file(flow, flow_id, "docs/notes.md")
+        return flow, git(flow, "rev-parse", "HEAD^")
+
+    def recorded_base(self, flow_id):
+        return json.loads((self.repo / ".git" / ".af" / "flows" / f"{flow_id}.json").read_text())["base_sha"]
+
+    def assert_base_blocked(self, flow, flow_id, reason):
+        """decide and merge both block on the change base, and merge never reaches gh."""
+        self.install_gh()
+        for run in (self.decide, self.gate_merge):
+            result, report = run(flow, flow_id)
+            self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stdout)
+            self.assertIn("cannot compute the change base: ", report["reasons"][0])
+            self.assertIn(reason, report["reasons"][0])
+            self.assertEqual(report["head"], git(flow, "rev-parse", "HEAD"))
+            self.assertNotIn("base", report)
+            self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_decide_counts_only_the_flows_files_after_merging_a_new_main(self):
+        flow, base_sha = self.origin_flow("gate-merged-main")
+        landed = self.push_main({"payments/api.py": "fixed\n", "auth/login.py": "new\n"})
+        self.merge_main(flow)
+
+        result, report = self.decide(flow, "gate-merged-main")
+
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"), result.stdout)
+        self.assertEqual((report["high_risk_paths"], report["owner_approval_paths"]), ([], []))
+        self.assertEqual((report["base"], report["head"]), (landed, git(flow, "rev-parse", "HEAD")))
+        self.assertEqual(self.recorded_base("gate-merged-main"), base_sha)
+
+    def test_a_merge_that_undoes_mains_payment_fix_needs_the_owner(self):
+        flow, base_sha = self.origin_flow("gate-undone-fix")
+        landed = self.push_main({"payments/api.py": "fixed\n"})
+        self.merge_main(flow, "--no-commit", "--no-ff")
+        git(flow, "checkout", "-q", base_sha, "--", "payments/api.py")
+        git(flow, "commit", "-qm", "merge main, keep the old payment code")
+        self.install_gh()
+
+        for run in (self.decide, self.gate_merge):
+            result, report = run(flow, "gate-undone-fix")
+            self.assertEqual((result.returncode, report["decision"]), (3, "owner"), result.stdout)
+            self.assertEqual(report["owner_approval_paths"], ["payments/api.py"])
+            self.assertEqual((report["base"], report["head"]), (landed, git(flow, "rev-parse", "HEAD")))
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_a_payment_change_made_after_merging_main_needs_the_owner(self):
+        flow, _ = self.origin_flow("gate-own-payment")
+        self.push_main({"auth/login.py": "new\n"})
+        self.merge_main(flow)
+        self.commit_file(flow, "gate-own-payment", "payments/api.py", "mine\n")
+        result, report = self.decide(flow, "gate-own-payment")
+        self.assertEqual((result.returncode, report["decision"]), (3, "owner"), result.stdout)
+        self.assertEqual((report["high_risk_paths"], report["owner_approval_paths"]), ([], ["payments/api.py"]))
+
+    def test_base_stays_base_sha_when_main_moved_but_was_never_merged(self):
+        flow, base_sha = self.origin_flow("gate-unmerged-main")
+        self.commit_file(flow, "gate-unmerged-main", "auth/session.py")
+        self.push_main({"payments/api.py": "fixed\n"})
+        result, report = self.decide(flow, "gate-unmerged-main")
+        self.assertEqual((result.returncode, report["decision"]), (0, "ask"), result.stdout)
+        self.assertEqual((report["high_risk_paths"], report["owner_approval_paths"]), (["auth/session.py"], []))
+        self.assertEqual(report["base"], base_sha)
+
+    def test_decide_refreshes_a_stale_main_without_a_local_origin_head(self):
+        flow, base_sha = self.origin_flow("gate-stale-refs")
+        git(self.repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        landed = self.push_main({"payments/api.py": "fixed\n"})
+        self.merge_main(flow)
+        self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), base_sha)
+        result, report = self.decide(flow, "gate-stale-refs")
+        self.assertEqual((result.returncode, report["decision"], report["base"]), (0, "merge", landed), result.stdout)
+        self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), landed)
+
+    def test_an_unreachable_remote_blocks_even_with_a_local_tracking_ref(self):
+        flow, base_sha = self.origin_flow("gate-unreachable")
+        (self.base / "origin.git").rename(self.base / "gone.git")
+        self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), base_sha)
+        self.assert_base_blocked(flow, "gate-unreachable", "origin")
+
+    def test_a_remote_without_a_default_branch_blocks(self):
+        flow, base_sha = self.origin_flow("gate-no-default")
+        git(self.base / "origin.git", "update-ref", "--no-deref", "HEAD", base_sha)
+        self.assert_base_blocked(flow, "gate-no-default", "origin does not report a default branch")
+
+    def test_several_remotes_without_origin_block(self):
+        flow, _ = self.origin_flow("gate-two-remotes")
+        git(self.repo, "remote", "rename", "origin", "upstream")
+        self.assert_base_blocked(flow, "gate-two-remotes", "several remotes and none is named origin")
+
+    def test_unrelated_histories_block(self):
+        flow, _ = self.origin_flow("gate-unrelated")
+        git(flow, "reset", "-q", "--hard", git(flow, "commit-tree", "HEAD^{tree}", "-m", "orphan"))
+        self.assert_base_blocked(flow, "gate-unrelated", "no common ancestor")
+
+    def test_several_merge_bases_block(self):
+        flow, _ = self.origin_flow("gate-criss-cross")
+        mine = git(flow, "rev-parse", "HEAD")
+        landed = self.push_main({"auth/login.py": "new\n"})
+        self.merge_main(flow)
+        crossed = git(flow, "commit-tree", "HEAD^{tree}", "-p", landed, "-p", mine, "-m", "crossed")
+        git(flow, "push", "-q", str(self.base / "origin.git"), f"{crossed}:refs/heads/main")
+        self.assert_base_blocked(flow, "gate-criss-cross", "merge main into af/gate-criss-cross and retry")
+
+    def test_network_git_timeout_and_os_error_become_runtime_errors(self):
+        import sys
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / "lib"))
+        import gate
+        for error in (subprocess.TimeoutExpired("git", 60), OSError("no git")):
+            with self.subTest(error=error), mock.patch.object(gate.subprocess, "run", side_effect=error) as run:
+                with self.assertRaises(RuntimeError):
+                    gate.network_git(self.repo, "ls-remote", "origin")
+                self.assertEqual(run.call_args.kwargs["timeout"], 60)
+                self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_every_merge_outcome_reports_base_and_head(self):
+        flow, tip = self.merge_flow("gate-shas")
+        used = (git(self.repo, "rev-parse", "HEAD"), tip)
+        pending = [{"__typename": "CheckRun", "name": "unit", "status": "QUEUED", "conclusion": ""}]
+        for outcome, rollup, required, state, tests in (
+                ("blocked", [], [], "OPEN", "fail"), ("waiting_for_ci", pending, [], "OPEN", "pass"),
+                ("auto", pending, ["unit"], "OPEN", "pass"), ("queued", [], [], "OPEN", "pass"),
+                ("merged", [], [], "MERGED", "pass")):
+            with self.subTest(outcome):
+                self.gh_pr(tip, rollup)
+                self.required_checks(contexts=required)
+                self.env["FAKE_GH_STATE_OUT"] = json.dumps({"state": state})
+                _, report = self.gate_merge(flow, "gate-shas", tests=tests)
+                self.assertEqual(report.get("merge", report["decision"]), outcome)
+                self.assertEqual((report["base"], report["head"]), used)
+        (flow / "README.md").write_text("dirty\n")
+        _, report = self.decide(flow, "gate-shas")
+        self.assertEqual((report["decision"], report["head"]), ("blocked", tip))
+        self.assertNotIn("base", report)
+
+    def test_without_a_remote_the_base_is_the_recorded_base_sha(self):
+        flow, tip = self.local_flow("gate-no-remote")
+        base_sha = self.recorded_base("gate-no-remote")
+        for run in (self.decide, self.gate_merge):
+            result, report = run(flow, "gate-no-remote")
+            self.assertEqual((result.returncode, report["decision"]), (0, "merge"), result.stdout)
+            self.assertEqual((report["base"], report["head"]), (base_sha, tip))
+        self.assertEqual(report["merge"], "merged")
 
     def test_decide_returns_exit_two_for_failed_checks_and_zero_for_merge(self):
         worktree = self.create_flow("gate-exit-status")

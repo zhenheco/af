@@ -202,26 +202,78 @@ def base_off_origin(worktree, base):
     return default.returncode == 0 and git(worktree, "merge-base", "--is-ancestor", str(base),
                                            default.stdout.strip(), check=False).returncode != 0
 
+def flow_remotes(root, worktree):
+    """{remote name: checkout that has it}; a remote may be only in one checkout's per-worktree config."""
+    try:
+        checkouts = (worktree, primary_checkout(root))
+    except RuntimeError:
+        checkouts = (worktree,)
+    remotes = {}
+    for path in checkouts:
+        for name in git(path, "remote").stdout.split(): remotes.setdefault(name, path)
+    return remotes
+
+def network_git(repo, *args):
+    try:
+        result = subprocess.run(["git", "-C", str(repo), *args], text=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"git {args[0]} failed: {exc}") from exc
+    if result.returncode: raise RuntimeError(result.stderr.strip() or f"git {args[0]} failed")
+    return result.stdout
+
+def change_base(root, worktree, flow_id, recorded, head):
+    """Where the flow's changes start: base_sha, or with a remote the merge-base with its default branch."""
+    recorded = git(worktree, "rev-parse", "--verify", f"{recorded}^{{commit}}").stdout.strip()
+    remotes = flow_remotes(root, worktree)
+    if not remotes: return recorded
+    if "origin" not in remotes and len(remotes) > 1:
+        raise RuntimeError("several remotes and none is named origin")
+    remote = "origin" if "origin" in remotes else next(iter(remotes))
+    # Ask the remote: the local refs/remotes/<remote>/HEAD can be missing or stale.
+    found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$",
+                      network_git(remotes[remote], "ls-remote", "--symref", remote, "HEAD"), re.M)
+    if not found: raise RuntimeError(f"{remote} does not report a default branch")
+    default, tracking = found[1], f"refs/remotes/{remote}/{found[1]}"
+    network_git(remotes[remote], "fetch", "--no-tags", remote, f"+refs/heads/{default}:{tracking}")
+    merged = git(worktree, "merge-base", "--all", head, tracking, check=False)
+    if merged.returncode > 1: raise RuntimeError(merged.stderr.strip() or "git merge-base failed")
+    bases = merged.stdout.split()
+    if not bases: raise RuntimeError(f"af/{flow_id} and {remote}'s {default} have no common ancestor")
+    if len(bases) > 1:
+        raise RuntimeError(f"af/{flow_id} and {remote}'s {default} have several merge bases: "
+                           f"merge {default} into af/{flow_id} and retry")
+    return bases[0]
+
 def evaluate(root, args, tip=None):
     """Return (decision result, exit status, flow worktree or None); shared by gate decide and gate merge."""
+    head = tip or flow_head(root, args.flow_id)
+    shas = {"head": head} if head else {}
+    def blocked(reason, worktree):
+        return {"decision": "blocked", "reasons": [reason], **shas}, 2, worktree
     try:
         record, worktree = flow_context(root, args.flow_id)
         config = load_recorded_config(record, root)
     except (RuntimeError, ValueError) as exc:
-        return {"decision": "blocked", "reasons": [f"cannot load required config: {exc}"]}, 2, None
+        return blocked(f"cannot load required config: {exc}", None)
 
-    base = record.get("base_sha")
     if git(worktree, "status", "--porcelain=v1", "-z").stdout:
-        return {"decision": "blocked", "reasons": ["uncommitted changes: run af gate commit first"]}, 2, worktree
-    head = tip or f"refs/heads/af/{args.flow_id}"
+        return blocked("uncommitted changes: run af gate commit first", worktree)
+    try:
+        if not head: raise RuntimeError(f"af/{args.flow_id} does not exist")
+        base = change_base(root, worktree, args.flow_id, record.get("base_sha"), head)
+    except (RuntimeError, ValueError) as exc:
+        return blocked(f"cannot compute the change base: {exc}", worktree)
+    shas["base"] = base
     try:
         high = high_risk_paths(worktree, config.get("high_risk_paths", []), base, head)
         owner = high_risk_paths(worktree, config.get("owner_approval_paths", []), base, head)
     except (RuntimeError, ValueError) as exc:
-        return {"decision": "blocked", "reasons": [f"cannot check changed paths: {exc}"]}, 2, worktree
+        return blocked(f"cannot check changed paths: {exc}", worktree)
     if args.tests != "pass" or args.reviews != "pass":
         decision, reasons = "blocked", ["tests and reviews must pass"]
-    elif base_off_origin(worktree, base):
+    elif base_off_origin(worktree, record.get("base_sha")):
         decision, reasons = "blocked", [OFF_ORIGIN]
     # flows started before the reflection gate carry no require_reflection field and are not blocked
     elif record.get("require_reflection", False) and not has_reflection(evidence_directory(root, args.flow_id)):
@@ -234,8 +286,8 @@ def evaluate(root, args, tip=None):
         decision, reasons = "ask", ["auto_merge is disabled"]
     else:
         decision, reasons = "merge", []
-    return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner},
-            DECISION_STATUS[decision], worktree)
+    return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner,
+             **shas}, DECISION_STATUS[decision], worktree)
 
 FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
 AUTO_MERGE_MUTATION = ("mutation($id: ID!, $oid: GitObjectID!) { enablePullRequestAutoMerge(input: "
@@ -325,11 +377,7 @@ def merge_flow(root, args):
         return {**result, "decision": "blocked", "reasons": [reason]}, 2
 
     # A remote in either the primary checkout's or the flow worktree's config means the PR path.
-    try:
-        checkouts = (primary_checkout(root), worktree)
-    except RuntimeError:
-        checkouts = (worktree,)  # merge_locally blocks on the same error if there is no remote either
-    if not any(git(path, "remote").stdout.split() for path in checkouts):
+    if not flow_remotes(root, worktree):
         return merge_locally(root, args, result, tip)
     need_pr = "push the tested tip and open the PR first"
     view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json",
