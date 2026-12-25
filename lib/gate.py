@@ -87,7 +87,7 @@ def focused_command(repo, command, files):
 
 def run_test_suite(repo, config, suite, files=None):
     if files and suite != "focused":
-        raise ValueError("--files works only with --suite focused; the full suite always runs all of tests.full")
+        raise ValueError(f"--files works only with --suite focused, not --suite {suite}, which always runs whole")
     if suite == "local":
         command, field = config.get("ci_evidence", {}).get("local_test"), "ci_evidence.local_test"
     else:
@@ -451,6 +451,7 @@ def local_test_passed(root, flow_id, command, head):
             run = json.loads(path.read_text())
         except (OSError, ValueError):
             return False  # it could be a newer failed local run
+        if not isinstance(run, dict): return False
         if run.get("scope") == "local":
             return (run.get("command") == command and run.get("head") == head
                     and run.get("exit_status") == 0 and run.get("passed") is True)

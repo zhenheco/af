@@ -629,8 +629,10 @@ class GateCommandTests(unittest.TestCase):
 
     def test_files_are_refused_with_the_full_suite(self):
         flow = self.files_flow("gate-files-full", full="files-test {files}")
-        self.assert_files_refused(flow, "gate-files-full", "--files works only with --suite focused",
-                                  "--files", "tests/a.py", suite="full")
+        for suite in ("full", "local"):
+            self.assert_files_refused(flow, "gate-files-full",
+                                      f"--files works only with --suite focused, not --suite {suite}",
+                                      "--files", "tests/a.py", suite=suite)
 
     def test_a_placeholder_without_files_is_refused(self):
         flow = self.files_flow("gate-files-missing")
@@ -1630,6 +1632,23 @@ class GateCommandTests(unittest.TestCase):
         self.commit_file(worktree, "ci-local", "docs/more.md")
         self.ci_pr(git(worktree, "rev-parse", "HEAD"))
         self.assert_ci_blocked(worktree, "ci-local", reason)
+
+    def test_ci_tests_are_refused_when_the_latest_evidence_is_unreadable(self):
+        worktree, tip = self.ci_flow("ci-corrupt", local_test="fake-test native")
+        self.assertEqual(self.run_af("gate", "test", "--repo", worktree, "--flow-id", "ci-corrupt",
+                                     "--suite", "local").returncode, 0)
+        newest = next(self.repo.glob(".git/.af/evidence/ci-corrupt")) / "gate-test-99999999T999999.json"
+        for text in ("nope", "[]"):
+            with self.subTest(text):
+                newest.write_text(text)
+                self.assert_ci_blocked(worktree, "ci-corrupt", "no passing local_test run at the flow head")
+
+    def test_merge_waits_for_a_pending_check_that_ci_evidence_does_not_list(self):
+        worktree, tip = self.ci_flow("ci-pending")
+        self.ci_pr(tip, [self.check_run(), self.check_run("slow", status="IN_PROGRESS", conclusion="")])
+        result, report = self.gate_merge(worktree, "ci-pending", tests="ci")
+        self.assertEqual((result.returncode, report["merge"]), (4, "waiting_for_ci"), report)
+        self.assertFalse([call for call in self.gh_calls() if call.startswith(("pr merge", "api graphql"))])
 
     def test_the_local_suite_needs_a_configured_command(self):
         for name, setup in (("unset", {}), ("none", {"ci_evidence": self.CI})):
