@@ -487,6 +487,24 @@ af.config.json""".splitlines()
         self.assertEqual(config_digest(config), config_digest({**raw, "high_risk_paths": ["billing/", "auth/"]}))
 
 
+    def test_ci_evidence_must_name_the_repo_the_checks_and_the_local_test(self):
+        good = {"repo": "o/r", "checks": ["gate"], "local_test": ""}
+        for value in (good, {**good, "checks": ["a", "b / c"], "local_test": "make native"}):
+            config, _ = load_config(self.write_json(self.base / "ci.json", {"ci_evidence": value}), env=self.env)
+            self.assertEqual(config["ci_evidence"], value)
+        bad = [None, [], {}, {**good, "extra": 1}, *({k: v for k, v in good.items() if k != key} for key in good)]
+        bad += [{**good, "repo": value} for value in ("", "r", "o/r/x", "https://github.com/o/r", "o/r\n", 1, None)]
+        bad += [{**good, "checks": value} for value in ([], "gate", [""], [" "], [1], None)]
+        bad += [{**good, "local_test": value} for value in (None, " ", [], 1)]
+        for value in bad:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                load_config(self.write_json(self.base / "ci.json", {"ci_evidence": value}), env=self.env)
+
+    def test_ci_evidence_is_not_inherited_from_the_global_config(self):
+        self.write_json(self.global_config, {"ci_evidence": {"repo": "o/r", "checks": ["gate"], "local_test": ""}})
+        config, _ = load_config(self.write_json(self.base / "project.json", {}), env=self.env)
+        self.assertNotIn("ci_evidence", config)
+
     def test_independent_override_loads_and_changes_digest(self):
         role = lambda **extra: {"roles": {"big_review": [
             {"via": "host", "model": "claude-fable-5-2", "company": "Anthropic", **extra}]}}

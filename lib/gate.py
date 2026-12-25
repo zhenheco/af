@@ -87,9 +87,12 @@ def focused_command(repo, command, files):
 
 def run_test_suite(repo, config, suite, files=None):
     if files and suite != "focused":
-        raise ValueError("--files works only with --suite focused; the full suite always runs all of tests.full")
-    command = config.get("tests", {}).get(suite)
-    if not command: raise RuntimeError(f"tests.{suite} is not configured")
+        raise ValueError(f"--files works only with --suite focused, not --suite {suite}, which always runs whole")
+    if suite == "local":
+        command, field = config.get("ci_evidence", {}).get("local_test"), "ci_evidence.local_test"
+    else:
+        command, field = config.get("tests", {}).get(suite), f"tests.{suite}"
+    if not command: raise RuntimeError(f"{field} is not configured")
     if suite == "focused": command = focused_command(repo, command, files)
     timeout = float(config.get("test_timeout_minutes", 30)) * 60
     started = time.monotonic()
@@ -216,12 +219,14 @@ def add_gate_parser(commands):
     for name in ("test", "decide", "merge"):
         action = add_flow_args(actions.add_parser(name))
         if name == "test":
-            action.add_argument("--suite", choices=("focused", "full"), required=True)
+            action.add_argument("--suite", choices=("focused", "full", "local"), required=True,
+                                help="local runs ci_evidence.local_test, the tests PR CI does not run")
             action.add_argument("--files", nargs="+", action="extend", metavar="FILE",
                                 help="with --suite focused: run only these test files, relative to the repository root "
                                      "(replaces {files} in tests.focused)")
         else:
-            action.add_argument("--tests", choices=("pass", "fail", "pending"), required=True)
+            action.add_argument("--tests", choices=("pass", "fail", "pending", "ci"), required=True,
+                                help="ci: af itself checks the PR's CI at the flow head (needs ci_evidence in the config)")
             action.add_argument("--reviews", choices=("pass", "fail", "pending"), required=True)
         if name == "merge":
             action.add_argument("--owner-approved", action="store_true",
@@ -318,7 +323,7 @@ def evaluate(root, args, tip=None):
         owner = high_risk_paths(worktree, config.get("owner_approval_paths", []), base, head)
     except (RuntimeError, ValueError) as exc:
         return blocked(f"cannot check changed paths: {exc}", worktree)
-    if args.tests != "pass" or args.reviews != "pass":
+    if args.tests not in ("pass", "ci") or args.reviews != "pass":
         decision, reasons = "blocked", ["tests and reviews must pass"]
     elif base_off_origin(worktree, record.get("base_sha")):
         decision, reasons = "blocked", [OFF_ORIGIN]
@@ -333,8 +338,14 @@ def evaluate(root, args, tip=None):
         decision, reasons = "ask", ["auto_merge is disabled"]
     else:
         decision, reasons = "merge", []
+    evidence = {}
+    if args.tests == "ci" and decision != "blocked":
+        try:
+            evidence["ci_evidence"] = ci_evidence(root, worktree, args.flow_id, config, head)
+        except RuntimeError as exc:
+            decision, reasons = "blocked", [f"no CI evidence for the tests: {exc}"]
     return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner,
-             **shas}, DECISION_STATUS[decision], worktree)
+             **evidence, **shas}, DECISION_STATUS[decision], worktree)
 
 FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
 AUTO_MERGE_MUTATION = ("mutation($id: ID!, $oid: GitObjectID!) { enablePullRequestAutoMerge(input: "
@@ -370,12 +381,12 @@ def gh_json(worktree, *args):
     except ValueError as exc:
         raise RuntimeError(f"gh {' '.join(args[:2])} returned invalid JSON: {exc}") from exc
 
-def required_checks(worktree, base):
+def required_checks(worktree, base, repo="{owner}/{repo}"):
     """Names GitHub auto-merge waits for on the base branch (protection plus rulesets); raises when unreadable."""
     if not base: raise RuntimeError("cannot read required checks: the pull request has no base branch")
-    branch = gh_json(worktree, "api", f"repos/{{owner}}/{{repo}}/branches/{base}")
+    branch = gh_json(worktree, "api", f"repos/{repo}/branches/{base}")
     # The rules endpoint returns 30 rules per page; --slurp wraps all pages in one outer array.
-    pages = gh_json(worktree, "api", f"repos/{{owner}}/{{repo}}/rules/branches/{base}", "--paginate", "--slurp")
+    pages = gh_json(worktree, "api", f"repos/{repo}/rules/branches/{base}", "--paginate", "--slurp")
 
     def shaped(value, kind, what, required=False):
         if value is None and not required: return kind()
@@ -407,6 +418,62 @@ def required_checks(worktree, base):
             names.update(contexts(shaped(parameters.get("required_status_checks"), list, "rule checks"), "rule checks"))
     return names
 
+PR_FIELDS = "id,number,url,state,headRefOid,baseRefName,statusCheckRollup"
+
+def check_outcome(item):
+    if "state" in item: return item["state"] or "unknown"
+    if item.get("status") != "COMPLETED": return item.get("status") or "unknown"
+    return item.get("conclusion") or "unknown"
+
+def passed_checks(worktree, repo, names, pr, head):
+    """Names of the listed and GitHub-required checks when all of them succeeded on this PR at head; else raises."""
+    rollup = pr.get("statusCheckRollup") or [] if isinstance(pr, dict) else None
+    if not isinstance(rollup, list) or not all(isinstance(item, dict) for item in rollup):
+        raise RuntimeError("unexpected pull request data from gh")
+    number = pr.get("number")
+    if str(pr.get("url")).casefold() != f"https://github.com/{repo}/pull/{number}".casefold():
+        raise RuntimeError(f"the pull request {pr.get('url')} is not in {repo}")
+    if pr.get("state") != "OPEN": raise RuntimeError(f"PR {number} is not open")
+    if pr.get("headRefOid") != head: raise RuntimeError(f"PR {number} is not at the flow head {head[:12]}")
+    names = sorted({*names, *required_checks(worktree, pr.get("baseRefName"), repo)})
+    problems = []
+    for name in names:
+        # Several runs can share a name; every one of them must have succeeded.
+        outcomes = {check_outcome(item) for item in rollup if check_name(item) == name} or {"missing"}
+        problems += [f"{name} ({outcome})" for outcome in sorted(outcomes - {"SUCCESS"})]
+    if problems: raise RuntimeError(f"checks without success on PR {number}: {', '.join(problems)}")
+    return names
+
+def local_test_passed(root, flow_id, command, head):
+    """Whether the latest recorded local suite run passed this command at head."""
+    for path in sorted(evidence_directory(root, flow_id).glob("gate-test-*.json"), reverse=True):
+        try:
+            run = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False  # it could be a newer failed local run
+        if not isinstance(run, dict): return False
+        if run.get("scope") == "local":
+            return (run.get("command") == command and run.get("head") == head
+                    and run.get("exit_status") == 0 and run.get("passed") is True)
+    return False
+
+def ci_evidence(root, worktree, flow_id, config, head):
+    """Proof that PR CI, plus the local_test CI does not cover, passed at head; raises RuntimeError without it."""
+    settings = config.get("ci_evidence")
+    if not settings: raise RuntimeError("ci_evidence is not configured for this repository")
+    if not flow_remotes(root, worktree):
+        raise RuntimeError("a merge without a Git remote needs the local full suite (--tests pass)")
+    repo, local_test = settings["repo"], settings["local_test"]
+    if local_test and not local_test_passed(root, flow_id, local_test, head):
+        raise RuntimeError(f"no passing local_test run at the flow head {head[:12]}: run af gate test --suite local")
+    pr = gh_json(worktree, "pr", "view", f"af/{flow_id}", "--json", PR_FIELDS)
+    checks = passed_checks(worktree, repo, settings["checks"], pr, head)
+    return {"repo": repo, "pr": pr["number"], "checks": checks, "local_test": local_test}
+
+def ci_note(result):
+    ci = result.get("ci_evidence")
+    return [f"tests proven by CI on PR {ci['pr']}: {', '.join(ci['checks'])}"] if ci else []
+
 def merge_flow(root, args):
     # One tip SHA for every check and the merge itself, so a branch moved mid-gate cannot slip through.
     tip = flow_head(root, args.flow_id)
@@ -427,8 +494,7 @@ def merge_flow(root, args):
     if not flow_remotes(root, worktree):
         return merge_locally(root, args, result, tip)
     need_pr = "push the tested tip and open the PR first"
-    view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json",
-                  "id,number,url,state,headRefOid,baseRefName,statusCheckRollup")
+    view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json", PR_FIELDS)
     try:
         pr = json.loads(view.stdout) if view.returncode == 0 else None
     except ValueError:
@@ -438,6 +504,17 @@ def merge_flow(root, args):
             or pr.get("state") != "OPEN" or pr.get("headRefOid") != tip):
         return blocked(f"no open pull request at the tested tip {tip[:12]}: {need_pr}")
     result = {**result, "pr": pr.get("number"), "url": pr.get("url")}
+
+    proven = result.get("ci_evidence")
+    if proven:
+        # evaluate read the PR earlier; the data this merge acts on must still prove the same thing.
+        try:
+            checks = passed_checks(worktree, proven["repo"], proven["checks"], pr, tip)
+            if pr["number"] != proven["pr"] or checks != proven["checks"]:
+                raise RuntimeError("the pull request or its required checks differ")
+        except RuntimeError as exc:
+            del result["ci_evidence"]
+            return blocked(f"CI evidence changed before the merge: {exc}")
 
     failing, pending = classify_checks(rollup)
     if failing: return blocked(f"CI is failing: {', '.join(failing)}")
@@ -573,14 +650,16 @@ def run_gate(args):
 
     if args.gate_action == "decide":
         result, status, _ = evaluate(root, args)
-        log_decision(root, args.flow_id, "gate-decide", result["decision"], "; ".join(result["reasons"]))
+        log_decision(root, args.flow_id, "gate-decide", result["decision"],
+                     "; ".join([*result["reasons"], *ci_note(result)]))
         return emit(result, status)
     if args.gate_action == "merge":
         target = decision_target(root, args.flow_id)  # resolve before merge_flow removes the worktree and branch
         result, status = merge_flow(root, args)
         # The row keeps the decision next to the merge outcome, so an approved ask never reads as a plain merge.
         append_decision(target, "gate-merge", result.get("merge", result["decision"]),
-                        "; ".join([f"decision {result['decision']}", *result.get("reasons", [])]))
+                        "; ".join([f"decision {result['decision']}", *result.get("reasons", []),
+                                   *ci_note(result)]))
         return emit(result, status)
 
     try:

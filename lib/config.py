@@ -12,7 +12,8 @@ import subprocess
 FIELDS = {"roles", "quota_stop", "quota_ceiling_percent", "quota_retry_minutes",
           "worker_timeout_minutes", "test_timeout_minutes", "stale_after_minutes",
           "skill_dirs", "auto_merge", "high_risk_paths", "owner_approval_paths", "tests", "record_retention",
-          "max_repair_attempts", "max_escalations", "max_dispatches", "require_reflection", "lessons_path"}
+          "max_repair_attempts", "max_escalations", "max_dispatches", "require_reflection", "lessons_path",
+          "ci_evidence"}
 
 # Global lists of gitignore-style globs that every project config inherits.
 PATH_BASELINES = ("high_risk_paths", "owner_approval_paths")
@@ -289,6 +290,18 @@ def validate_config(config):
     tests = require_object(config.get("tests", {}), "tests", {"focused", "full"})
     if any(not isinstance(command, str) or not command for command in tests.values()):
         raise ValueError("test commands must be nonempty strings")
+    if "ci_evidence" in config:
+        fields = {"repo", "checks", "local_test"}
+        ci = require_object(config["ci_evidence"], "ci_evidence", fields)
+        if set(ci) != fields:
+            raise ValueError("ci_evidence needs repo, checks and local_test")
+        if not isinstance(ci["repo"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", ci["repo"]):
+            raise ValueError("ci_evidence.repo must be OWNER/NAME on github.com")
+        if (not isinstance(ci["checks"], list) or not ci["checks"]
+                or any(not isinstance(name, str) or not name.strip() for name in ci["checks"])):
+            raise ValueError("ci_evidence.checks must be a nonempty array of check names")
+        if not isinstance(ci["local_test"], str) or (ci["local_test"] and not ci["local_test"].strip()):
+            raise ValueError('ci_evidence.local_test must be a command, or "" when CI runs every test')
     retention = require_object(config.get("record_retention", {}), "record_retention",
                                {"archive_after_days", "archive_dir", "delete_after_days"})
     for field in ("archive_after_days", "delete_after_days"):

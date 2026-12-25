@@ -435,11 +435,13 @@ class GateCommandTests(unittest.TestCase):
                       "printf '%s\\n' \"$*\" >> \"$GH_LOG\"\n"
                       "case \"$1 $2\" in\n"
                       "  'pr view') out=$FAKE_GH_VIEW_OUT err=$FAKE_GH_VIEW_ERR code=${FAKE_GH_VIEW_EXIT:-0}\n"
+                      "    [ -z \"$FAKE_GH_VIEW_LATER\" ] || [ \"$(grep -c '^pr view' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_VIEW_LATER\n"
                       "    case \"$*\" in *' --json state') out=$FAKE_GH_STATE_OUT code=${FAKE_GH_STATE_EXIT:-0};;\n"
                       "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};; esac;;\n"
                       "  'api graphql') out=$FAKE_GH_GRAPHQL_OUT err=$FAKE_GH_GRAPHQL_ERR code=${FAKE_GH_GRAPHQL_EXIT:-0};;\n"
-                      "  'api repos/{owner}/{repo}/branches/'*) out=$FAKE_GH_BRANCH_OUT err=$FAKE_GH_BRANCH_ERR code=${FAKE_GH_BRANCH_EXIT:-0};;\n"
-                      "  'api repos/{owner}/{repo}/rules/branches/'*) out=$FAKE_GH_RULES_OUT err=$FAKE_GH_RULES_ERR code=${FAKE_GH_RULES_EXIT:-0};;\n"
+                      "  'api repos/{owner}/{repo}/branches/'*|'api repos/o/r/branches/'*) out=$FAKE_GH_BRANCH_OUT err=$FAKE_GH_BRANCH_ERR code=${FAKE_GH_BRANCH_EXIT:-0}\n"
+                      "    [ -z \"$FAKE_GH_BRANCH_LATER\" ] || [ \"$(grep -c '/branches/main$' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_BRANCH_LATER;;\n"
+                      "  'api repos/{owner}/{repo}/rules/branches/'*|'api repos/o/r/rules/branches/'*) out=$FAKE_GH_RULES_OUT err=$FAKE_GH_RULES_ERR code=${FAKE_GH_RULES_EXIT:-0};;\n"
                       "  'pr merge') [ -z \"$FAKE_GH_MERGE_TOUCH\" ] || touch \"$FAKE_GH_MERGE_TOUCH\"\n"
                       "    out=$FAKE_GH_MERGE_OUT err=$FAKE_GH_MERGE_ERR code=${FAKE_GH_MERGE_EXIT:-0};;\n"
                       "  *) echo \"unexpected gh call: $*\" >&2; exit 99;;\n"
@@ -627,8 +629,10 @@ class GateCommandTests(unittest.TestCase):
 
     def test_files_are_refused_with_the_full_suite(self):
         flow = self.files_flow("gate-files-full", full="files-test {files}")
-        self.assert_files_refused(flow, "gate-files-full", "--files works only with --suite focused",
-                                  "--files", "tests/a.py", suite="full")
+        for suite in ("full", "local"):
+            self.assert_files_refused(flow, "gate-files-full",
+                                      f"--files works only with --suite focused, not --suite {suite}",
+                                      "--files", "tests/a.py", suite=suite)
 
     def test_a_placeholder_without_files_is_refused(self):
         flow = self.files_flow("gate-files-missing")
@@ -1488,6 +1492,230 @@ class GateCommandTests(unittest.TestCase):
             self.assertEqual((result.returncode, report["decision"]), (0, "merge"), result.stdout)
             self.assertEqual((report["base"], report["head"]), (base_sha, tip))
         self.assertEqual(report["merge"], "merged")
+
+    CI = {"repo": "o/r", "checks": ["gate"], "local_test": ""}
+
+    def check_run(self, name="gate", status="COMPLETED", conclusion="SUCCESS"):
+        return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
+
+    def ci_flow(self, flow_id, path="docs/notes.md", **settings):
+        """A flow whose config trusts CI, with an open PR at the tip and a green gate check."""
+        self.write_gate_config(ci_evidence={**self.CI, **settings})
+        worktree, tip = self.merge_flow(flow_id, path)
+        self.ci_pr(tip)
+        return worktree, tip
+
+    def ci_pr(self, tip, rollup=None, **extra):
+        self.gh_pr(tip, [self.check_run()] if rollup is None else rollup,
+                   **{"url": "https://github.com/O/r/pull/7", **extra})
+
+    def assert_ci_blocked(self, worktree, flow_id, reason):
+        """Both decide and merge refuse, and nothing is merged or enabled."""
+        for run in (lambda: self.decide(worktree, flow_id, tests="ci"),
+                    lambda: self.gate_merge(worktree, flow_id, "--owner-approved", tests="ci")):
+            result, report = run()
+            self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+            self.assertIn(reason, report["reasons"][0])
+            self.assertNotIn("ci_evidence", report)
+        self.assertFalse([call for call in self.gh_calls() if call.startswith(("pr merge", "api graphql"))])
+
+    def test_ci_tests_are_refused_when_the_repository_did_not_enable_them(self):
+        worktree, tip = self.merge_flow("ci-off")
+        self.ci_pr(tip)
+        self.assert_ci_blocked(worktree, "ci-off", "ci_evidence is not configured")
+        self.assertEqual(self.gh_calls(), [])
+        result, report = self.decide(worktree, "ci-off")
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"))
+        self.assertNotIn("ci_evidence", report)
+
+    def test_ci_tests_replace_the_local_full_suite_when_everything_passed(self):
+        worktree, tip = self.ci_flow("ci-green")
+        self.required_checks(contexts=["unit"], rules=["legacy"])
+        self.ci_pr(tip, [self.check_run(), self.check_run("unit"),
+                         {"__typename": "StatusContext", "context": "legacy", "state": "SUCCESS"},
+                         self.check_run("optional", conclusion="SKIPPED")])
+        result, report = self.decide(worktree, "ci-green", tests="ci")
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"), report)
+        self.assertEqual(report["ci_evidence"], {"repo": "o/r", "pr": 7, "checks": ["gate", "legacy", "unit"],
+                                                 "local_test": ""})
+        self.assertIn("api repos/o/r/branches/main", self.gh_calls())
+        log = next(self.repo.glob(".git/.af/evidence/ci-green/decisions.tsv"))
+        self.assertIn("tests proven by CI on PR 7: gate, legacy, unit", log.read_text())
+        result, report = self.gate_merge(worktree, "ci-green", tests="ci")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+        self.assertIn(f"pr merge 7 --squash --match-head-commit {tip}", self.gh_calls())
+        self.assertEqual(log.read_text().count("tests proven by CI on PR 7"), 2)
+        self.assertFalse(self.test_log.exists() and "fake-test" in self.test_log.read_text())
+
+    def test_ci_tests_need_the_configured_repository_and_an_open_pr_at_the_tip(self):
+        worktree, tip = self.ci_flow("ci-pr")
+        cases = [("sha", {"headRefOid": "0" * 40}, "is not at the flow head"),
+                 ("no sha", {"headRefOid": None}, "is not at the flow head"),
+                 ("repo", {"url": "https://github.com/o/other/pull/7"}, "is not in o/r"),
+                 ("repo prefix", {"url": "https://github.com/o/r2/pull/7"}, "is not in o/r"),
+                 ("host", {"url": "https://example.invalid/o/r/pull/7"}, "is not in o/r"),
+                 ("no url", {"url": None}, "is not in o/r"),
+                 ("closed", {"state": "CLOSED"}, "is not open")]
+        for name, extra, reason in cases:
+            with self.subTest(name):
+                self.ci_pr(tip, **extra)
+                self.assert_ci_blocked(worktree, "ci-pr", reason)
+
+    def test_ci_tests_need_every_listed_and_required_check_to_succeed(self):
+        worktree, tip = self.ci_flow("ci-checks", checks=["gate", "e2e"])
+        gate, e2e = self.check_run(), self.check_run("e2e")
+        cases = [("empty", [], "gate (missing)"), ("null", None, "gate (missing)"),
+                 ("missing", [gate], "e2e (missing)"),
+                 ("other name", [gate, self.check_run("e2e (1)")], "e2e (missing)"),
+                 ("rerun pending", [gate, e2e, self.check_run("e2e", "QUEUED", "")], "e2e (QUEUED)"),
+                 ("no conclusion", [gate, self.check_run("e2e", conclusion=None)], "e2e (unknown)")]
+        cases += [(word, [gate, self.check_run("e2e", conclusion=word)], f"e2e ({word})") for word in
+                  ("FAILURE", "SKIPPED", "CANCELLED", "NEUTRAL", "TIMED_OUT", "ACTION_REQUIRED", "STALE")]
+        cases += [(word, [gate, self.check_run("e2e", word, "")], f"e2e ({word})") for word in
+                  ("IN_PROGRESS", "QUEUED")]
+        cases += [(f"context {word}", [gate, {"context": "e2e", "state": word}], f"e2e ({word})") for word in
+                  ("PENDING", "EXPECTED", "FAILURE", "ERROR")]
+        for name, rollup, reason in cases:
+            with self.subTest(name):
+                self.ci_pr(tip, rollup if rollup is not None else [])
+                if rollup is None: self.ci_pr(tip, statusCheckRollup=None)
+                self.assert_ci_blocked(worktree, "ci-checks", reason)
+        for required in ({"contexts": ["unit"]}, {"rules": ["unit"]}):
+            with self.subTest(required=required):
+                self.required_checks(**required)
+                self.ci_pr(tip, [gate, e2e])
+                self.assert_ci_blocked(worktree, "ci-checks", "unit (missing)")
+
+    def test_ci_tests_are_refused_when_github_cannot_be_read(self):
+        worktree, tip = self.ci_flow("ci-unreadable")
+        for name, broken, reason in (
+                ("pr view fails", {"FAKE_GH_VIEW_EXIT": "1", "FAKE_GH_VIEW_ERR": "HTTP 502"}, "HTTP 502"),
+                ("pr view bad json", {"FAKE_GH_VIEW_OUT": "nope"}, "invalid JSON"),
+                ("pr view not an object", {"FAKE_GH_VIEW_OUT": "[]"}, "unexpected"),
+                ("rollup not a list", {"FAKE_GH_VIEW_OUT": json.dumps({
+                    "number": 7, "url": "https://github.com/o/r/pull/7", "state": "OPEN", "headRefOid": tip,
+                    "baseRefName": "main", "statusCheckRollup": {"gate": "SUCCESS"}})}, "unexpected"),
+                ("branch api fails", {"FAKE_GH_BRANCH_EXIT": "1", "FAKE_GH_BRANCH_ERR": "HTTP 403"}, "HTTP 403"),
+                ("rules api fails", {"FAKE_GH_RULES_EXIT": "1", "FAKE_GH_RULES_ERR": "HTTP 500"}, "HTTP 500")):
+            with self.subTest(name):
+                saved = dict(self.env)
+                self.env.update(broken)
+                self.assert_ci_blocked(worktree, "ci-unreadable", reason)
+                self.env = saved
+
+    def test_ci_tests_need_a_passing_local_test_at_the_same_head(self):
+        worktree, tip = self.ci_flow("ci-local", local_test="fake-test native")
+        reason = "no passing local_test run at the flow head"
+        def gate_test(suite):
+            return self.run_af("gate", "test", "--repo", worktree, "--flow-id", "ci-local", "--suite", suite)
+        self.assert_ci_blocked(worktree, "ci-local", reason)
+        self.assertEqual(gate_test("full").returncode, 0)
+        self.assert_ci_blocked(worktree, "ci-local", reason)
+
+        self.assertEqual(gate_test("local").returncode, 0)
+        self.assertIn("native", self.test_log.read_text())
+        self.assertEqual(gate_test("focused").returncode, 0)  # a later run of another suite does not hide it
+        result, report = self.decide(worktree, "ci-local", tests="ci")
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"), report)
+        self.assertEqual(report["ci_evidence"]["local_test"], "fake-test native")
+
+        self.test_bin.write_text("#!/bin/sh\nexit 1\n")
+        self.assertEqual(gate_test("local").returncode, 1)  # the latest local run decides
+        self.assert_ci_blocked(worktree, "ci-local", reason)
+        self.test_bin.write_text("#!/bin/sh\nexit 0\n")
+        (worktree / "dirty.txt").write_text("x")
+        gate_test("local")
+        (worktree / "dirty.txt").unlink()
+        self.assert_ci_blocked(worktree, "ci-local", reason)
+
+        self.assertEqual(gate_test("local").returncode, 0)
+        self.commit_file(worktree, "ci-local", "docs/more.md")
+        self.ci_pr(git(worktree, "rev-parse", "HEAD"))
+        self.assert_ci_blocked(worktree, "ci-local", reason)
+
+    def test_ci_tests_are_refused_when_the_latest_evidence_is_unreadable(self):
+        worktree, tip = self.ci_flow("ci-corrupt", local_test="fake-test native")
+        self.assertEqual(self.run_af("gate", "test", "--repo", worktree, "--flow-id", "ci-corrupt",
+                                     "--suite", "local").returncode, 0)
+        newest = next(self.repo.glob(".git/.af/evidence/ci-corrupt")) / "gate-test-99999999T999999.json"
+        for text in ("nope", "[]"):
+            with self.subTest(text):
+                newest.write_text(text)
+                self.assert_ci_blocked(worktree, "ci-corrupt", "no passing local_test run at the flow head")
+
+    def test_merge_waits_for_a_pending_check_that_ci_evidence_does_not_list(self):
+        worktree, tip = self.ci_flow("ci-pending")
+        self.ci_pr(tip, [self.check_run(), self.check_run("slow", status="IN_PROGRESS", conclusion="")])
+        result, report = self.gate_merge(worktree, "ci-pending", tests="ci")
+        self.assertEqual((result.returncode, report["merge"]), (4, "waiting_for_ci"), report)
+        self.assertFalse([call for call in self.gh_calls() if call.startswith(("pr merge", "api graphql"))])
+
+    def test_the_local_suite_needs_a_configured_command(self):
+        for name, setup in (("unset", {}), ("none", {"ci_evidence": self.CI})):
+            with self.subTest(name):
+                self.write_gate_config(**setup)
+                worktree = self.create_flow(f"ci-suite-{name}")
+                result = self.run_af("gate", "test", "--repo", worktree, "--flow-id", f"ci-suite-{name}",
+                                     "--suite", "local")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("ci_evidence.local_test is not configured", result.stdout)
+
+    def test_ci_tests_are_checked_again_when_the_head_moves_after_the_decision(self):
+        worktree, tip = self.ci_flow("ci-moved")
+        self.assertEqual(self.decide(worktree, "ci-moved", tests="ci")[0].returncode, 0)
+        self.commit_file(worktree, "ci-moved", "docs/more.md")
+        self.assert_ci_blocked(worktree, "ci-moved", "is not at the flow head")
+        self.ci_pr(git(worktree, "rev-parse", "HEAD"), [self.check_run(status="IN_PROGRESS", conclusion="")])
+        self.assert_ci_blocked(worktree, "ci-moved", "gate (IN_PROGRESS)")
+
+    def test_merge_checks_ci_again_on_the_pr_it_is_about_to_merge(self):
+        worktree, tip = self.ci_flow("ci-again")
+        green = self.env["FAKE_GH_VIEW_OUT"]
+        for name, rollup, extra in (("skipped rerun", [self.check_run(conclusion="SKIPPED")], {}),
+                                    ("gone", [], {}), ("other pr", None, {"number": 8, "url": "https://github.com/o/r/pull/8"})):
+            with self.subTest(name):
+                self.gh_log.unlink(missing_ok=True)
+                self.ci_pr(tip, rollup, **extra)
+                self.env.update(FAKE_GH_VIEW_LATER=self.env["FAKE_GH_VIEW_OUT"], FAKE_GH_VIEW_OUT=green)
+                result, report = self.gate_merge(worktree, "ci-again", tests="ci")
+                self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), report)
+                self.assertIn("CI evidence changed", report["reasons"][0])
+                self.assertFalse([call for call in self.gh_calls() if call.startswith("pr merge")])
+
+    def test_merge_blocks_when_github_requires_another_check_after_the_decision(self):
+        worktree, tip = self.ci_flow("ci-required-later")
+        self.ci_pr(tip, [self.check_run(), self.check_run("unit")])
+        before = self.env["FAKE_GH_BRANCH_OUT"]
+        self.required_checks(contexts=["unit"])
+        self.env.update(FAKE_GH_BRANCH_LATER=self.env["FAKE_GH_BRANCH_OUT"], FAKE_GH_BRANCH_OUT=before)
+        result, report = self.gate_merge(worktree, "ci-required-later", tests="ci")
+        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), report)
+        self.assertIn("CI evidence changed", report["reasons"][0])
+        self.assertFalse([call for call in self.gh_calls() if call.startswith("pr merge")])
+
+    def test_ci_tests_change_neither_reviews_nor_owner_approval(self):
+        self.write_gate_config(ci_evidence=self.CI, owner_approval_paths=["payments/"], high_risk_paths=["auth/"])
+        for flow_id, path, decision, status in (("ci-owner", "payments/a.py", "owner", 3),
+                                                ("ci-ask", "auth/a.py", "ask", 0)):
+            with self.subTest(decision):
+                worktree, tip = self.merge_flow(flow_id, path)
+                self.ci_pr(tip)
+                result, report = self.decide(worktree, flow_id, tests="ci")
+                self.assertEqual((result.returncode, report["decision"]), (status, decision))
+                result, report = self.gate_merge(worktree, flow_id, tests="ci")
+                self.assertEqual((result.returncode, report["decision"]), (3, decision))
+                self.assertFalse([call for call in self.gh_calls() if call.startswith("pr merge")])
+                for reviews in ("fail", "pending"):
+                    result, report = self.decide(worktree, flow_id, tests="ci", reviews=reviews)
+                    self.assertEqual((result.returncode, report["reasons"]), (2, ["tests and reviews must pass"]))
+
+    def test_ci_tests_do_not_apply_to_a_merge_without_a_remote(self):
+        self.write_gate_config(ci_evidence=self.CI)
+        worktree, tip = self.local_flow("ci-no-remote")
+        self.assert_ci_blocked(worktree, "ci-no-remote", "without a Git remote")
+        self.assertEqual(self.gh_calls(), [])
+        result, report = self.gate_merge(worktree, "ci-no-remote")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
 
     def test_decide_returns_exit_two_for_failed_checks_and_zero_for_merge(self):
         worktree = self.create_flow("gate-exit-status")
