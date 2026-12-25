@@ -564,6 +564,137 @@ class GateCommandTests(unittest.TestCase):
         git(self.repo, "remote", "remove", "gh-fixture")
         self.assert_local_blocked(worktree, "gate-local-focused", "no passing full-suite test run at the tip")
 
+    def files_flow(self, flow_id, focused="files-test {files}", full="fake-test full"):
+        """A flow whose files-test command logs the number of arguments it got, then one argument per line."""
+        script = self.bin / "files-test"
+        script.write_text("#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" >> \"$TEST_LOG\"\n")
+        script.chmod(0o755)
+        self.config.write_text(json.dumps({"tests": {"focused": focused, "full": full},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": []}))
+        flow = self.create_flow(flow_id)
+        (flow / "tests").mkdir()
+        for name in ("a.py", "b.py"):
+            (flow / "tests" / name).write_text("")
+        return flow
+
+    def gate_files(self, flow, flow_id, *args, suite="focused"):
+        return self.run_af("gate", "test", "--repo", flow, "--flow-id", flow_id, "--suite", suite, *args)
+
+    def files_evidence(self, flow_id):
+        directory = self.repo / ".git" / ".af" / "evidence" / flow_id
+        return [json.loads(path.read_text()) for path in sorted(directory.glob("gate-test-*.json"))]
+
+    def assert_files_refused(self, flow, flow_id, reason, *args, suite="focused"):
+        result = self.gate_files(flow, flow_id, *args, suite=suite)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIs(report["passed"], False)
+        self.assertIn(reason, report["error"])
+        self.assertFalse(self.test_log.exists(), "a refused run must not execute any test command")
+        self.assertEqual(self.files_evidence(flow_id), [])
+
+    def test_focused_files_runs_only_the_named_files_and_records_them(self):
+        flow = self.files_flow("gate-files", "files-test {files} --quiet")
+        for files in (["tests/a.py"], ["tests/a.py", "tests/b.py"]):
+            self.test_log.unlink(missing_ok=True)
+            result = self.gate_files(flow, "gate-files", "--files", *files)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.test_log.read_text().splitlines(), [str(len(files) + 1), *files, "--quiet"])
+            evidence = self.files_evidence("gate-files")[-1]
+            self.assertEqual(evidence["command"], f"files-test {' '.join(files)} --quiet")
+            self.assertEqual(evidence["files"], files)
+            self.assertEqual(evidence["scope"], "focused")
+            # The test files are untracked here, so the run keeps its result but the evidence is no pass for the commit.
+            self.assertEqual((evidence["passed"], evidence["exit_status"]), (False, 0))
+
+    def test_repeated_files_options_add_up(self):
+        flow = self.files_flow("gate-files-twice")
+        result = self.gate_files(flow, "gate-files-twice", "--files", "tests/a.py", "--files", "tests/b.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.test_log.read_text().splitlines(), ["2", "tests/a.py", "tests/b.py"])
+
+    def test_focused_files_never_lets_the_shell_interpret_a_file_name(self):
+        flow = self.files_flow("gate-files-shell")
+        names = ["with space.py", "x$(touch pwned).py", "x`touch pwned`.py", "x;touch pwned;.py", "it's.py",
+                 'dq".py', "*.py", "$HOME.py", "x\ny.py", "{files}.py"]
+        for name in names:
+            (flow / name).write_text("")
+        result = self.gate_files(flow, "gate-files-shell", "--files", *names)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.test_log.read_text(), "".join(f"{line}\n" for line in [len(names), *names]))
+        self.assertFalse((flow / "pwned").exists())
+        self.assertEqual(self.files_evidence("gate-files-shell")[-1]["files"], names)
+
+    def test_files_are_refused_with_the_full_suite(self):
+        flow = self.files_flow("gate-files-full", full="files-test {files}")
+        self.assert_files_refused(flow, "gate-files-full", "--files works only with --suite focused",
+                                  "--files", "tests/a.py", suite="full")
+
+    def test_a_placeholder_without_files_is_refused(self):
+        flow = self.files_flow("gate-files-missing")
+        self.assert_files_refused(flow, "gate-files-missing", "tests.focused contains {files}: name the test files")
+
+    def test_files_without_a_placeholder_are_refused(self):
+        flow = self.files_flow("gate-files-none", focused="fake-test focused")
+        self.assert_files_refused(flow, "gate-files-none", "tests.focused has no {files} placeholder",
+                                  "--files", "tests/a.py")
+
+    def test_an_unusable_placeholder_is_refused(self):
+        commands = ("files-test {files} {files}", "sh -c 'files-test {files}'", 'files-test "{files}"',
+                    'sh -c "files-test {files} x"', "files-test --only={files}", "files-test {files}.bak",
+                    "echo `files-test {files} x`", "files-test all # {files}", "sh <<EOF\nfiles-test {files} \nEOF",
+                    "{files}", " {files}")
+        for index, command in enumerate(commands):
+            with self.subTest(command=command):
+                flow = self.files_flow(f"gate-files-bad-{index}", focused=command)
+                self.assert_files_refused(flow, f"gate-files-bad-{index}",
+                                          "{files} must appear once in tests.focused, as its own unquoted word after the command",
+                                          "--files", "tests/a.py")
+
+    def test_unsafe_or_missing_files_are_refused(self):
+        flow = self.files_flow("gate-files-unsafe")
+        outside = self.base / "outside.py"
+        outside.write_text("")
+        (flow / "link.py").symlink_to(outside)
+        (flow / "-k.py").write_text("")
+        unsafe = "must be relative to the repository, without '..' or a leading '-'"
+        for value, reason in ((str(flow / "tests" / "a.py"), unsafe), ("tests/../tests/a.py", unsafe),
+                              ("../outside.py", unsafe), ("-k.py", unsafe), ("", unsafe),
+                              ("tests/missing.py", "is not an existing file"), ("tests", "is not an existing file"),
+                              ("link.py", "leads outside the repository")):
+            with self.subTest(value=value):
+                # One bad value refuses the whole run, even next to a good one.
+                self.assert_files_refused(flow, "gate-files-unsafe", reason, "--files", "tests/a.py", f"--files={value}")
+
+    def test_the_full_suite_ignores_the_focused_placeholder(self):
+        flow = self.files_flow("gate-files-full-same")
+        result = self.gate_files(flow, "gate-files-full-same", suite="full")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.test_log.read_text().splitlines(), ["full"])
+        evidence = self.files_evidence("gate-files-full-same")[-1]
+        self.assertEqual((evidence["command"], evidence["scope"]), ("fake-test full", "full"))
+        self.assertNotIn("files", evidence)
+
+    def test_a_command_without_a_placeholder_is_unchanged(self):
+        flow = self.files_flow("gate-files-legacy", focused="fake-test focused")
+        result = self.gate_files(flow, "gate-files-legacy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.test_log.read_text().splitlines(), ["focused"])
+        evidence = self.files_evidence("gate-files-legacy")[-1]
+        self.assertEqual((evidence["command"], evidence["scope"]), ("fake-test focused", "focused"))
+        self.assertNotIn("files", evidence)
+
+    def test_merge_without_a_remote_blocks_a_focused_files_run(self):
+        flow = self.files_flow("gate-files-merge")
+        self.commit_file(flow, "gate-files-merge", "tests/a.py")
+        self.commit_file(flow, "gate-files-merge", "tests/b.py")
+        tested = self.gate_files(flow, "gate-files-merge", "--files", "tests/a.py", "tests/b.py")
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+        self.assertIs(self.files_evidence("gate-files-merge")[-1]["passed"], True)
+        self.install_gh()
+        git(self.repo, "remote", "remove", "gh-fixture")
+        self.assert_local_blocked(flow, "gate-files-merge", "no passing full-suite test run at the tip")
+
     def test_gate_test_records_the_head_from_before_the_run_and_fails_if_it_moved(self):
         mover = self.bin / "move-test"
         mover.write_text("#!/bin/sh\ngit commit -q --allow-empty -m moved\nexit 0\n")  # runs in the flow worktree
