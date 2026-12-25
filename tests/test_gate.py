@@ -439,7 +439,8 @@ class GateCommandTests(unittest.TestCase):
                       "    case \"$*\" in *' --json state') out=$FAKE_GH_STATE_OUT code=${FAKE_GH_STATE_EXIT:-0};;\n"
                       "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};; esac;;\n"
                       "  'api graphql') out=$FAKE_GH_GRAPHQL_OUT err=$FAKE_GH_GRAPHQL_ERR code=${FAKE_GH_GRAPHQL_EXIT:-0};;\n"
-                      "  'api repos/{owner}/{repo}/branches/'*|'api repos/o/r/branches/'*) out=$FAKE_GH_BRANCH_OUT err=$FAKE_GH_BRANCH_ERR code=${FAKE_GH_BRANCH_EXIT:-0};;\n"
+                      "  'api repos/{owner}/{repo}/branches/'*|'api repos/o/r/branches/'*) out=$FAKE_GH_BRANCH_OUT err=$FAKE_GH_BRANCH_ERR code=${FAKE_GH_BRANCH_EXIT:-0}\n"
+                      "    [ -z \"$FAKE_GH_BRANCH_LATER\" ] || [ \"$(grep -c '/branches/main$' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_BRANCH_LATER;;\n"
                       "  'api repos/{owner}/{repo}/rules/branches/'*|'api repos/o/r/rules/branches/'*) out=$FAKE_GH_RULES_OUT err=$FAKE_GH_RULES_ERR code=${FAKE_GH_RULES_EXIT:-0};;\n"
                       "  'pr merge') [ -z \"$FAKE_GH_MERGE_TOUCH\" ] || touch \"$FAKE_GH_MERGE_TOUCH\"\n"
                       "    out=$FAKE_GH_MERGE_OUT err=$FAKE_GH_MERGE_ERR code=${FAKE_GH_MERGE_EXIT:-0};;\n"
@@ -1652,7 +1653,7 @@ class GateCommandTests(unittest.TestCase):
         worktree, tip = self.ci_flow("ci-again")
         green = self.env["FAKE_GH_VIEW_OUT"]
         for name, rollup, extra in (("skipped rerun", [self.check_run(conclusion="SKIPPED")], {}),
-                                    ("gone", [], {}), ("other pr", None, {"number": 8})):
+                                    ("gone", [], {}), ("other pr", None, {"number": 8, "url": "https://github.com/o/r/pull/8"})):
             with self.subTest(name):
                 self.gh_log.unlink(missing_ok=True)
                 self.ci_pr(tip, rollup, **extra)
@@ -1661,6 +1662,17 @@ class GateCommandTests(unittest.TestCase):
                 self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), report)
                 self.assertIn("CI evidence changed", report["reasons"][0])
                 self.assertFalse([call for call in self.gh_calls() if call.startswith("pr merge")])
+
+    def test_merge_blocks_when_github_requires_another_check_after_the_decision(self):
+        worktree, tip = self.ci_flow("ci-required-later")
+        self.ci_pr(tip, [self.check_run(), self.check_run("unit")])
+        before = self.env["FAKE_GH_BRANCH_OUT"]
+        self.required_checks(contexts=["unit"])
+        self.env.update(FAKE_GH_BRANCH_LATER=self.env["FAKE_GH_BRANCH_OUT"], FAKE_GH_BRANCH_OUT=before)
+        result, report = self.gate_merge(worktree, "ci-required-later", tests="ci")
+        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), report)
+        self.assertIn("CI evidence changed", report["reasons"][0])
+        self.assertFalse([call for call in self.gh_calls() if call.startswith("pr merge")])
 
     def test_ci_tests_change_neither_reviews_nor_owner_approval(self):
         self.write_gate_config(ci_evidence=self.CI, owner_approval_paths=["payments/"], high_risk_paths=["auth/"])
