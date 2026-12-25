@@ -604,6 +604,8 @@ class GateCommandTests(unittest.TestCase):
             self.assertEqual(evidence["command"], f"files-test {' '.join(files)} --quiet")
             self.assertEqual(evidence["files"], files)
             self.assertEqual(evidence["scope"], "focused")
+            # The test files are untracked here, so the run keeps its result but the evidence is no pass for the commit.
+            self.assertEqual((evidence["passed"], evidence["exit_status"]), (False, 0))
 
     def test_repeated_files_options_add_up(self):
         flow = self.files_flow("gate-files-twice")
@@ -640,12 +642,13 @@ class GateCommandTests(unittest.TestCase):
     def test_an_unusable_placeholder_is_refused(self):
         commands = ("files-test {files} {files}", "sh -c 'files-test {files}'", 'files-test "{files}"',
                     'sh -c "files-test {files} x"', "files-test --only={files}", "files-test {files}.bak",
-                    "echo `files-test {files} x`")
+                    "echo `files-test {files} x`", "files-test all # {files}", "sh <<EOF\nfiles-test {files} \nEOF",
+                    "{files}", " {files}")
         for index, command in enumerate(commands):
             with self.subTest(command=command):
                 flow = self.files_flow(f"gate-files-bad-{index}", focused=command)
                 self.assert_files_refused(flow, f"gate-files-bad-{index}",
-                                          "{files} must appear once in tests.focused, as its own unquoted word",
+                                          "{files} must appear once in tests.focused, as its own unquoted word after the command",
                                           "--files", "tests/a.py")
 
     def test_unsafe_or_missing_files_are_refused(self):

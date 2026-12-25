@@ -74,13 +74,14 @@ def focused_command(repo, command, files):
     before, after = command.split(FILES_PLACEHOLDER, 1)
     try:
         shlex.split(before)
-        # Inside quotes or backticks the shell would parse the quoted names a second time and could execute them.
-        usable = before.count("`") % 2 == 0
+        # Quotes, backticks and heredocs could execute a file name; after a comment the names would be ignored.
+        usable = bool(before.strip()) and before.count("`") % 2 == 0 and "#" not in before and "<<" not in before
     except ValueError:  # an open quote
         usable = False
     if (not usable or FILES_PLACEHOLDER in after or not (before[-1:] or " ").isspace()
             or not (after[:1] or " ").isspace()):
-        raise ValueError("{files} must appear once in tests.focused, as its own unquoted word")
+        raise ValueError("{files} must appear once in tests.focused, as its own unquoted word after the command, "
+                         "with no '#' or '<<' before it")
     check_test_files(repo, files)
     return before + " ".join(shlex.quote(path) for path in files) + after
 
