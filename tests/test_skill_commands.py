@@ -100,10 +100,12 @@ class SkillCommandContractTests(unittest.TestCase):
             "tests.focused", "tests.full", "record_retention.archive_after_days",
             "record_retention.archive_dir", "record_retention.delete_after_days",
             "max_repair_attempts", "max_escalations", "max_dispatches", "require_reflection", "lessons_path",
+            "ci_evidence",
         }
         self.assertEqual(documented, expected)
         example = json.loads((ROOT / "af.config.example.json").read_text())
-        self.assertEqual(set(example), FIELDS)
+        # The example is copied as is, so the opt-in ci_evidence stays out of it.
+        self.assertEqual(set(example), FIELDS - {"ci_evidence"})
         self.assertTrue(all(set(candidate) <= {"via", "provider", "model", "profile", "company", "quota_provider", "quota_windows"}
                             for candidates in example["roles"].values() for candidate in candidates))
         self.assertNotIn(429, example["quota_stop"]["exit_statuses"])
