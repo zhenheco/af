@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -48,9 +49,47 @@ def high_risk_paths(repo, patterns, base, head="HEAD"):
             raise RuntimeError(result.stderr.strip() or "git check-ignore failed")
         return sorted(path for path in result.stdout.split("\0") if path)
 
-def run_test_suite(repo, config, suite):
+FILES_PLACEHOLDER = "{files}"
+
+def check_test_files(repo, files):
+    root = Path(repo).resolve()
+    for raw in files:
+        value = Path(raw)
+        if raw.startswith("-") or value.is_absolute() or ".." in value.parts or not value.parts:
+            raise ValueError(f"--files path must be relative to the repository, without '..' or a leading '-': {raw!r}")
+        if not (root / value).is_file():
+            raise ValueError(f"--files path is not an existing file: {raw!r}")
+        if not (root / value).resolve().is_relative_to(root):
+            raise ValueError(f"--files path is a symlink that leads outside the repository: {raw!r}")
+
+def focused_command(repo, command, files):
+    """tests.focused with {files} replaced by the quoted files; never falls back to the unfiltered command."""
+    if not files:
+        if FILES_PLACEHOLDER in command:
+            raise ValueError("tests.focused contains {files}: name the test files with --files <test file>...")
+        return command
+    if FILES_PLACEHOLDER not in command:
+        raise ValueError("tests.focused has no {files} placeholder, so --files cannot limit the run; "
+                         "add {files} to tests.focused or drop --files")
+    before, after = command.split(FILES_PLACEHOLDER, 1)
+    try:
+        shlex.split(before)
+        # Inside quotes or backticks the shell would parse the quoted names a second time and could execute them.
+        usable = before.count("`") % 2 == 0
+    except ValueError:  # an open quote
+        usable = False
+    if (not usable or FILES_PLACEHOLDER in after or not (before[-1:] or " ").isspace()
+            or not (after[:1] or " ").isspace()):
+        raise ValueError("{files} must appear once in tests.focused, as its own unquoted word")
+    check_test_files(repo, files)
+    return before + " ".join(shlex.quote(path) for path in files) + after
+
+def run_test_suite(repo, config, suite, files=None):
+    if files and suite != "focused":
+        raise ValueError("--files works only with --suite focused; the full suite always runs all of tests.full")
     command = config.get("tests", {}).get(suite)
     if not command: raise RuntimeError(f"tests.{suite} is not configured")
+    if suite == "focused": command = focused_command(repo, command, files)
     timeout = float(config.get("test_timeout_minutes", 30)) * 60
     started = time.monotonic()
     try:
@@ -60,7 +99,7 @@ def run_test_suite(repo, config, suite):
     except subprocess.TimeoutExpired as exc:
         code, timed_out, output = 124, True, exc.output or ""
     if isinstance(output, bytes): output = output.decode(errors="replace")
-    return code, {"suite": suite, "command": command, "exit_status": code,
+    return code, {"suite": suite, "command": command, **({"files": files} if files else {}), "exit_status": code,
                   "passed": code == 0, "timed_out": timed_out}, {
                       "duration_seconds": round(time.monotonic() - started, 3),
                       "output_tail": output.splitlines()[-200:]}
@@ -69,7 +108,8 @@ def write_test_evidence(repo, flow_id, result, run, head):
     directory = evidence_directory(repo, flow_id)
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    evidence = {"command": result["command"], "scope": result["suite"], "exit_status": result["exit_status"],
+    evidence = {"command": result["command"], "scope": result["suite"],
+                **({"files": result["files"]} if "files" in result else {}), "exit_status": result["exit_status"],
                 "timed_out": result["timed_out"], "passed": result["passed"], **run, "head": head}
     (directory / f"gate-test-{stamp}.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
 
@@ -176,6 +216,9 @@ def add_gate_parser(commands):
         action = add_flow_args(actions.add_parser(name))
         if name == "test":
             action.add_argument("--suite", choices=("focused", "full"), required=True)
+            action.add_argument("--files", nargs="+", action="extend", metavar="FILE",
+                                help="with --suite focused: run only these test files, relative to the repository root "
+                                     "(replaces {files} in tests.focused)")
         else:
             action.add_argument("--tests", choices=("pass", "fail", "pending"), required=True)
             action.add_argument("--reviews", choices=("pass", "fail", "pending"), required=True)
@@ -546,7 +589,7 @@ def run_gate(args):
         def dirty():
             return bool(git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout)
         was_dirty = dirty()
-        code, result, run = run_test_suite(worktree, config, args.suite)
+        code, result, run = run_test_suite(worktree, config, args.suite, args.files)
         if flow_head(root, args.flow_id) != start:
             # The result belongs to the start head; a branch moved mid-run never inherits a pass.
             result, code = {**result, "passed": False, "head_moved": True}, code or 2
