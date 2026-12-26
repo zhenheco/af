@@ -835,6 +835,89 @@ class CloudWriterTests(unittest.TestCase):
         after.pop("src/deep")
         self.assertEqual(after, before)
 
+    def assert_kept(self, result, before, path, expected):
+        """The stop asks for an inspection, path is as somebody left it and every other path is as before."""
+        after = self.files()
+        self.assertEqual(after.pop(path, None), expected, result)
+        self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+        self.assertIn("so did the rollback: inspect", result["message"])
+        before = {name: value for name, value in before.items() if name != path}
+        self.assertEqual(after, before)
+
+    def test_a_tracked_file_somebody_changes_around_the_apply_survives_the_rollback(self):
+        self.mode(work="echo two >> src/a.txt; rm src/old.txt; chmod +x src/tool.sh; echo x > src/new.txt")
+        file, script = stat.S_IFREG | 0o644, stat.S_IFREG | 0o755
+        (self.base / "link").symlink_to("mine")
+        link = (self.base / "link").lstat().st_mode
+        a, old = "(root / 'src/a.txt')", "(root / 'src/old.txt')"
+        for name, when, change, path, mode, content in (
+                ("edited", "before", f"{a}.write_text('mine\\n')", "src/a.txt", file, b"mine\n"),
+                ("symlink", "before", f"{a}.unlink(); {a}.symlink_to('mine')", "src/a.txt", link, "mine"),
+                ("mode", "before", f"{a}.chmod(0o755)", "src/a.txt", script, b"one\ntwo\n"),
+                ("mode, nothing applied", "before", f"{a}.chmod(0o755); raise RuntimeError", "src/a.txt", script,
+                 b"one\n"),
+                ("deleted by the patch, edited", "before", f"{old}.write_text('mine\\n')", "src/old.txt", file,
+                 b"mine\n"),
+                ("edited after", "after", f"{a}.write_text('mine\\n')", "src/a.txt", file, b"mine\n"),
+                ("removed after", "after", f"{a}.unlink()", "src/a.txt", None, None),
+                ("recreated after", "after", f"{old}.write_text('mine\\n')", "src/old.txt", file, b"mine\n")):
+            with self.subTest(name=name):
+                self.fresh_job()
+                before = self.files()
+                result = self.run_cloud(runner=self.around_git("apply", **{when: change}))
+                self.assert_kept(result, before, path, (mode, content) if mode else None)
+
+    def test_a_rollback_does_not_follow_a_folder_somebody_replaced(self):
+        self.mode(work="echo two >> src/a.txt; echo two >> src/locked/keep.txt; rm src/old.txt")
+        mine = self.base / "mine"
+        mine.mkdir()
+        before = self.files()
+        for name, content in (("empty", None), ("patch content", "keep\ntwo\n")):
+            with self.subTest(name=name):
+                self.fresh_job()
+                if content: (mine / "keep.txt").write_text(content)
+                result = self.run_cloud(runner=self.around_git(
+                    "apply", after="(root / 'src/locked').rename(root.parent / 'moved'); "
+                                   f"(root / 'src/locked').symlink_to({str(mine)!r}); raise RuntimeError"))
+                self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+                self.assertEqual({path.name: path.read_text() for path in mine.iterdir()},
+                                 {"keep.txt": content} if content else {})
+                after = self.files()
+                for path in ("src/a.txt", "src/old.txt"): self.assertEqual(after.get(path), before[path])
+                (self.worktree / "src/locked").unlink()
+                shutil.rmtree(self.base / "moved")
+
+    def test_a_rollback_restores_modified_files_with_converted_line_ends_modes_and_deletions(self):
+        (self.worktree / ".gitattributes").write_text("*.txt text eol=crlf\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "attributes")
+        for name in ("a.txt", "old.txt"): (self.worktree / "src" / name).unlink()
+        self.fresh_job()
+        self.mode(work="printf 'two\\r\\n' >> src/a.txt; rm src/old.txt; chmod +x src/tool.sh; rm src/locked/keep.txt")
+        before = self.fingerprint()
+        self.assertEqual(before[0]["src/a.txt"][1], b"one\r\n")
+        seen = self.fake / "seen"
+        result = self.run_cloud(runner=self.around_git(
+            "apply", after=f"Path({str(seen)!r}).write_bytes((root / 'src/a.txt').read_bytes()); raise RuntimeError"))
+        self.assertEqual((result["status"], self.state()), ("apply_failed", "submitted"), result)
+        self.assertEqual(seen.read_bytes(), b"one\r\ntwo\r\n")
+        self.assertEqual(self.fingerprint(), before)
+
+    def test_a_rollback_does_not_overwrite_a_file_that_appears_meanwhile(self):
+        root = self.base / "plain"
+        root.mkdir()
+        real = cloud_writer.read_file
+
+        def read_file(path):
+            found = real(path)
+            if path.name == "a" and found is None: path.write_text("mine\n")
+            return found
+
+        old = (b"old\n", 0o644)
+        with mock.patch.object(cloud_writer, "read_file", read_file):
+            self.assertFalse(cloud_writer.restore(root, {"a": old, "b": old}, {}, {"a": None, "b": None}, False))
+        self.assertEqual([(root / name).read_text() for name in "ab"], ["mine\n", "old\n"])
+
     def test_a_rollback_knows_an_added_file_with_converted_line_ends(self):
         (self.worktree / ".gitattributes").write_text("*.txt text eol=crlf\n")
         git(self.worktree, "add", "-A")

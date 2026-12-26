@@ -736,31 +736,42 @@ def record_before(root, changes):
             raise Stop("worktree_conflict", "a path the result touches is not clean in the worktree; nothing was changed")
     return files, folders
 
-def added_files(root, changes, work):
-    """Return {path: (bytes, executable)} of the added files, exactly as git apply will write them."""
+def written_files(root, changes, work):
+    """Return {path: (bytes, executable)} exactly as git apply will write it, None for a path it deletes."""
     env = {"GIT_OBJECT_DIRECTORY": str(work / "objects")}
-    return {path: (git(root, "cat-file", "--filters", f"--path={path}", new_blob, env=env), new_mode == "100755")
-            for path, (old_mode, new_mode, _, new_blob) in changes.items() if old_mode == "000000"}
+    return {path: None if new_mode == "000000" else (
+                git(root, "cat-file", "--filters", f"--path={path}", new_blob, env=env), new_mode == "100755")
+            for path, (_, new_mode, _, new_blob) in changes.items()}
 
-def restore(root, files, folders, added):
-    """Put every touched path back, except a new file that is not the one the patch adds: somebody else made it.
-    Return whether the worktree is verified to be as before."""
+def restore(root, files, folders, written, finished):
+    """Put back every touched path that holds what the patch wrote, or that git removed. Anything else was made by
+    somebody else and stays. Return whether the worktree is verified to be as before."""
+    def in_place(path):  # nothing behind a parent that was replaced, for example by a symlink, is ours
+        return all(directory_mode(root / parent) is not False for parent in parents(path))
     try:
-        for path, expected in added.items():
+        missing = []
+        for path, before in files.items():
             found = read_file(root / path)
-            if found and (found[0], bool(found[1] & 0o100)) == expected: (root / path).unlink()
+            if found == before or not in_place(path): continue
+            now = found and (found[0], bool(found[1] & 0o100))
+            # git removes all old files before it writes the new ones; once it finished, only deleted paths are missing
+            if now != written[path] and (now is not None or finished): continue
+            with contextlib.suppress(OSError):
+                if found: (root / path).unlink()
+                if before is not None: missing.append(path)
         for folder in sorted(folders, key=len, reverse=True):
-            if folders[folder] is None and directory_mode(root / folder) is not None:
+            if folders[folder] is None and directory_mode(root / folder) is not None and in_place(folder):
                 with contextlib.suppress(OSError): (root / folder).rmdir()  # not empty: the check below reports it
         for folder in sorted(folders, key=len):  # git removes directories it empties
-            if folders[folder] is not None and directory_mode(root / folder) is None:
-                (root / folder).mkdir()
-                (root / folder).chmod(folders[folder])
-        for path, before in files.items():
-            if before is None or read_file(root / path) == before: continue
-            (root / path).unlink(missing_ok=True)
-            with open(root / path, "xb") as stream: stream.write(before[0])
-            (root / path).chmod(before[1])
+            if folders[folder] is not None and directory_mode(root / folder) is None and in_place(folder):
+                with contextlib.suppress(OSError):
+                    (root / folder).mkdir()
+                    (root / folder).chmod(folders[folder])
+        for path in missing:
+            if not in_place(path): continue
+            with contextlib.suppress(OSError), open(root / path, "xb") as stream:  # never over a file that appeared
+                stream.write(files[path][0])
+                os.fchmod(stream.fileno(), files[path][1])
         return (all(read_file(root / path) == before for path, before in files.items())
                 and all(directory_mode(root / folder) == mode for folder, mode in folders.items()))
     except Exception:  # whatever went wrong, a person has to look
@@ -774,7 +785,7 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
         check_scope(changes, entries)
         files, folders = record_before(root, changes)
         try:
-            added = added_files(root, changes, Path(work))
+            written = written_files(root, changes, Path(work))
             git(root, "apply", "--check", str(patch_path))
         except GitError:
             raise Stop("apply_failed", "the patch does not apply to the worktree; nothing was changed") from None
@@ -782,14 +793,16 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
     for number in SIGNALS: signal.signal(number, signal.SIG_IGN)
     check_head(root, flow_id, head)
     job.save(state="applying")
+    finished = False
     try:
         git(root, "apply", str(patch_path))
+        finished = True
         done = all(matches(root, path, read_file(root / path), new_mode, new_blob)
                    for path, (_, new_mode, _, new_blob) in changes.items())
     except Exception:  # no kind of failure may leave half a patch behind
         done = False
     if not done:
-        if not restore(root, files, folders, added):
+        if not restore(root, files, folders, written, finished):
             raise Stop("apply_failed", f"the apply failed and so did the rollback: inspect {root}, then move "
                                        f"{job.path} away")
         job.save(state="submitted")
