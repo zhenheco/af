@@ -32,24 +32,27 @@ import unicodedata
 import uuid
 import zlib
 
+from selection import fetch_quotas
 from worktree import validate_flow_id
 
-EXIT_CODES = {"applied": 0, "setup_done": 0, **{status: code for code, status in enumerate((
+EXIT_CODES = {"applied": 0, "setup_done": 0, "handed_over": 0, **{status: code for code, status in enumerate((
     "invalid_request", "setup_required", "account_mismatch", "login_expired", "quota_exhausted", "secrets_found",
     "scan_failed", "too_large", "submission_unknown", "pending_job", "busy", "timeout", "fetch_failed",
     "transcript_missing", "cloud_error", "no_export", "integrity_failed", "scope_violation", "head_moved",
     "worktree_conflict", "apply_failed", "snapshot_failed", "interrupted", "internal_error",
-    "already_applied"), 20)}}
+    "already_applied", "quota_unavailable", "voided"), 20)}}
 
 MAX_BUNDLE_BYTES = 100_000_000
 MAX_PROMPT_BYTES = 100_000  # one argument may hold 128 KiB on Linux
 MAX_PATCH_BYTES = 50_000_000
 MAX_CHUNKS = 10
+NONCE_BYTES = 8
 CHUNK_CHARS = 20_000  # cloud command output over 30,000 characters is truncated
 SUBMIT_SECONDS = 300
 CALL_SECONDS = 300
 STATUS_SECONDS = 20
 MAX_FETCH_FAILURES = 5
+QUOTA_WINDOWS = ("5 hours", "7 days")
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 MARKER = "af-cloud-upload"
 IDENTITY = {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (
@@ -117,11 +120,18 @@ python3 -I -c 'import hashlib, sys; i = int(sys.argv[1]); c = open("/tmp/af-expo
 If step 1 prints AF-EXPORT-TOO-LARGE, skip step 2.
 """
 EXCLUDED_RULES = """\
-- This copy is commit {head} of the project without these paths (an entry ending in / covers everything below it):
+- This copy is commit {source} of the project without these paths (an entry ending in / covers everything below it):
 {excluded}
 - Do not create or change those paths. Run only the tests the task names. Report a failure caused by a missing
   file as a missing file; do not change, skip or weaken any test to get past it.
 """
+SEGMENT = """\
+{prompt}
+
+This is one segment of a larger task. The segments before it are already in this copy; do only this one.
+
+Segment {number} of {total}: {title}
+{task}"""
 
 
 class Stop(Exception):
@@ -320,6 +330,9 @@ def printable(entries):
 
 # --- job record ------------------------------------------------------------------------------
 
+def is_text_list(value):
+    return isinstance(value, list) and all(isinstance(entry, str) for entry in value)
+
 class Job:
     def __init__(self, directory):
         self.path = directory / "job.json"
@@ -334,12 +347,12 @@ class Job:
         try:
             record = json.loads(text)
             state = record["state"]
-            known = state in ("submitting", "applying") or (
+            known = state in ("submitting", "applying", "void") or (
                 state == "applied" and isinstance(record["request"], str)) or (
                 state == "submitted" and SESSION_RE.fullmatch(record["session"])
                 and all(isinstance(record[key], str) for key in ("nonce", "head", "base", "request")))
-            excluded = record.get("excluded", [])
-            known = known and isinstance(excluded, list) and all(isinstance(entry, str) for entry in excluded)
+            known = known and all(is_text_list(record.get(key, [])) for key in ("excluded", "files")) and all(
+                isinstance(record.get(key, ""), str) for key in ("source", "checkpoint", "patch_sha256"))
         except (ValueError, KeyError, TypeError):
             known = False
         self.record = record if known else {"state": "submitting"}
@@ -358,9 +371,110 @@ class Job:
         sync_directory(self.path.parent)
 
 
+# --- segments --------------------------------------------------------------------------------
+
+def valid_segments(segments):
+    def text(value):
+        return isinstance(value, str) and bool(value.strip()) and "\0" not in value and value.encode() is not None
+    try:
+        return isinstance(segments, list) and bool(segments) and all(
+            isinstance(segment, dict) and segment.keys() == {"title", "task"} and all(map(text, segment.values()))
+            and len(segment["title"].splitlines()) == 1 for segment in segments)
+    except UnicodeEncodeError:
+        return False
+
+def read_segments(path):
+    try:
+        segments = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError, RecursionError):
+        segments = None
+    if not valid_segments(segments):
+        raise Stop("invalid_request", '--segments must name a readable JSON file: a list of {"title", "task"}, both '
+                                      "non-empty text, the title on one line")
+    return segments
+
+def save_plan(directory, plan):
+    write_private(directory / "plan.json", json.dumps(plan, indent=1).encode())
+
+def load_plan(directory):
+    """Return the plan or None; one that cannot be read may hold finished work, so it stops everything."""
+    path = directory / "plan.json"
+    try:
+        plan = json.loads(path.read_bytes())
+        done, segments = plan["done"], plan["segments"]
+        if (all(isinstance(plan[key], str) for key in ("request", "head")) and valid_segments(segments)
+                and isinstance(done, list) and len(done) <= len(segments)
+                and all(entry["title"] == segment["title"] and is_text_list(entry["files"])
+                        and all(isinstance(entry[key], str) for key in ("checkpoint", "patch_sha256"))
+                        for entry, segment in zip(done, segments))):
+            return plan
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    raise Stop("pending_job", f"the segment plan is damaged: inspect it, then move {path} away. Nothing was sent")
+
+def unfinished(plan):
+    return bool(plan) and len(plan["done"]) < len(plan["segments"])
+
+def step_requests(plan):
+    return [sha256(json.dumps([plan["request"], number]).encode()) for number in range(len(plan["segments"]))]
+
+def binding_plan(directory, job):
+    """Return the plan, or None when it was never sent: a kill can leave a plan whose first segment has no job record."""
+    plan = load_plan(directory)
+    if plan and not plan["done"] and job.record.get("request") != step_requests(plan)[0]: return None
+    return plan
+
+def record_done(directory, job, plan):
+    """Count the current segment as done if the job record says it was applied; return whether it did."""
+    if not unfinished(plan) or job.state != "applied": return False
+    number = len(plan["done"])
+    if job.record["request"] != step_requests(plan)[number]: return False
+    plan["done"].append({"title": plan["segments"][number]["title"],
+                         **{key: job.record[key] for key in ("checkpoint", "patch_sha256", "files")}})
+    save_plan(directory, plan)
+    return True
+
+def shown_files(plan):
+    names = {path for entry in plan["done"] for path in entry["files"]}
+    return [os.fsencode(path).decode(errors="replace") for path in sorted(names)]
+
+def is_live(job, plan):
+    return job.state in ("submitting", "submitted", "applying") or (job.state != "void" and unfinished(plan))
+
+def lock_is_held(path):
+    """Say whether a run holds the lock, without waiting for it or creating it. Unknown counts as held."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:  # a symlink, for example
+        return True
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)  # shared: two probes must not see each other
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(descriptor)
+
+def cloud_work_is_live(directory):
+    """Say whether a local writer has to wait for a running cloud job or a handover."""
+    if lock_is_held(directory / "lock"): return True  # before the records: a run saves them before it lets go
+    job = Job(directory)
+    job.load()
+    if job.state == "void": return False
+    try:
+        return is_live(job, binding_plan(directory, job))
+    except Stop:
+        return True
+
+
 # --- account ---------------------------------------------------------------------------------
 
 def check_account(account, deadline):
+    """Return the email of the login. It stays in memory: never print or store it."""
     with tempfile.TemporaryDirectory(prefix="af-cloud-") as empty:
         try:
             _, stdout, _ = run(["claude", "auth", "status", "--json"], empty, client_environment(),
@@ -379,6 +493,32 @@ def check_account(account, deadline):
     if (status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty"
             or not isinstance(email, str) or email.rpartition("@")[0] != account):
         raise Stop("account_mismatch", "the cloud login is not the configured account on a claude.ai subscription")
+    return email
+
+def check_quota(email, ceiling):
+    """Stop unless magpie shows exactly this login below the ceiling in both windows. Unlike the selection of
+    local candidates, unknown means no here, and purchased credits do not count."""
+    def refuse(reason):
+        raise Stop("quota_unavailable", f"{reason}; nothing was sent")
+    try:
+        rows = [row for row in fetch_quotas() if isinstance(row, dict) and row.get("provider") == "claude"
+                and row.get("user") == email]
+    except Stop:  # a signal
+        raise
+    except Exception:
+        refuse("the quota list could not be read")
+    if len(rows) != 1:
+        refuse(f"the quota list has {len(rows)} rows for the cloud account instead of one; the account must be in magpie")
+    row, = rows
+    if any(row.get(key) not in (None, False) for key in ("readError", "readDeferred")):
+        refuse("the quota of the cloud account could not be read just now")
+    windows = row.get("windows") if isinstance(row.get("windows"), list) else []
+    for name in QUOTA_WINDOWS:
+        used = [window.get("used") for window in windows if isinstance(window, dict) and window.get("name") == name]
+        if len(used) != 1 or isinstance(used[0], bool) or not isinstance(used[0], (int, float)) or not used[0] >= 0:
+            refuse(f"the quota list has no usable value for the {name} window of the cloud account")
+        if used[0] >= ceiling:
+            refuse(f"the cloud account has used {used[0]}% of its {name} window; the ceiling is {ceiling:g}%")
 
 
 # --- snapshot --------------------------------------------------------------------------------
@@ -624,18 +764,22 @@ def unknown_message(job):
     return ("it is not known whether a cloud session was created, so af will not submit again: check "
             f"https://claude.ai/code, then move {job.path} away")
 
-def prepare_and_submit(args, root, prompt, entries, excluded, job, request, head, deadline):
-    nonce = secrets.token_hex(8)
+def full_prompt(task, entries, excluded, source, base, nonce, name="the prompt"):
+    """Return the complete text for one session, or stop when it is over the limit."""
+    allow_list, exclude_list = ("\n".join(f"- {entry}" for entry in paths) for paths in (entries, excluded))
+    rules = EXCLUDED_RULES.format(source=source, excluded=exclude_list) if excluded else ""
+    full = PROMPT.format(task=task, allowed=allow_list, excluded=rules, base=base, nonce=nonce,
+                         size=CHUNK_CHARS, limit=MAX_CHUNKS)
+    if len(full.encode()) > MAX_PROMPT_BYTES: raise Stop("too_large", f"{name} is over {MAX_PROMPT_BYTES} bytes")
+    return full
+
+def prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request, head, source, deadline):
+    nonce = secrets.token_hex(NONCE_BYTES)
     try:
         with upload_slot() as repo, tempfile.TemporaryDirectory(prefix="af-cloud-") as temporary:
             work = Path(temporary)
-            base = build_snapshot(root, repo, head, excluded)
-            allow_list, exclude_list = ("\n".join(f"- {entry}" for entry in paths) for paths in (entries, excluded))
-            rules = EXCLUDED_RULES.format(head=head, excluded=exclude_list) if excluded else ""
-            full = PROMPT.format(task=prompt, allowed=allow_list, excluded=rules, base=base, nonce=nonce,
-                                 size=CHUNK_CHARS, limit=MAX_CHUNKS)
-            if len(full.encode()) > MAX_PROMPT_BYTES:
-                raise Stop("too_large", f"the prompt is over {MAX_PROMPT_BYTES} bytes")
+            base = build_snapshot(root, repo, source, excluded)
+            full = full_prompt(prompt, entries, excluded, source, base, nonce)
             check_size(repo, work)
             scan(repo, work, "snapshot", deadline)
             message = work / "prompt"
@@ -643,13 +787,15 @@ def prepare_and_submit(args, root, prompt, entries, excluded, job, request, head
             one_file_repository(message, "prompt.txt", full.encode())
             scan(message, work, "prompt", deadline)
             if time.monotonic() >= deadline: raise Stop("timeout", "no time left before the submission; nothing was sent")
+            if plan: save_plan(job.path.parent, plan)  # first, so no submitted segment is without its plan
             job.record = {}
-            job.save(state="submitting", session=None, nonce=nonce, head=head, base=base, request=request,
-                     excluded=excluded)
+            job.save(state="submitting", session=None, nonce=nonce, head=head, source=source, base=base,
+                     request=request, excluded=excluded)
             try:
                 submit(full, args.model, repo, job, deadline)
             except Consent:  # raised after the client is dead: nothing was sent
                 job.forget()
+                if plan and not plan["done"]: job.path.with_name("plan.json").unlink()
                 raise Stop("setup_required", "the client asked for a consent; run `python3 lib/cloud_writer.py setup` "
                                              "in a terminal once") from None
     except (GitError, OSError) as error:
@@ -808,7 +954,7 @@ def scratch_tree(root, record, work):
     (objects / "info/alternates").write_bytes(
         git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects"))
     env = {"GIT_INDEX_FILE": str(work / "index"), "GIT_OBJECT_DIRECTORY": str(objects)}
-    tree = uploaded_tree(root, record["head"], record.get("excluded", []), env)
+    tree = uploaded_tree(root, record.get("source", record["head"]), record.get("excluded", []), env)
     if snapshot_commit(root, tree, env) != record["base"]:
         raise Stop("integrity_failed", "the job record does not describe the uploaded commit; nothing was changed")
     return tree
@@ -872,25 +1018,67 @@ def matches(root, path, found, mode, blob):
     return bool(found) and bool(found[1] & 0o100) == (mode == "100755") and (
         git_text(root, "hash-object", "--stdin", f"--path={path}", stdin=found[0]) == blob)
 
-def record_before(root, changes):
-    """Check that every touched path is clean and return what a rollback needs: files and directories."""
+def record_before(root, changes, committed, source):
+    """Check that every touched path is clean and return what a rollback needs: files and directories. Clean means
+    the index is as committed (tree_entries of HEAD) and the file as in source, the entries of the last checkpoint."""
     index = {}
     for entry in git(root, "ls-files", "-s", "-z").split(b"\0")[:-1]:
         details, _, name = entry.partition(b"\t")
         index.setdefault(os.fsdecode(name), []).append(tuple(details.decode().split(" ")))
-    index_parents = {parent for name in index for parent in parents(name)}
+    # A file an earlier segment deleted is still in the index, but it is not in the way.
+    there = {name for name in index if name in source or name not in committed}
+    there_parents = {parent for name in there for parent in parents(name)}
     files, folders = {}, {}
     for path, (old_mode, _, old_blob, _) in changes.items():
         for parent in parents(path): folders.setdefault(parent, directory_mode(root / parent))
         new = old_mode == "000000"
-        staged = [] if new else [(old_mode, old_blob, "0")]
-        in_the_way = new and (path in index_parents or any(parent in index for parent in parents(path)))
+        mode, _, blob = committed.get(path, "  ").split(" ")
+        staged = [(mode, blob, "0")] if mode else []
+        in_the_way = new and (path in there_parents or any(parent in there for parent in parents(path)))
         clean = all(folders[parent] is not False for parent in parents(path))
         if clean: files[path] = read_file(root / path)
         if (not clean or in_the_way or index.get(path, []) != staged
                 or not matches(root, path, files[path], old_mode, old_blob)):
             raise Stop("worktree_conflict", "a path the result touches is not clean in the worktree; nothing was changed")
     return files, folders
+
+def check_finished(root, plan):
+    """Stop unless the files of all finished segments are as the last of them left them."""
+    if not plan["done"]: return
+    checkpoint = plan["done"][-1]["checkpoint"]
+    try:
+        entries = tree_entries(root, checkpoint)
+    except GitError:
+        raise Stop("integrity_failed", f"the checkpoint {checkpoint} of the finished segments is missing") from None
+    for path in sorted({path for entry in plan["done"] for path in entry["files"]}):
+        mode, _, blob = entries.get(path, "000000 blob ").split(" ")
+        if (any(directory_mode(root / parent) is False for parent in parents(path))
+                or not matches(root, path, read_file(root / path), mode, blob)):
+            raise Stop("worktree_conflict", "a file of a finished segment is no longer as it was applied; compare the "
+                                            f"worktree with the checkpoint {checkpoint}. Nothing was changed")
+
+def make_checkpoint(root, flow_id, head, source, entries, changes, patch_path, work):
+    """Commit source plus the checked patch without touching HEAD, branch or index; return the commit, kept by a ref."""
+    env = {"GIT_INDEX_FILE": str(work / "checkpoint-index")}
+    expected = {**entries, **{path: f"{mode} blob {blob}" for path, (_, mode, _, blob) in changes.items()}}
+    expected = {path: entry for path, entry in expected.items() if not entry.startswith("000000 ")}
+    try:
+        git(root, "read-tree", source, env=env)
+        git(root, "apply", "--cached", str(patch_path), env=env)
+        tree = git_text(root, "write-tree", env=env)
+        if tree_entries(root, tree) != expected:
+            raise Stop("integrity_failed", "the checkpoint is not the checked result; nothing was changed")
+        # Fixed dates: a repeated attempt makes the same commit again and finds its ref.
+        commit = git_text(root, "commit-tree", tree, "-p", head, "-m", "af cloud checkpoint", env=IDENTITY)
+        prefix = f"refs/af/cloud/{flow_id}/"
+        kept = dict(line.split(" ") for line in git_text(
+            root, "for-each-ref", "--format=%(refname) %(objectname)", prefix).splitlines())
+        if commit not in kept.values():
+            number = max((int(name.removeprefix(prefix)) for name in kept), default=0) + 1
+            git(root, "update-ref", f"{prefix}{number}", commit, "", env=IDENTITY)  # "": it must not exist yet
+    except (GitError, ValueError):
+        raise Stop("apply_failed", "the checkpoint commit could not be made; nothing was changed") from None
+    return commit
 
 def written_files(root, changes, work):
     """Return {path: (bytes, executable)} exactly as git apply will write it, None for a path it deletes."""
@@ -933,14 +1121,18 @@ def restore(root, files, folders, written, finished):
     except Exception:  # whatever went wrong, a person has to look
         return False
 
-def verify_and_apply(root, flow_id, job, entries, patch_path):
+def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
     head = job.record["head"]
+    source = job.record.get("source", head)
+    received = sha256(patch_path.read_bytes())
     check_head(root, flow_id, head)
+    if plan: check_finished(root, plan)
     with tempfile.TemporaryDirectory(prefix="af-cloud-") as work:
         tree = scratch_tree(root, job.record, Path(work))
         changes = planned_changes(root, tree, patch_path, Path(work))
         check_scope(changes, entries, job.record.get("excluded", []))
-        files, folders = record_before(root, changes)
+        source_entries = tree_entries(root, source)
+        files, folders = record_before(root, changes, tree_entries(root, head), source_entries)
         try:
             written = written_files(root, changes, Path(work))
             patch = checked_patch(root, tree, Path(work))
@@ -952,10 +1144,12 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
             git(root, "apply", "--check", str(patch_path))
         except GitError:
             raise Stop("apply_failed", "the patch does not apply to the worktree; nothing was changed") from None
+        record = {"files": sorted(changes), "patch_sha256": received, "checkpoint": make_checkpoint(
+            root, flow_id, head, source, source_entries, changes, patch_path, Path(work))} if plan else {}
 
-    for number in SIGNALS: signal.signal(number, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)  # a signal waits until this segment is recorded
     check_head(root, flow_id, head)
-    job.save(state="applying")
+    job.save(state="applying", **record)
     finished = False
     try:
         git(root, "apply", str(patch_path))
@@ -976,22 +1170,8 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
 
 # --- commands --------------------------------------------------------------------------------
 
-def run_job(args, result):
-    if not (math.isfinite(args.timeout) and args.timeout > 0):
-        raise Stop("invalid_request", "--timeout must be a positive number of seconds")
-    deadline = time.monotonic() + args.timeout
-    result["excluded"] = printable(args.exclude_files)
-    entries = check_allow_list(args.allow_files)
-    excluded = check_allow_list(args.exclude_files, "--exclude-files")
-    if any(character in entry for entry in excluded for character in "*?"):
-        raise Stop("invalid_request", "--exclude-files takes no wildcards: name each file, or a directory ending in /")
-    result["excluded"] = excluded
-    try:
-        validate_flow_id(args.flow_id)
-        prompt = sys.stdin.buffer.read().decode()
-    except ValueError:  # also UnicodeDecodeError
-        raise Stop("invalid_request", "the flow id or the encoding of the prompt is invalid") from None
-    if not prompt.strip() or "\0" in prompt: raise Stop("invalid_request", "the prompt is empty or contains NUL")
+def find_worktree(args):
+    """Return (root, HEAD commit, job directory) of the worktree named in args."""
     try:
         root = Path(git_text(args.worktree, "rev-parse", "--show-toplevel")).resolve()
         head = git_text(root, "rev-parse", "--verify", "HEAD^{commit}")
@@ -999,11 +1179,64 @@ def run_job(args, result):
     except GitError:
         raise Stop("invalid_request", "--worktree is not a git worktree with a commit") from None
     if root != Path(args.worktree).resolve(): raise Stop("invalid_request", "--worktree must be the worktree root")
-    result["head"] = head
-    # Only a list that is not empty counts: jobs of the version without it must still resume.
-    request = sha256(json.dumps([prompt, entries, args.model, head, *([excluded] if excluded else [])]).encode())
+    return root, head, common / ".af" / "cloud" / args.flow_id
 
-    directory = common / ".af" / "cloud" / args.flow_id
+def applying_message(root, job):
+    return f"a former run died while applying: inspect {root}, then move {job.path} away"
+
+def run_step(args, root, prompt, entries, excluded, job, plan, request, head, deadline, result):
+    """Bring one task from its current state to applied: the whole job, or the next segment of the plan."""
+    directory = job.path.parent
+    resumed = job.state == "submitted"
+    if plan: check_finished(root, plan)
+    check_head(root, args.flow_id, head)
+    if excluded: check_excluded(tree_entries(root, head), entries, excluded)
+    if not resumed: upload_directory()  # a resumed job needs no upload
+    email = check_account(args.account, deadline)
+    try:
+        if not resumed:
+            check_quota(email, args.quota_ceiling)
+            source = plan["done"][-1]["checkpoint"] if plan and plan["done"] else head
+            prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request, head, source, deadline)
+    finally:
+        result["session"] = job.record.get("session")
+    lines = wait_for_result(job, directory, deadline, fresh=not resumed)
+    patch = read_export(lines, job.record["nonce"], job.record["base"])
+    result["patch_sha256"] = sha256(patch)
+    patch_path = directory / "patch"
+    write_private(patch_path, patch)
+    return verify_and_apply(root, args.flow_id, job, plan, entries, patch_path)
+
+def run_job(args, result):
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        raise Stop("invalid_request", "--timeout must be a positive number of seconds")
+    if not 0 < args.quota_ceiling <= 100:
+        raise Stop("invalid_request", "--quota-ceiling must be above 0 and at most 100")
+    deadline = time.monotonic() + args.timeout
+    result["excluded"] = printable(args.exclude_files)
+    entries = check_allow_list(args.allow_files)
+    excluded = check_allow_list(args.exclude_files, "--exclude-files")
+    if any(character in entry for entry in excluded for character in "*?"):
+        raise Stop("invalid_request", "--exclude-files takes no wildcards: name each file, or a directory ending in /")
+    result["excluded"] = excluded
+    segments = read_segments(args.segments) if args.segments is not None else None
+    try:
+        validate_flow_id(args.flow_id)
+        prompt = sys.stdin.buffer.read().decode()
+    except ValueError:  # also UnicodeDecodeError
+        raise Stop("invalid_request", "the flow id or the encoding of the prompt is invalid") from None
+    if not prompt.strip() or "\0" in prompt: raise Stop("invalid_request", "the prompt is empty or contains NUL")
+    root, head, directory = find_worktree(args)
+    result["head"] = head
+    wanted = None
+    if segments:
+        request = sha256(json.dumps([prompt, segments, entries, excluded, args.model, head]).encode())
+        wanted = {"request": request, "head": head, "segments": segments, "done": []}
+        requests = step_requests(wanted)
+    else:
+        # Only a list that is not empty counts: jobs of the version without it must still resume.
+        requests = [sha256(json.dumps([prompt, entries, args.model, head, *([excluded] if excluded else [])]).encode())]
+
     job = Job(directory)
     if not present(job.path): upload_directory()  # a refused path must not leave a job directory behind
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1012,34 +1245,97 @@ def run_job(args, result):
     with lock(directory / "lock", "another run of this flow's cloud job is active"):
         job.load()
         result["session"] = job.record.get("session")
-        if "head" in job.record and not (job.state == "applied" and job.record["request"] != request):
+        if "head" in job.record and not (job.state == "applied" and job.record["request"] not in requests):
             result.update(head=job.record["head"], excluded=printable(job.record.get("excluded", [])))
+        if job.state == "void":
+            raise Stop("voided", "the cloud work of this flow was handed over to a local writer; nothing was sent or "
+                                 "fetched. `cloud_writer.py handover` prints the handover text again")
         if job.state == "submitting": raise Stop("submission_unknown", unknown_message(job))
-        if job.state == "applying":
-            raise Stop("apply_failed", f"a former run died while applying: inspect {root}, then move {job.path} away")
-        if job.state == "applied" and job.record["request"] == request:
+        if job.state == "applying": raise Stop("apply_failed", applying_message(root, job))
+        plan = binding_plan(directory, job)
+        if unfinished(plan) and not (wanted and plan["request"] == wanted["request"]):
+            raise Stop("pending_job", "an unfinished segment plan has another prompt, segment file, allow list, exclude "
+                                      "list, model or HEAD; repeat that command, or hand it over. Nothing was sent")
+        if not (wanted and plan and plan["request"] == wanted["request"]): plan = wanted
+        recorded = record_done(directory, job, plan)
+        if plan: result["files"] = shown_files(plan)
+        if plan and not unfinished(plan) and not recorded:
+            raise Stop("already_applied", "all segments of this identical plan were already applied to the worktree; "
+                                          "nothing was sent or changed. To send them again, move "
+                                          f"{job.path} and plan.json beside it away")
+        if not plan and job.state == "applied" and job.record["request"] == requests[0]:
             raise Stop("already_applied", "the result of this identical request was already applied to the worktree; "
                                           f"nothing was sent or changed. To send it again, move {job.path} away")
-        resumed = job.state == "submitted"
-        if resumed and job.record["request"] != request:
+        if job.state == "submitted" and job.record["request"] != requests[len(plan["done"]) if plan else 0]:
             raise Stop("pending_job", "an unfinished cloud job has another prompt, allow list, exclude list, model or "
                                       f"HEAD; repeat that command, or move {job.path} away to drop it. Nothing was sent")
-        check_head(root, args.flow_id, head)
-        if excluded: check_excluded(tree_entries(root, head), entries, excluded)
-        if not resumed: upload_directory()  # a resumed job needs no upload
-        check_account(args.account, deadline)
-        try:
-            if not resumed: prepare_and_submit(args, root, prompt, entries, excluded, job, request, head, deadline)
-        finally:
-            result["session"] = job.record.get("session")
-        lines = wait_for_result(job, directory, deadline, fresh=not resumed)
-        patch = read_export(lines, job.record["nonce"], job.record["base"])
-        result["patch_sha256"] = sha256(patch)
-        patch_path = directory / "patch"
-        write_private(patch_path, patch)
-        paths = verify_and_apply(root, args.flow_id, job, entries, patch_path)
-        result["files"] = [os.fsencode(path).decode(errors="replace") for path in paths]
+        if not plan:
+            paths = run_step(args, root, prompt, entries, excluded, job, None, requests[0], head, deadline, result)
+            result["files"] = [os.fsencode(path).decode(errors="replace") for path in paths]
+        tasks = [SEGMENT.format(prompt=prompt, number=number, total=len(segments), **segment)
+                 for number, segment in enumerate(segments or [], 1)]
+        if plan and not plan["done"] and job.state != "submitted":  # nothing of the plan was sent yet
+            for number, task in enumerate(tasks, 1):  # every commit id is as long as HEAD's, so the sizes are exact
+                full_prompt(task, entries, excluded, head, head, "0" * (2 * NONCE_BYTES),
+                            f"the prompt of segment {number}")
+        while unfinished(plan):
+            number = len(plan["done"])
+            run_step(args, root, tasks[number], entries, excluded, job, plan, requests[number], head, deadline, result)
+            record_done(directory, job, plan)
+            result["files"] = shown_files(plan)
+            if unfinished(plan): signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)  # one that waited stops here
     return "applied", "the result is in the worktree, uncommitted"
+
+def handover_text(plan):
+    """Describe the work for a local writer. File names come from the cloud, so they are quoted."""
+    lines = ["Continue the work of a cloud writer in this worktree. Its results below are in the files, uncommitted.", ""]
+    done, segments = (plan["done"], plan["segments"]) if plan else ([], [])
+    lines.append("Finished segments (keep them, do not redo them):")
+    for number, entry in enumerate(done, 1):
+        names = ", ".join(json.dumps(name, ensure_ascii=False) for name in printable(entry["files"]))
+        lines.append(f"{number}. {entry['title']}; files: {names}")
+    if not done: lines.append("none")
+    lines += ["", "Next step:"]
+    if plan:
+        for number, segment in enumerate(segments[len(done):], len(done) + 1):
+            if number == len(done) + 2: lines += ["", "Remaining segments after that:"]
+            lines.append(f"{number}. {segment['title']}\n{segment['task']}")
+    else:
+        lines.append("the whole task; nothing of it was applied")
+    lines += ["", "Changes the cloud session made but af did not fetch are treated as lost: do that work again from the "
+                  "files as they are here."]
+    return "\n".join(lines)
+
+def run_handover(args, result):
+    try:
+        validate_flow_id(args.flow_id)
+    except ValueError:
+        raise Stop("invalid_request", "the flow id is invalid") from None
+    root, _, directory = find_worktree(args)
+    nothing = Stop("invalid_request", "this flow has no unfinished cloud work to hand over")
+    if not directory.is_dir(): raise nothing
+    job = Job(directory)
+    result["job"] = str(job.path)
+    with lock(directory / "lock", "a run of this flow's cloud job is active: stop it first"):
+        job.load()
+        if job.state == "applying": raise Stop("apply_failed", applying_message(root, job))
+        if job.state == "submitting" and "request" not in job.record:
+            raise Stop("submission_unknown", f"the job record is damaged: inspect it, then move {job.path} away")
+        plan = binding_plan(directory, job)
+        if job.state != "void":
+            record_done(directory, job, plan)
+            if not is_live(job, plan): raise nothing
+            # Not the commit: after one the run cannot continue, and this is the way out.
+            if git(root, "rev-parse", "--symbolic-full-name", "HEAD").decode().strip() != f"refs/heads/af/{args.flow_id}":
+                raise Stop("head_moved", f"the worktree is not on af/{args.flow_id}")
+            if unfinished(plan): check_finished(root, plan)
+            job.save(state="void")  # before anything is printed: from here on no cloud result is taken
+        if not unfinished(plan): plan = None  # an older, finished plan: the job was a single task
+        result.update(session=job.record.get("session"), head=plan["head"] if plan else job.record.get("head"),
+                      excluded=printable(job.record.get("excluded", [])), files=shown_files(plan) if plan else [],
+                      handover=handover_text(plan))
+    return "handed_over", ("the cloud job is void for good. Give the local writer the shared --prompt followed by the "
+                           "text in `handover`")
 
 def recorded_consent(path):
     """Return the client's own record of the two answers for path, None when it cannot be read as expected."""
@@ -1112,7 +1408,13 @@ def build_parser():
     job.add_argument("--timeout", type=float, required=True, metavar="SECONDS")
     job.add_argument("--allow-files", nargs="+", action="extend", required=True, metavar="PATH")
     job.add_argument("--exclude-files", nargs="+", action="extend", default=[], metavar="PATH")
+    job.add_argument("--segments", metavar="FILE", help='JSON list of {"title", "task"}, run one after the other')
+    job.add_argument("--quota-ceiling", type=float, default=90, metavar="PERCENT")
     job.set_defaults(handler=run_job)
+    handover = commands.add_parser("handover", help="void the cloud job and print what is left for a local writer")
+    handover.add_argument("--worktree", required=True)
+    handover.add_argument("--flow-id", required=True)
+    handover.set_defaults(handler=run_handover)
     commands.add_parser("setup", help="give the two one-time consents in a terminal").set_defaults(handler=run_setup)
     return parser
 

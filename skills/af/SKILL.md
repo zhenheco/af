@@ -84,6 +84,18 @@ af dispatch --worktree "$W" --flow-id <id> --role writer_cloud --allow-files src
 
 When the upload stops because of files the task does not need (many screenshots, scanner false positives), add `--exclude-files docs/screenshots/`: exact files or directories ending in `/` that are in `HEAD` and do not overlap `--allow-files`. Name a submodule without a trailing `/`. Exclude only paths that neither the task nor its tests need, and name the tests to run in the prompt. Never exclude a real secret to get past the scan: list real findings to the owner. Repeat the same list when you run the command again.
 
+For a large task add `--segments "$S/segments.json"`, a JSON list of `{"title", "task"}`; `--prompt` is then the shared instruction. The segments run in order and each builds on the one before. Do not commit or edit in `W` until the plan has ended. The identical command continues it.
+
+Before every submission af checks the cloud login in magpie's quota list. An account missing from that list is never used. `quota_unavailable`: nothing was sent for the current segment or task; report `cloud.message`. Hand over as below, or run the identical command again after the quota has reset or the owner has fixed the list.
+
+While a cloud run of the flow is active or its cloud work is unfinished, a local writer dispatch exits 2 and names the handover command. af does not switch by itself. When a `writer_cloud` run stops with `quota_exhausted` or `quota_unavailable`, you may hand over without asking the owner and let the local writer finish. Handover voids this flow's cloud work for good, and cloud changes that were not fetched are lost:
+
+```sh
+python3 lib/cloud_writer.py handover --worktree "$W" --flow-id <id> > "$S/handover.json"
+```
+
+Run it from the af checkout, or copy the full command from the refusal. Give the local writer the shared prompt followed by the `handover` text. It keeps the finished segments. `busy`: a cloud run is still active; stop that run first. `invalid_request` with "no unfinished cloud work": nothing is pending, so dispatch the local writer directly with the full task. `voided` from a later `writer_cloud` run means exactly this: continue with the local writer.
+
 Commit first what the cloud must see: it gets the files of `HEAD`, without history or uncommitted work. Read `cloud.status` in the output. `applied`: the result is uncommitted in `W`; test and review it like any writer's. `already_applied`: this identical request was applied before and nothing was sent now; look for its result in `W` and do not resubmit. `timeout`, `interrupted`, `fetch_failed`: run the identical command again; it fetches the same session. `submission_unknown`, `pending_job`, or a `cloud` of `null`: never resubmit and never move the job record yourself; report `cloud.message` to the owner. `setup_required`, `login_expired`: the owner must act in a terminal; report `cloud.message`, which says what to do. `invalid_request` can mean a refused upload folder (`AF_CLOUD_UPLOAD_DIR`): report `cloud.message`; do not change the variable yourself. Every other stop status: report `cloud.message` and stop; never submit again. Never send work that needs password vaults, production hosts, logged-in browsers or desktop apps, iOS packaging, Codex review, merging or releasing.
 
 When a prompt lives in a file, quote the substitution: `--prompt "$(cat "$S/prompt.md")"`.

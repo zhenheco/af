@@ -1,5 +1,6 @@
 import contextlib
 from datetime import datetime, timezone
+import fcntl
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from af import build_parser
+from cloud_writer import step_requests
 from config import config_digest, load_config, validate_config
 import dispatch as dispatch_module
 
@@ -247,16 +249,16 @@ class DispatchCommandTests(unittest.TestCase):
     def dispatches(self):
         return json.loads((self.repo / ".git/.af/flows/dispatch-001.json").read_text()).get("dispatches", 0)
 
-    def cloud_invocation(self, code, worker_timeout=3600.0, allow=("src/", "-odd"), exclude=()):
+    def cloud_invocation(self, code, worker_timeout=3600.0, allow=("src/", "-odd"), exclude=(), extra=(), **config):
         """Run run_dispatch in this process with a stand-in for cloud_writer.py; return (exit, output, call)."""
-        self.write_config({"writer_cloud": [self.CLOUD]}, worker_timeout_minutes=worker_timeout / 60)
+        self.write_config({"writer_cloud": [self.CLOUD]}, worker_timeout_minutes=worker_timeout / 60, **config)
         script = self.base / "fake_cloud_writer.py"
         call = self.base / "cloud-call.json"
         script.write_text("import json, sys\n"
                           f"json.dump({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}, open({str(call)!r}, 'w'))\n"
                           + code)
         args = build_parser().parse_args(["dispatch", "--worktree", str(self.worktree), "--flow-id", "dispatch-001",
-                                          "--role", "writer_cloud", "--prompt", "do it",
+                                          "--role", "writer_cloud", "--prompt", "do it", *extra,
                                           *(f"--allow-files={path}" for path in allow),
                                           *(f"--exclude-files={path}" for path in exclude)])
         output = io.StringIO()
@@ -310,6 +312,114 @@ class DispatchCommandTests(unittest.TestCase):
                 self.assertIn("--exclude-files is refused for this role", result.stderr)
                 self.assertEqual(self.dispatches(), 0)
                 self.assertFalse(self.pi_args_file.exists())
+
+    def segments(self, content='[{"title": "One", "task": "first"}]'):
+        path = self.base / "segments.json"
+        path.write_text(content)
+        return path
+
+    def test_writer_cloud_passes_the_segments_and_the_configured_quota_ceiling(self):
+        path = self.segments()
+        relative = os.path.relpath(path)
+        status, output, call = self.cloud_invocation(
+            "print(json.dumps({'status': 'applied'}))\n", allow=("src/",), extra=("--segments", relative),
+            quota_ceiling_percent=75)
+        self.assertEqual((status, output["cloud"]), (0, {"status": "applied"}))
+        options = call["argv"][call["argv"].index("--timeout") + 2:]
+        self.assertEqual(options, ["--quota-ceiling", "75", f"--segments={path.resolve()}", "--allow-files=src/"])
+
+    def test_segments_are_refused_for_every_other_role(self):
+        for role in ("writer", "small_review"):
+            with self.subTest(role=role):
+                result = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
+                                     "--role", role, "--prompt", "x", "--segments", self.segments())
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--segments is refused for this role", result.stderr)
+                self.assertEqual(self.dispatches(), 0)
+                self.assertFalse(self.pi_args_file.exists())
+
+    def test_an_invalid_segment_file_is_refused_before_the_budget(self):
+        self.write_config({"writer_cloud": [self.CLOUD]})
+        for path in (self.base / "missing.json", self.segments("[]")):
+            with self.subTest(path=path.name):
+                result = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
+                                     "--role", "writer_cloud", "--prompt", "x", "--allow-files", "src/",
+                                     "--segments", path)
+                self.assertEqual((result.returncode, self.dispatches()), (2, 0))
+                self.assertIn("--segments must name", result.stderr)
+
+    def test_a_local_writer_waits_for_the_handover_of_live_cloud_work(self):
+        directory = self.repo / ".git/.af/cloud/dispatch-001"
+        directory.mkdir(parents=True)
+        submitted = {"state": "submitted", "session": "session_01abc", "nonce": "n", "head": "h", "base": "b",
+                     "request": "r"}
+        applied = {"state": "applied", "request": "r"}
+        entry = {"title": "One", "checkpoint": "c", "patch_sha256": "p", "files": []}
+        def plan(*done, segments=1):
+            return {"request": "r", "head": "h", "segments": [{"title": "One", "task": "first"}] * segments,
+                    "done": list(done)}
+        first = step_requests(plan())[0]
+        cases = (("submitting", {"state": "submitting"}, None, True), ("submitted", submitted, None, True),
+                 ("applying", {"state": "applying"}, None, True), ("damaged job", "{", None, True),
+                 ("unfinished plan", {**applied, "request": first}, plan(segments=2), True),
+                 ("submitted plan", {**submitted, "request": first}, plan(), True),
+                 ("plan without job", None, plan(entry, segments=2), True),
+                 ("plan never sent", None, plan(), False), ("old job, plan never sent", applied, plan(), False),
+                 ("live job, plan never sent", submitted, plan(), True), ("damaged job and plan", "{", plan(), True),
+                 ("damaged plan without job", None, "{", True),
+                 ("damaged plan", applied, "{", True), ("applied", applied, None, False),
+                 ("finished plan", applied, plan(entry), False), ("void", {"state": "void"}, plan(), False))
+        for name, job, work, refused in cases:
+            with self.subTest(name=name):
+                for file, value in (("job.json", job), ("plan.json", work)):
+                    (directory / file).unlink(missing_ok=True)
+                    if value is not None:
+                        (directory / file).write_text(value if isinstance(value, str) else json.dumps(value))
+                self.pi_args_file.unlink(missing_ok=True)
+                before = self.dispatches()
+                result = self.dispatch()
+                self.assertEqual((result.returncode, self.dispatches() - before, self.pi_args_file.exists()),
+                                 (2, 0, False) if refused else (0, 1, True), result.stderr)
+                if refused:
+                    self.assertIn(f"cloud_writer.py handover --worktree {self.worktree} --flow-id dispatch-001",
+                                  result.stderr)
+                if name == "submitted":
+                    review = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
+                                         "--role", "small_review", "--prompt", "x")
+                    self.assertNotIn("handover", review.stderr)
+
+    def test_a_local_writer_waits_for_a_cloud_run_that_has_not_written_its_record(self):
+        directory = self.repo / ".git/.af/cloud/dispatch-001"
+        directory.mkdir(parents=True)
+        for name, void in (("no record", False), ("void", True)):
+            with self.subTest(name=name):
+                if void: (directory / "job.json").write_text('{"state": "void"}')
+                self.pi_args_file.unlink(missing_ok=True)
+                before = self.dispatches()
+                with open(directory / "lock", "w") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    refused = self.dispatch()
+                self.assertEqual((refused.returncode, self.dispatches(), self.pi_args_file.exists()),
+                                 (2, before, False), refused.stderr)
+                self.assertIn("stop that run first", refused.stderr)
+                self.assertIn("cloud_writer.py handover", refused.stderr)
+                accepted = self.dispatch()
+                self.assertEqual((accepted.returncode, self.dispatches()), (0, before + 1), accepted.stderr)
+
+    def test_the_cloud_guard_creates_nothing_and_follows_no_symlink(self):
+        cloud = self.repo / ".git/.af/cloud"
+        self.assertEqual(self.dispatch().returncode, 0)
+        self.assertFalse(cloud.exists())
+        directory = cloud / "dispatch-001"
+        directory.mkdir(parents=True)
+        self.assertEqual(self.dispatch().returncode, 0)
+        self.assertEqual(list(directory.iterdir()), [])
+        target = self.base / "target"
+        (directory / "lock").symlink_to(target)
+        for exists in (False, True):
+            if exists: target.write_text("")
+            self.assertEqual(self.dispatch().returncode, 2)  # it cannot tell, so it refuses; handover names the symlink
+            self.assertEqual(target.exists(), exists)
 
     def test_writer_cloud_outer_kill_leaves_the_script_extra_time(self):
         with mock.patch.object(dispatch_module, "CLOUD_GRACE_SECONDS", 20):
