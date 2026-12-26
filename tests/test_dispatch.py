@@ -924,7 +924,7 @@ class DispatchCommandTests(unittest.TestCase):
                       "Review the requested changes only; do not edit files; do not commit; do not push; "
                       "do not ask the user.\n\nreview these changes",
             "instructions": "start a fresh subagent with this model in this worktree and give it the prompt",
-            "attempts": []})
+            "attempts": [], "skipped": []})
         common = Path(git(self.worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
         self.assertFalse((common / ".af" / "logs" / "dispatch-001").exists())
 
@@ -1209,6 +1209,350 @@ class DispatchCommandTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         logs_after = set(log_dir.glob("*.log")) if log_dir.is_dir() else set()
         self.assertEqual(logs_after, logs_before)
+
+    PI = {"via": "pi", "provider": "openai", "model": "first", "company": "OpenAI"}
+    CODEX = {"via": "codex", "profile": "second", "company": "Moonshot"}
+    CLAUDE = {"via": "claude", "model": "third", "company": "Anthropic"}
+    HOST = {"via": "host", "model": "handoff", "company": "Anthropic"}
+
+    def quota_feed(self, **providers):
+        """Serve one feed entry per (used percent) of each provider; AF_QUOTA_URL points at it."""
+        from test_quota_ceiling import Server
+        server = Server({"data": [{"provider": name, "windows": [{"name": "5 hours", "used": used}]}
+                                  for name, accounts in providers.items() for used in accounts]})
+        self.addCleanup(server.close)
+        self.env["AF_QUOTA_URL"] = server.url
+        return server
+
+    def dispatch_role(self, role, *extra):
+        return self.run_af("dispatch", "--repo", self.worktree, "--flow-id", "dispatch-001",
+                           "--role", role, "--prompt", "do it", *extra)
+
+    def test_skipped_is_empty_for_the_first_worker_even_when_a_later_candidate_is_over(self):
+        self.quota_feed(alpha=[10], beta=[95])
+        self.write_config({"writer": [{**self.PI, "quota_provider": "alpha"},
+                                      {**self.CODEX, "quota_provider": "beta"}]}, quota_ceiling_percent=80)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual([item["via"] for item in record["attempts"]], ["pi"])
+        self.assertEqual(record["skipped"], [])
+
+    def test_skipped_names_the_candidate_over_the_quota_ceiling_from_one_feed_request(self):
+        server = self.quota_feed(alpha=[95])
+        self.write_config({"writer": [{**self.PI, "quota_provider": "alpha"}, self.CODEX]}, quota_ceiling_percent=80)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual([item["via"] for item in record["attempts"]], ["codex"])
+        self.assertEqual(record["skipped"], [{"candidate": {**self.PI, "quota_provider": "alpha"},
+                                              "reason": "quota_ceiling", "window": "5 hours", "used": 95,
+                                              "ceiling": 80}])
+        self.assertEqual(server.hits, 1)
+
+    def test_skipped_reports_one_account_when_all_accounts_are_over(self):
+        self.quota_feed(alpha=[97, 91, 99])
+        self.write_config({"writer": [{**self.PI, "quota_provider": "alpha"}, self.CODEX]}, quota_ceiling_percent=90)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual([item["via"] for item in record["attempts"]], ["codex"])
+        self.assertEqual(record["skipped"], [{"candidate": {**self.PI, "quota_provider": "alpha"},
+                                              "reason": "quota_ceiling", "window": "5 hours", "used": 91,
+                                              "ceiling": 90}])
+
+    def test_skipped_is_empty_when_only_one_of_several_accounts_is_over(self):
+        self.quota_feed(alpha=[95, 10])
+        self.write_config({"writer": [{**self.PI, "quota_provider": "alpha"}, self.CODEX]}, quota_ceiling_percent=80)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual([item["via"] for item in record["attempts"]], ["pi"])
+        self.assertEqual(record["skipped"], [])
+
+    def without_pi(self):
+        (self.bin / "pi").unlink()
+        for tool in ("bash", "cat", "git", "python3", "sh"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.env["PATH"] = str(self.bin)
+        self.assertIsNone(shutil.which("pi", path=self.env["PATH"]))
+
+    def test_skipped_names_a_missing_cli(self):
+        self.without_pi()
+        self.assertEqual(self.env["PATH"], str(self.bin))  # no machine folder, so an installed pi cannot matter
+        self.write_config({"writer": [self.PI, self.CODEX]})
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["skipped"],
+                         [{"candidate": self.PI, "reason": "cli_not_found"}])
+
+    def test_skipped_names_a_disabled_host(self):
+        self.env["AF_NO_HOST"] = "1"
+        host = {**self.HOST, "agent": "claude"}
+        self.write_config({"writer": [host, self.CODEX]})
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["skipped"], [{"candidate": host, "reason": "host_disabled"}])
+
+    def test_skipped_names_a_reviewer_that_is_not_independent(self):
+        self.write_config({"small_review": [self.PI, self.HOST]})
+        result = self.dispatch_role("small_review", "--writer-company", " openai ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["via"], "host")
+        self.assertEqual(record["skipped"], [{"candidate": self.PI, "reason": "not_independent"}])
+
+    def test_skipped_reports_the_reason_that_applied_first(self):
+        self.without_pi()
+        self.env["AF_NO_HOST"] = "1"
+        self.quota_feed(alpha=[95])
+        quota = {"quota_provider": "alpha"}
+        same_cli, same_host = {**self.PI, **quota}, {**self.HOST, "company": "OpenAI", **quota}
+        other_cli, other_host = {**self.PI, "company": "Zhipu", **quota}, {**self.HOST, **quota}
+        self.write_config({"small_review": [same_cli, same_host, other_cli, other_host, self.CODEX]},
+                          quota_ceiling_percent=80)
+        result = self.dispatch_role("small_review", "--writer-company", "OpenAI")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["skipped"], [
+            {"candidate": same_cli, "reason": "not_independent"},
+            {"candidate": same_host, "reason": "not_independent"},
+            {"candidate": other_cli, "reason": "cli_not_found"},
+            {"candidate": other_host, "reason": "host_disabled"}])
+
+    def test_skipped_shows_no_account_data(self):
+        server = self.quota_feed()
+        server.body = {"data": [{
+            "provider": "alpha", "id": f"acct-id-{n}", "account": f"person{n}@mail.invalid", "name": f"Private Name {n}",
+            "plan": f"plan-{n}", "balance": "zero-balance", "token": f"sk-feed-{n}",
+            "windows": [{"name": "5 hours", "used": 90 + n, "account": f"window-owner-{n}"}]} for n in (1, 2)]}
+        private = {"base_url": "https://gateway-owner.invalid", "api_key_command": "echo sk-owner@mail.invalid",
+                   "env_allow": ["OWNER_ACCOUNT_TOKEN"], "tools": ["PrivateTool"], "quota_windows": ["5 hours"]}
+        self.write_config({"writer": [{**self.CLAUDE, **private, "quota_provider": "alpha"}, self.CODEX]},
+                          quota_ceiling_percent=80)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        skipped = json.loads(result.stdout)["skipped"]
+        self.assertEqual(len(skipped), 1)
+        self.assertLessEqual(set(skipped[0]["candidate"]),
+                             {"via", "company", "provider", "model", "profile", "agent", "quota_provider"})
+        for text in ("acct-id", "mail.invalid", "Private Name", "plan-", "zero-balance", "sk-", "window-owner",
+                     "gateway-owner", "OWNER_ACCOUNT_TOKEN", "PrivateTool"):
+            self.assertNotIn(text, result.stdout + result.stderr)
+
+    def dispatch_over(self, first, window="5 hours", encoding="utf-8"):
+        """Dispatch with `first` over the ceiling at `window`; return the result and its one skipped entry."""
+        server = self.quota_feed(alpha=[95])
+        server.body["data"][0]["windows"][0]["name"] = window
+        self.env["PYTHONIOENCODING"] = encoding
+        self.write_config({"writer": [{**first, "quota_provider": "alpha"}, self.CLAUDE]}, quota_ceiling_percent=80)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        record = json.loads(result.stdout)
+        self.assertEqual([item["via"] for item in record["attempts"]], ["claude"])
+        [entry] = record["skipped"]
+        self.assertEqual((entry["reason"], entry["used"], entry["ceiling"]), ("quota_ceiling", 95, 80))
+        return result, entry
+
+    def test_skipped_withholds_a_window_name_of_unexpected_form(self):
+        for window, texts in (("owner@mail.invalid 5 hours", ["owner", "mail.invalid"]),
+                              ({"email": "owner@mail.invalid", "key": "sk-window"}, ["owner", "mail.invalid", "sk-window"]),
+                              ("Bearer " + "a1B2c3D4" * 4, ["Bearer", "a1B2c3D4"]), ("sk-feed-1", ["sk-feed"]),
+                              ("sk-feed-1 5 hours", ["sk-feed"]), ("x" * 13, ["x" * 13]), ("5h", ["5h\""]),
+                              ("12345 days", ["12345 days"]), ("1.234 days", ["1.234 days"]), ("5  hours", ["5  hours"]),
+                              ("a b c d e f g", ["a b c"]), ("5 hours\n", ["5 hours"]), ("", [])):
+            with self.subTest(window=window):
+                result, entry = self.dispatch_over(self.PI, window)
+                for text in texts:
+                    self.assertNotIn(text, result.stdout + result.stderr)
+                self.assertIsNone(entry["window"])
+                self.assertEqual(entry["candidate"], {**self.PI, "quota_provider": "alpha"})
+
+    def test_skipped_withholds_a_candidate_value_with_an_at_sign(self):
+        for key, value in (("profile", "owner@mail.invalid"), ("profile", "owner@intranet"),
+                           ("profile", "employee@1corp"), ("profile", "dev@192.168.1.25"),
+                           ("model", "@cf/meta/llama-3.1"), ("model", "claude-opus-4@20250514")):
+            with self.subTest(value=value):
+                first = {**(self.CODEX if key == "profile" else self.PI), key: value}
+                result, entry = self.dispatch_over(first)
+                for text in (value, value.split("@")[1]):
+                    self.assertNotIn(text, result.stdout + result.stderr)
+                self.assertEqual(entry["candidate"], {**first, key: None, "quota_provider": "alpha"})
+                self.assertEqual(entry["window"], "5 hours")
+
+    def test_skipped_keeps_ordinary_window_and_model_names(self):
+        for window in ("5 hours", "7 days", "7 days · Fable", "Free models", "Premium requests", "每週",
+                       "7 days · Opus 4.5", "a b c d e 1234.56%", "x" * 12):
+            with self.subTest(window=window):
+                self.assertEqual(self.dispatch_over(self.PI, window)[1]["window"], window)
+        for model in ("deepseek/deepseek-chat:free", "claude-opus-5-6[1m]"):
+            with self.subTest(model=model):
+                self.assertEqual(self.dispatch_over({**self.PI, "model": model})[1]["candidate"]["model"], model)
+
+    def test_ascii_stdout_still_gets_the_result_with_a_non_ascii_window(self):
+        for window in ("每週", "7 days · Fable"):
+            with self.subTest(window=window):
+                result, entry = self.dispatch_over(self.PI, window, encoding="ascii")
+                self.assertTrue(result.stdout.isascii())
+                self.assertEqual(entry["window"], window)
+
+    def test_unpaired_surrogate_window_is_withheld(self):
+        for encoding in ("ascii", "utf-8"):
+            with self.subTest(encoding=encoding):
+                self.assertIsNone(self.dispatch_over(self.PI, "\ud800", encoding)[1]["window"])
+
+    def test_ascii_stdout_still_gets_the_result_with_a_non_ascii_company_in_a_skipped_candidate(self):
+        _, entry = self.dispatch_over({**self.PI, "company": "月之暗面"}, "每週", encoding="ascii")
+        self.assertEqual((entry["candidate"]["company"], entry["window"]), ("月之暗面", "每週"))
+
+    def test_surrogate_in_a_skipped_candidate_is_shown_escaped(self):
+        first = {**self.PI, "company": "\udc80"}
+        self.configure_over(first, self.CLAUDE, over=first)
+        self.env.pop("PYTHONIOENCODING", None)  # it would replace the surrogateescape handler of UTF-8 mode
+        for env in ({"PYTHONIOENCODING": "ascii"}, {"PYTHONIOENCODING": "utf-8"}, {"PYTHONUTF8": "1"}):
+            with self.subTest(env=env):
+                result = subprocess.run([str(ROOT / "bin" / "af"), "dispatch", "--repo", str(self.worktree),
+                                         "--flow-id", "dispatch-001", "--role", "writer", "--prompt", "do it"],
+                                        env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout.decode("utf-8"))["skipped"], [self.over(first)])
+
+    def test_ascii_stdout_still_fails_for_an_output_without_skipped(self):
+        self.configure_over(self.PI, over=self.PI, window="每週")
+        self.env["PYTHONIOENCODING"] = "ascii"
+        result = self.dispatch()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+
+    def test_ascii_stdout_still_fails_for_a_non_ascii_field_other_than_skipped(self):
+        self.env["PYTHONIOENCODING"] = "ascii"
+        self.write_config({"writer": [{**self.PI, "company": "月之暗面"}]})
+        result = self.dispatch()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+
+    def test_ascii_stdout_still_fails_for_a_host_handoff_with_a_non_ascii_prompt(self):
+        self.env["PYTHONIOENCODING"] = "ascii"
+        self.write_config({"writer": [self.HOST]})
+        result = self.dispatch("修正測試")
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+
+    def test_skipped_is_the_last_key_in_ascii_and_other_fields_stay_raw(self):
+        self.env["PYTHONIOENCODING"] = "utf-8"
+        self.configure_over(self.PI, {**self.CLAUDE, "company": "月之暗面"}, over=self.PI, window="每週")
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"company": "月之暗面"', result.stdout)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["skipped"], [{**self.over(self.PI), "window": "每週"}])
+        self.assertEqual(list(record)[-2:], ["report_path", "skipped"])
+        self.assertTrue(result.stdout.endswith(f', "skipped": {json.dumps(record["skipped"])}}}\n'), result.stdout)
+
+    def test_skipped_shows_an_infinite_used_as_null(self):
+        big = 10 ** 400
+        for raw, used in (("1e309", None), (str(big), big)):
+            with self.subTest(raw=raw[:5]):
+                self.quota_feed().body = (
+                    '{"data": [{"provider": "alpha", "windows": [{"name": "5 hours", "used": %s}]}]}' % raw).encode()
+                self.write_config({"writer": [{**self.PI, "quota_provider": "alpha"}, self.CLAUDE]},
+                                  quota_ceiling_percent=80)
+                result = self.dispatch()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("Infinity", result.stdout)
+                self.assertEqual(json.loads(result.stdout)["skipped"], [{**self.over(self.PI), "used": used}])
+
+    def over(self, candidate):
+        """The skipped entry expected for a candidate whose provider the feed shows at 95 of 80 percent."""
+        return {"candidate": {**candidate, "quota_provider": "alpha"}, "reason": "quota_ceiling",
+                "window": "5 hours", "used": 95, "ceiling": 80}
+
+    def configure_over(self, *candidates, over, window="5 hours", **extra):
+        self.quota_feed(alpha=[95]).body["data"][0]["windows"][0]["name"] = window
+        self.write_config({"writer": [{**c, "quota_provider": "alpha"} if c is over else c for c in candidates]},
+                          quota_ceiling_percent=80, **extra)
+
+    def test_skipped_after_failover_has_only_the_candidate_dropped_at_selection(self):
+        self.env["FAKE_PI_MODE"] = "quota"
+        self.configure_over(self.PI, self.CLAUDE, self.CODEX, over=self.CLAUDE)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual([item["via"] for item in record["attempts"]], ["pi", "codex"])
+        self.assertEqual(record["skipped"], [self.over(self.CLAUDE)])
+
+    def test_skipped_is_in_a_host_handoff_after_failover(self):
+        self.env["FAKE_PI_MODE"] = "quota"
+        self.configure_over(self.PI, self.CLAUDE, self.HOST, over=self.CLAUDE)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual((record["via"], [item["via"] for item in record["attempts"]]), ("host", ["pi"]))
+        self.assertEqual(record["skipped"], [self.over(self.CLAUDE)])
+
+    def test_skipped_is_in_waiting_for_quota_up_to_the_last_candidate_tried(self):
+        self.env.update(FAKE_PI_MODE="quota", AF_NO_HOST="1")
+        self.write_exe("codex", "#!/bin/sh\necho 'quota exceeded' >&2\nexit 75\n")
+        self.configure_over(self.PI, self.CLAUDE, self.CODEX, self.HOST, over=self.CLAUDE)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["status"], "waiting_for_quota")
+        self.assertEqual([item["via"] for item in record["attempts"]], ["pi", "codex"])
+        self.assertEqual(record["skipped"], [self.over(self.CLAUDE)])
+
+    def test_skipped_is_in_the_output_of_a_failed_worker(self):
+        for mode, status in (("ordinary-error", 1), ("change-quota", 76)):
+            with self.subTest(mode=mode):
+                self.env["FAKE_PI_MODE"] = mode
+                self.configure_over(self.CODEX, self.PI, over=self.CODEX)
+                result = self.dispatch()
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["skipped"], [self.over(self.CODEX)])
+
+    def test_skipped_is_in_the_output_of_a_timeout(self):
+        self.env["FAKE_PI_MODE"] = "timeout"
+        self.configure_over(self.CODEX, self.PI, over=self.CODEX, worker_timeout_minutes=0.05)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["skipped"], [self.over(self.CODEX)])
+        self.assertEqual(list(json.loads(result.stdout))[-1], "skipped")
+
+    def test_skipped_is_in_the_output_of_the_cloud_writer(self):
+        _, output, _ = self.cloud_invocation("print('{}')\n")
+        self.assertEqual(output["skipped"], [])
+        self.assertEqual(list(output)[-1], "skipped")
+
+    def test_select_output_has_no_skipped_key(self):
+        self.configure_over(self.PI, self.CODEX, over=self.PI)
+        result = self.run_af("select", "--repo", self.worktree, "--flow-id", "dispatch-001", "--role", "writer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "role": "writer", "candidates": [self.CODEX], "selected": self.CODEX, "review": None,
+            "quota_skipped": [{"candidate": {**self.PI, "quota_provider": "alpha"}, "window": "5 hours", "used": 95}]})
+
+    def test_dispatch_without_a_selectable_candidate_has_no_skipped_key(self):
+        self.configure_over(self.PI, over=self.PI)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "status": "waiting_for_quota", "role": "writer", "retry_after_minutes": 15, "attempts": [],
+            "candidates": [], "selected": None, "review": None, "quota_ceiling_reached": True,
+            "error": "all candidates are at or over quota_ceiling_percent (80)",
+            "quota_skipped": [{"candidate": {**self.PI, "quota_provider": "alpha"}, "window": "5 hours", "used": 95}]})
+        self.env["AF_NO_HOST"] = "1"
+        self.write_config({"writer": [self.HOST]})
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "status": "error", "attempts": [], "role": "writer", "candidates": [], "selected": None, "review": None,
+            "error": "no configured worker CLI is available"})
+
+    def test_dispatch_over_budget_has_no_skipped_key(self):
+        self.configure_over(self.PI, self.CODEX, over=self.PI, max_dispatches=1)
+        self.assertEqual(self.dispatch().returncode, 0)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "budget_exhausted": True, "flow_id": "dispatch-001", "dispatches": 1, "max_dispatches": 1,
+            "reason": "the flow used its dispatch budget: stop and report to the owner"})
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ from state import read_record, state_path
 
 REVIEW_ROLES = {"small_review", "medium_review", "big_review"}
 
+# an allowlist, so that a candidate field added later (account, key command) cannot leak into the dispatch output
+SKIPPED_CANDIDATE_KEYS = ("via", "company", "provider", "model", "profile", "agent", "quota_provider")
+WINDOW_NUMBER = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,2})?%?")
+
 DEFAULT_QUOTA_URL = "http://127.0.0.1:3425/v1/magpie/quotas"
 
 def fetch_quotas():
@@ -67,6 +71,11 @@ def apply_quota_ceiling(result, ceiling):
         result["quota_ceiling_reached"] = True
         result["error"] = f"all candidates are at or over quota_ceiling_percent ({ceiling})"
 
+def is_independent(item, writer_company):
+    # independent_override: the owner vouches for this reviewer even when it shares the writer's company
+    return (item.get("independent_override") is True
+            or item["company"].strip().casefold() not in ("unknown", writer_company.strip().casefold()))
+
 def choose(role, config, writer_company=None):
     roles = config.get("roles", {})
     if role not in roles: raise RuntimeError(f"role not configured: {role}")
@@ -78,10 +87,7 @@ def choose(role, config, writer_company=None):
         writer = writer_company.strip().casefold()
         if not writer or writer == "unknown":
             raise RuntimeError("writer company must be known for reviewer selection")
-        # independent_override: the owner vouches for this reviewer even when it shares the writer's company
-        independent = [item for item in configured
-                       if item.get("independent_override") is True
-                       or item["company"].strip().casefold() not in ("unknown", writer)]
+        independent = [item for item in configured if is_independent(item, writer)]
         if not independent and not (configured and all(
                 item["company"].strip().casefold() == writer for item in configured)):
             raise RuntimeError(f"reviewer independence unavailable for role {role}: no known distinct company")
@@ -97,6 +103,33 @@ def choose(role, config, writer_company=None):
     elif config.get("quota_ceiling_percent") is not None:
         apply_quota_ceiling(result, config["quota_ceiling_percent"])
     return result
+
+def is_window_name(window):
+    """True for 1 to 6 short words, so that a key or an account in the unchecked feed data is not shown."""
+    words = window.split(" ") if isinstance(window, str) else []
+    return 1 <= len(words) <= 6 and all(
+        word == "·" or (word.isalpha() and len(word) <= 12) or WINDOW_NUMBER.fullmatch(word) for word in words)
+
+def skipped_before(role, config, selection, writer_company, reached):
+    """List the candidates configured before `reached` that `choose` dropped, with the step that dropped each."""
+    skipped = []
+    for item in config["roles"][role]:
+        if item is reached: break
+        if any(item is c for c in selection["candidates"]): continue
+        quota = next((q for q in selection.get("quota_skipped", []) if q["candidate"] is item), None)
+        if quota:
+            window = quota["window"] if is_window_name(quota["window"]) else None
+            used = None if quota["used"] == float("inf") else quota["used"]  # Infinity is not valid JSON
+            detail = {"reason": "quota_ceiling", "window": window, "used": used,
+                      "ceiling": config["quota_ceiling_percent"]}
+        elif selection["review"] == "independent" and not is_independent(item, writer_company):
+            detail = {"reason": "not_independent"}
+        else:
+            detail = {"reason": "host_disabled" if item["via"] == "host" else "cli_not_found"}
+        candidate = {key: None if "@" in item[key] else item[key]
+                     for key in SKIPPED_CANDIDATE_KEYS if key in item}
+        skipped.append({"candidate": candidate, **detail})
+    return skipped
 
 def add_select_parser(commands):
     parser = commands.add_parser("select", help="select ordered usable workers")
