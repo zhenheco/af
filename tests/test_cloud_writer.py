@@ -1337,7 +1337,26 @@ class CloudWriterTests(unittest.TestCase):
         self.addCleanup(lambda: locked.exists() and locked.chmod(0o755))
         self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep/er; echo x > src/deep/er/new.txt;"
                        "chmod +x src/tool.sh; echo x > src/locked/new.txt")
-        self.assert_stop("apply_failed", 1, exclude=self.SHOTS)  # compares content and mode of every local file
+        seen = self.fake / "seen"
+        runner = ("-c", f"import json, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n"
+                        "real = cloud_writer.restore\n"
+                        "def restore(root, files, *rest):\n"
+                        "    found = {path: (root / path).read_text() if (root / path).exists() else None for path in files}\n"
+                        "    done = real(root, files, *rest)\n"
+                        f"    with open({str(seen)!r}, 'a') as stream: print(json.dumps([found, done]), file=stream)\n"
+                        "    return done\n"
+                        "cloud_writer.restore = restore\n"
+                        "raise SystemExit(cloud_writer.main())")
+        # compares content and mode of every local file
+        result = self.assert_stop("apply_failed", 1, exclude=self.SHOTS, runner=runner)
+        self.assertIn("was rolled back", result["message"])
+        rollbacks = [json.loads(line) for line in seen.read_text().splitlines()] if seen.exists() else []
+        self.assertEqual(len(rollbacks), 2, "each of the two runs must change files and then roll back")
+        for found, done in rollbacks:
+            self.assertEqual((found["src/a.txt"], found["src/old.txt"], found["src/deep/er/new.txt"]),
+                             ("one\ntwo\n", None, "x\n"))
+            self.assertIsNone(found["src/locked/new.txt"])  # the read-only directory is what stopped git
+            self.assertIs(done, True)
         locked.chmod(0o755)
         before = self.files()
         result = self.run_cloud(exclude=self.SHOTS)
@@ -1347,17 +1366,18 @@ class CloudWriterTests(unittest.TestCase):
                          {"src/a.txt", "src/old.txt", "src/deep", "src/deep/er", "src/deep/er/new.txt", "src/tool.sh",
                           "src/locked/new.txt"})
 
-    def add_submodule(self):
-        """Commit a gitlink at sub, with its repository on disk."""
-        sub = self.worktree / "sub"
-        sub.mkdir()
+    def add_submodule(self, path="sub"):
+        """Commit a gitlink at path, with its repository on disk."""
+        sub = self.worktree / path
+        sub.mkdir(parents=True)
         git(sub, "init", "-q")
         (sub / "file.txt").write_text("inside\n")
         git(sub, "add", "-A")
         git(sub, "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", f"core.hooksPath={self.base / 'no-hooks'}",
             "commit", "-qm", "inside")
-        (self.worktree / ".gitmodules").write_text('[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n')
-        git(self.worktree, "add", ".gitmodules", "sub")
+        with open(self.worktree / ".gitmodules", "a") as modules:
+            modules.write(f'[submodule "{path}"]\n\tpath = {path}\n\turl = ./{path}\n')
+        git(self.worktree, "add", ".gitmodules", path)
         git(self.worktree, "commit", "-qm", "submodule")
 
     def test_an_excluded_submodule_is_not_uploaded_and_stays_untouched(self):
@@ -1376,12 +1396,15 @@ class CloudWriterTests(unittest.TestCase):
 
     def test_a_submodule_in_another_form_gets_its_own_message(self):
         self.add_submodule()
-        for entry in ("sub/", "sub/file.txt", "sub/deep/", "sub/deep/x"):
+        self.add_submodule("vendor/sub")
+        for allow, entry, module in (("src/", "sub/", "sub"), ("src/", "sub/file.txt", "sub"), ("src/", "sub/deep/", "sub"),
+                                     ("src/", "sub/deep/x", "sub"), ("vendor/sub/src/", "vendor/sub/tests/", "vendor/sub")):
             with self.subTest(entry=entry):
-                message = self.assert_stop("invalid_request", 0, exclude=(entry,))["message"]
+                message = self.assert_stop("invalid_request", 0, allow, exclude=(entry,))["message"]
                 for text in (f"--exclude-files {entry} ", "a submodule is one entry in HEAD",
                              "its files are not part of this repo and are not uploaded",
-                             "name it as `sub`, without a trailing /"):
+                             f"name it as `{module}`, without a trailing /",
+                             "--allow-files must then not contain the submodule or a path below it"):
                     self.assertIn(text, message)
         for entry in ("SUB/", "subway/", "sub.txt"):
             with self.subTest(entry=entry):
@@ -1492,6 +1515,10 @@ class CloudWriterTests(unittest.TestCase):
         self.mode()
         self.assertEqual(shown(self.run_cloud(exclude=("nope",))), (head, ["nope"]))
         self.assertEqual(shown(self.run_cloud(exclude=("../x",))), (None, ["../x"]))
+        with mock.patch.object(self, "worktree", self.worktree / "src"):
+            below = self.run_cloud(exclude=self.SHOTS)
+        self.assertIn("must be the worktree root", below["message"])
+        self.assertEqual((below["status"], shown(below)), ("invalid_request", (None, sorted(self.SHOTS))))
         applied = self.run_cloud(exclude=self.SHOTS)
         self.assertEqual((applied["status"], shown(applied), shown(self.record())), ("applied", expected, expected))
         self.mode(auth={"loggedIn": False})  # the finished job is not the job of another request

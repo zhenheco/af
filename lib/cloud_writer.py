@@ -295,7 +295,8 @@ def check_excluded(tree, entries, excluded):
         if module:
             raise Stop("invalid_request", f"--exclude-files {entry} is not a path of HEAD: a submodule is one entry in "
                                           "HEAD, its files are not part of this repo and are not uploaded; name it as "
-                                          f"`{module}`, without a trailing /")
+                                          f"`{module}`, without a trailing /; --allow-files must "
+                                          "then not contain the submodule or a path below it")
         if not any(covered(path, [entry]) for path in tree):
             raise Stop("invalid_request", f"--exclude-files {entry} is not in HEAD; the spelling must be exact and a "
                                           "directory must end in /")
