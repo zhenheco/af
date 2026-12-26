@@ -13,8 +13,9 @@ REVIEW_ROLES = {"small_review", "medium_review", "big_review"}
 
 # an allowlist, so that a candidate field added later (account, key command) cannot leak into the dispatch output
 SKIPPED_CANDIDATE_KEYS = ("via", "company", "provider", "model", "profile", "agent", "quota_provider")
-SHOWN_WINDOW = re.compile(r"(?:[^\W_]|[ ·.%()+/-]){1,40}")
-EMAIL = re.compile(r"[^\s@/]@[^\s@/]+\.[^\W\d_]{2,}")  # no "/", so "@cf/meta/llama-3.1" is a model name
+WINDOW_NUMBER = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,2})?%?")
+# "name@host", "name@1host.tld" or a surrogate; "@cf/meta/llama-3.1" and "claude-opus-4@20250514" are model names
+WITHHELD_VALUE = re.compile(r"[^\s@/]@(?:[^\W\d_]|[^\s@/]+\.[^\W\d_]{2,})|[\ud800-\udfff]")
 
 DEFAULT_QUOTA_URL = "http://127.0.0.1:3425/v1/magpie/quotas"
 
@@ -105,6 +106,12 @@ def choose(role, config, writer_company=None):
         apply_quota_ceiling(result, config["quota_ceiling_percent"])
     return result
 
+def is_window_name(window):
+    """True for 1 to 6 short words, so that a key or an account in the unchecked feed data is not shown."""
+    words = window.split(" ") if isinstance(window, str) else []
+    return 1 <= len(words) <= 6 and all(
+        word == "·" or (word.isalpha() and len(word) <= 12) or WINDOW_NUMBER.fullmatch(word) for word in words)
+
 def skipped_before(role, config, selection, writer_company, reached):
     """List the candidates configured before `reached` that `choose` dropped, with the step that dropped each."""
     skipped = []
@@ -113,15 +120,14 @@ def skipped_before(role, config, selection, writer_company, reached):
         if any(item is c for c in selection["candidates"]): continue
         quota = next((q for q in selection.get("quota_skipped", []) if q["candidate"] is item), None)
         if quota:
-            window = quota["window"]  # unchecked feed data
-            shown = isinstance(window, str) and SHOWN_WINDOW.fullmatch(window)
-            detail = {"reason": "quota_ceiling", "window": window if shown else None, "used": quota["used"],
+            window = quota["window"] if is_window_name(quota["window"]) else None
+            detail = {"reason": "quota_ceiling", "window": window, "used": quota["used"],
                       "ceiling": config["quota_ceiling_percent"]}
         elif selection["review"] == "independent" and not is_independent(item, writer_company):
             detail = {"reason": "not_independent"}
         else:
             detail = {"reason": "host_disabled" if item["via"] == "host" else "cli_not_found"}
-        candidate = {key: None if EMAIL.search(item[key]) else item[key]
+        candidate = {key: None if WITHHELD_VALUE.search(item[key]) else item[key]
                      for key in SKIPPED_CANDIDATE_KEYS if key in item}
         skipped.append({"candidate": candidate, **detail})
     return skipped

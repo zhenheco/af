@@ -1357,7 +1357,10 @@ class DispatchCommandTests(unittest.TestCase):
     def test_skipped_withholds_a_window_name_of_unexpected_form(self):
         for window, texts in (("owner@mail.invalid 5 hours", ["owner", "mail.invalid"]),
                               ({"email": "owner@mail.invalid", "key": "sk-window"}, ["owner", "mail.invalid", "sk-window"]),
-                              ("x" * 41, ["x" * 41]), ("5 hours\n", ["5 hours"]), ("", [])):
+                              ("Bearer " + "a1B2c3D4" * 4, ["Bearer", "a1B2c3D4"]), ("sk-feed-1", ["sk-feed"]),
+                              ("sk-feed-1 5 hours", ["sk-feed"]), ("x" * 13, ["x" * 13]), ("5h", ["5h\""]),
+                              ("12345 days", ["12345 days"]), ("1.234 days", ["1.234 days"]), ("5  hours", ["5  hours"]),
+                              ("a b c d e f g", ["a b c"]), ("5 hours\n", ["5 hours"]), ("", [])):
             with self.subTest(window=window):
                 result, entry = self.dispatch_over(self.PI, window)
                 for text in texts:
@@ -1366,17 +1369,21 @@ class DispatchCommandTests(unittest.TestCase):
                 self.assertEqual(entry["candidate"], {**self.PI, "quota_provider": "alpha"})
 
     def test_skipped_withholds_a_profile_that_is_an_email(self):
-        result, entry = self.dispatch_over({**self.CODEX, "profile": "owner@mail.invalid"})
-        for text in ("owner", "mail.invalid"):
-            self.assertNotIn(text, result.stdout + result.stderr)
-        self.assertEqual(entry["candidate"], {**self.CODEX, "profile": None, "quota_provider": "alpha"})
-        self.assertEqual(entry["window"], "5 hours")
+        for domain in ("mail.invalid", "intranet", "163.invalid"):
+            with self.subTest(domain=domain):
+                result, entry = self.dispatch_over({**self.CODEX, "profile": f"owner@{domain}"})
+                for text in ("owner", domain):
+                    self.assertNotIn(text, result.stdout + result.stderr)
+                self.assertEqual(entry["candidate"], {**self.CODEX, "profile": None, "quota_provider": "alpha"})
+                self.assertEqual(entry["window"], "5 hours")
 
     def test_skipped_keeps_ordinary_window_and_model_names(self):
-        for window in ("5 hours", "7 days", "7 days · Fable", "Free models", "Premium requests", "每週", "x" * 40):
+        for window in ("5 hours", "7 days", "7 days · Fable", "Free models", "Premium requests", "每週",
+                       "7 days · Opus 4.5", "a b c d e 1234.56%", "x" * 12):
             with self.subTest(window=window):
                 self.assertEqual(self.dispatch_over(self.PI, window)[1]["window"], window)
-        for model in ("deepseek/deepseek-chat:free", "claude-opus-5-6[1m]", "@cf/meta/llama-3.1"):
+        for model in ("deepseek/deepseek-chat:free", "claude-opus-5-6[1m]", "@cf/meta/llama-3.1",
+                      "claude-opus-4@20250514"):
             with self.subTest(model=model):
                 self.assertEqual(self.dispatch_over({**self.PI, "model": model})[1]["candidate"]["model"], model)
 
@@ -1393,10 +1400,29 @@ class DispatchCommandTests(unittest.TestCase):
                 self.assertIsNone(self.dispatch_over(self.PI, "\ud800", encoding)[1]["window"])
 
     def test_unprintable_company_in_a_skipped_candidate_still_gets_the_result(self):
-        for company, encoding in (("\ud800", "ascii"), ("\ud800", "utf-8"), ("月之暗面", "ascii")):
+        for company, encoding, shown in (("\ud800", "ascii", None), ("\ud800", "utf-8", None),
+                                         ("月之暗面", "ascii", "月之暗面")):
             with self.subTest(company=company, encoding=encoding):
                 _, entry = self.dispatch_over({**self.PI, "company": company}, encoding=encoding)
-                self.assertEqual(entry["candidate"]["company"], company)
+                self.assertEqual(entry["candidate"]["company"], shown)
+
+    def test_utf8_mode_stdout_stays_valid_utf8_with_a_surrogate_in_a_skipped_candidate(self):
+        self.env.pop("PYTHONIOENCODING", None)  # it would replace the surrogateescape handler of UTF-8 mode
+        self.env["PYTHONUTF8"] = "1"
+        first = {**self.PI, "company": "\udc80"}
+        self.configure_over(first, self.CLAUDE, over=first)
+        result = subprocess.run([str(ROOT / "bin" / "af"), "dispatch", "--repo", str(self.worktree),
+                                 "--flow-id", "dispatch-001", "--role", "writer", "--prompt", "do it"],
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout.decode("utf-8"))
+        self.assertEqual(record["skipped"], [self.over({**self.PI, "company": None})])
+
+    def test_ascii_stdout_still_fails_for_an_output_without_skipped(self):
+        self.configure_over(self.PI, over=self.PI, window="每週")
+        self.env["PYTHONIOENCODING"] = "ascii"
+        result = self.dispatch()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
 
     def test_utf8_stdout_prints_a_non_ascii_window_raw(self):
         self.assertIn('"window": "每週"', self.dispatch_over(self.PI, "每週")[0].stdout)
@@ -1406,8 +1432,8 @@ class DispatchCommandTests(unittest.TestCase):
         return {"candidate": {**candidate, "quota_provider": "alpha"}, "reason": "quota_ceiling",
                 "window": "5 hours", "used": 95, "ceiling": 80}
 
-    def configure_over(self, *candidates, over, **extra):
-        self.quota_feed(alpha=[95])
+    def configure_over(self, *candidates, over, window="5 hours", **extra):
+        self.quota_feed(alpha=[95]).body["data"][0]["windows"][0]["name"] = window
         self.write_config({"writer": [{**c, "quota_provider": "alpha"} if c is over else c for c in candidates]},
                           quota_ceiling_percent=80, **extra)
 

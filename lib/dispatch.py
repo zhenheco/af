@@ -211,6 +211,7 @@ def emit(output, status):
     try:
         print(json.dumps(output, ensure_ascii=False))
     except UnicodeEncodeError:  # raised before anything is written, so this is the only copy
+        if "skipped" not in output: raise
         print(json.dumps(output))
     return status
 
