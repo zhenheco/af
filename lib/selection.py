@@ -21,21 +21,27 @@ def fetch_quotas():
     return data
 
 def over_ceiling(candidate, quotas, ceiling):
-    """Return (window name, used) of the first window at or over ceiling, else None; "missing" if provider absent. Entries holding a positive balance are never over."""
+    """Return (window name, used) when every account entry of the provider is over ceiling, else None; "missing" if provider absent.
+
+    An account is over at its first watched window at or over ceiling, unless it holds a positive balance.
+    The account with the lowest such used is reported, ties broken by window name."""
     entries = [e for e in quotas if isinstance(e, dict) and e.get("provider") == candidate["quota_provider"]]
     if not entries: return "missing"
     wanted = candidate.get("quota_windows")
+    over = []
     for entry in entries:
         # purchased credits keep the account usable past a full window; balance is a free-form display string
         balance = entry.get("balance")
-        if isinstance(balance, str) and re.search(r"[1-9]", balance): continue
+        if isinstance(balance, str) and re.search(r"[1-9]", balance): return None
         for window in entry.get("windows") or []:
             if not isinstance(window, dict) or window.get("unlimited"): continue
             used = window.get("used")
             if wanted is not None and window.get("name") not in wanted: continue
             if isinstance(used, (int, float)) and not isinstance(used, bool) and used >= ceiling:
-                return window.get("name"), used
-    return None
+                over.append((window.get("name"), used))
+                break
+        else: return None  # one usable account is enough: the gateway switches accounts itself
+    return min(over, key=lambda item: (item[1], str(item[0])))
 
 def apply_quota_ceiling(result, ceiling):
     checked = [c for c in result["candidates"] if c.get("quota_provider")]
