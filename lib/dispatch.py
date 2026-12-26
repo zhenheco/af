@@ -74,7 +74,7 @@ def resolve_api_key(candidate, worktree, environment, paths):
     Path(paths["stderr"]).write_text(text)
     return None, (1, text, False)
 
-def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_files=()):
+def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_files=(), exclude_files=()):
     environment = gemini_home = None
     if candidate["via"] in ("pi", "claude") and "env_allow" in candidate:
         allowed_environment = {
@@ -125,10 +125,11 @@ def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_file
             environment["GEMINI_CLI_HOME"] = gemini_home
             environment["GEMINI_API_KEY"] = key
     elif candidate["via"] == "claude-cloud":
-        # One --allow-files=X per path: a path may start with "-".
+        # One option=X per path: a path may start with "-".
         command = [sys.executable, str(CLOUD_WRITER), "run", "--worktree", str(worktree), "--flow-id", flow_id,
                    "--model", candidate["model"], "--account", candidate["account"], "--timeout", str(timeout),
-                   *(f"--allow-files={path}" for path in allow_files)]
+                   *(f"--allow-files={path}" for path in allow_files),
+                   *(f"--exclude-files={path}" for path in exclude_files)]
         timeout += CLOUD_GRACE_SECONDS
     else:
         command = ["codex", "exec", "-p", candidate["profile"], "-s", "workspace-write",
@@ -227,6 +228,8 @@ def add_dispatch_parser(commands):
     parser.add_argument("--writer-company")
     parser.add_argument("--allow-files", nargs="+", action="extend", metavar="PATH",
                         help="writer_cloud only: files (or directories ending in /) the result may touch")
+    parser.add_argument("--exclude-files", nargs="+", action="extend", metavar="PATH",
+                        help="writer_cloud only: files (or directories ending in /) of HEAD that are not uploaded")
 
 EXIT_BUDGET = 77  # distinct from 2, 75, 76 and 124 used by dispatch
 # Exit statuses af gives its own meaning (2 error/blocked, 3 owner, 4 waiting_for_ci, 5 escalate,
@@ -273,6 +276,8 @@ def run_dispatch(args):
         raise RuntimeError("role writer_cloud requires --allow-files PATH [PATH ...]")
     if args.role != "writer_cloud" and args.allow_files:
         raise RuntimeError("--allow-files is refused for this role: only writer_cloud enforces it")
+    if args.role != "writer_cloud" and args.exclude_files:
+        raise RuntimeError("--exclude-files is refused for this role: only writer_cloud uploads a copy")
     worktree = validate_worktree(worktree_arg, args.flow_id)
     record = read_record(state_path(worktree, args.flow_id))
     config = load_recorded_config(record, worktree)
@@ -309,7 +314,7 @@ def run_dispatch(args):
         paths = create_log_paths(worktree, args.flow_id, args.role, len(attempts) + 1)
         cloud = candidate["via"] == "claude-cloud"
         exit_status, stderr, timed_out = invoke(candidate, worktree, prompt, timeout, paths,
-                                                args.flow_id, args.allow_files or ())
+                                                args.flow_id, args.allow_files or (), args.exclude_files or ())
         current, after = head_and_status(worktree)
         # cloud_writer.py never commits: a commit made while it waited is somebody else's.
         new_commits = [] if cloud else normalize_worker_commits(worktree, start, current)

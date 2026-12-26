@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from unittest import mock
 import zlib
@@ -278,10 +279,11 @@ class CloudWriterTests(unittest.TestCase):
     def mode(self, **settings):
         (self.fake / "mode.json").write_text(json.dumps(settings))
 
-    def command(self, *allow, timeout=60, flow=FLOW, runner=(str(SCRIPT),)):
+    def command(self, *allow, exclude=(), timeout=60, flow=FLOW, runner=(str(SCRIPT),)):
         return [sys.executable, *runner, "run", "--worktree", str(self.worktree), "--flow-id", flow,
                 "--model", "opus", "--account", "someone", "--timeout", str(timeout),
-                *(f"--allow-files={path}" for path in allow or ("src/",))]
+                *(f"--allow-files={path}" for path in allow or ("src/",)),
+                *(f"--exclude-files={path}" for path in exclude)]
 
     def run_cloud(self, *allow, prompt="do it", **options):
         completed = subprocess.run(self.command(*allow, **options), input=prompt.encode(), env=self.env,
@@ -1024,13 +1026,13 @@ class CloudWriterTests(unittest.TestCase):
                     self.assertEqual((result["status"], self.state()), ("applied", "applied"), result)
                     self.assertEqual((self.worktree / "src/a.txt").read_text(), "one\ntwo\n")
 
-    def each_job(self, cases, status, *allow):
+    def each_job(self, cases, status, *allow, **options):
         for name, settings in cases.items():
             with self.subTest(name=name):
                 self.job.unlink(missing_ok=True)
                 (self.fake / "calls.jsonl").unlink(missing_ok=True)
                 self.mode(**settings)
-                self.assert_stop(status, 1, *allow)
+                self.assert_stop(status, 1, *allow, **options)
 
     def test_changes_outside_the_list_are_refused(self):
         self.each_job({
@@ -1160,6 +1162,286 @@ class CloudWriterTests(unittest.TestCase):
         self.mode(work="printf 'trail  \\n' >> src/a.txt")
         self.assertEqual(self.run_cloud()["status"], "applied")
         self.assertEqual((self.worktree / "src/a.txt").read_bytes(), b"one\ntrail  \n")
+
+    # --- excluded paths ----------------------------------------------------------------------
+
+    SHOTS = ("shots/", "docs/run.sh")
+
+    def add_shots(self):
+        """Commit files a test can exclude, and a folder a glob would confuse with another one."""
+        for name, data in (("shots/a.png", b"\x89PNG\0a"), ("shots/deep/b.png", b"\x89PNG\0b"),
+                           ("docs/run.sh", b"echo run\n"), ("docs/guide.txt", b"guide\n"), ("docs/\u00e9.txt", b"e\n"),
+                           ("app/[id]/page.txt", b"bracket\n"), ("app/i/page.txt", b"letter\n")):
+            path = self.worktree / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (self.worktree / "docs/run.sh").chmod(0o755)
+        (self.worktree / "link").symlink_to("shots")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "shots")
+
+    def tree(self, repo, commit="HEAD"):
+        listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", commit], check=True, capture_output=True)
+        return dict(reversed(line.split("\t", 1)) for line in listed.stdout.decode().split("\0")[:-1])
+
+    def record(self, **changes):
+        record = json.loads(self.job.read_text())
+        if changes: self.job.write_text(json.dumps({**record, **changes}))
+        return record
+
+    def test_excluded_entries_are_checked_before_the_account(self):
+        self.add_shots()
+        for text, entries in (
+                ("--exclude-files takes", ("", "/etc/x", "/", "..", "../x", "shots/../x", "./shots/", "shots//a.png",
+                                           ".git/config", "shots/.GIT/x", "a\nb")),
+                ("wildcards", ("*", "shots/*.png", "shots/a.pn?")),
+                ("not in HEAD", ("nope.txt", "nope/", "shots", "shots/a.png/", "SHOTS/", "shots/A.png",
+                                 "docs/e\u0301.txt", "link/a.png", "link/", "app/[i]/")),
+                ("symlink", ("link",))):
+            for entry in entries:
+                with self.subTest(entry=entry):
+                    result = self.assert_stop("invalid_request", 0, exclude=("docs/guide.txt", entry))
+                    self.assertIn(text, result["message"])
+        self.assertEqual(self.calls("auth"), [])
+
+    def test_a_bracket_in_an_excluded_entry_is_literal(self):
+        self.add_shots()
+        result = self.run_cloud(exclude=("app/[id]/",))
+        self.assertEqual(result["status"], "applied", result)
+        uploaded = self.tree(self.fake / "cloud" / result["session"])
+        self.assertEqual([name for name in uploaded if name.startswith("app/")], ["app/i/page.txt"])
+
+    def test_an_allowed_path_may_not_overlap_an_excluded_one(self):
+        self.add_shots()
+        for allow, exclude in (("shots/", "shots/a.png"), ("shots/a.png", "shots/"), ("shots/", "shots/"),
+                               ("docs/run.sh", "docs/run.sh"), ("shots", "shots/"), ("docs/run.sh/", "docs/run.sh"),
+                               ("docs/run.sh/x", "docs/run.sh"), ("Shots/new.png", "shots/"), ("DOCS/", "docs/run.sh"),
+                               ("docs/e\u0301.txt", "docs/\u00e9.txt"), ("docs/E\u0301.TXT", "docs/\u00e9.txt")):
+            with self.subTest(allow=allow, exclude=exclude):
+                result = self.assert_stop("invalid_request", 0, "src/", allow, exclude=(exclude,))
+                self.assertIn("overlap", result["message"])
+        self.assertEqual(self.calls("auth"), [])
+
+    def test_overlap_compares_whole_components_as_macos_does(self):
+        composed, decomposed = (unicodedata.normalize(form, "\u00e9") for form in ("NFC", "NFD"))
+        for one, other, expected in (("a/", "a/b", True), ("a", "a/", True), ("a/b", "a/bc", False), ("a/", "ab", False),
+                                     ("A/B", "a/b/c", True), (composed, decomposed.upper(), True), ("a/b", "b", False)):
+            with self.subTest(one=one, other=other):
+                self.assertEqual(cloud_writer.overlaps(one, other), expected)
+                self.assertEqual(cloud_writer.overlaps(other, one), expected)
+
+    def test_a_list_that_is_ambiguous_without_case_is_refused(self):
+        self.add_shots()
+        blob = git(self.worktree, "rev-parse", "HEAD:other.txt")
+        for name, exclude in (("Shots/a.png", "shots/"), ("docs/RUN.sh", "docs/run.sh")):
+            git(self.worktree, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+            git(self.worktree, "commit", "-qm", "two spellings")
+            with self.subTest(name=name):
+                result = self.assert_stop("invalid_request", 0, exclude=(exclude,))
+                self.assertIn("ambiguous", result["message"])
+        self.assertEqual(self.calls("auth"), [])
+
+    def test_the_upload_is_head_without_the_excluded_paths_and_their_blobs(self):
+        self.add_shots()
+        result = self.run_cloud(exclude=self.SHOTS)
+        self.assertEqual(result["status"], "applied", result)
+        clone = self.fake / "cloud" / result["session"]
+        head, uploaded = self.tree(self.worktree), self.tree(clone)
+        left_out = {name: head.pop(name) for name in ("shots/a.png", "shots/deep/b.png", "docs/run.sh")}
+        self.assertEqual(uploaded, head)
+        objects = git(clone, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").splitlines()
+        for entry in left_out.values(): self.assertNotIn(entry.split()[2], objects)
+        self.assertEqual(git(clone, "rev-list", "--all", "--count"), "1")
+
+    def test_a_snapshot_that_lacks_more_than_the_excluded_paths_is_not_sent(self):
+        self.add_shots()
+        for name, change in (("one more", "'--force-remove', 'other.txt'"),
+                             ("one kept", "'--add', '--cacheinfo', '100644,' + cloud_writer.git_text("
+                                          "args[0], 'rev-parse', %r) + ',shots/a.png'"
+                                          % (git(self.worktree, "rev-parse", "HEAD") + ":shots/a.png"))):
+            with self.subTest(name=name):
+                result = self.assert_stop("snapshot_failed", 0, exclude=self.SHOTS, runner=self.around_git(
+                    "update-index", after=f"real(args[0], 'update-index', {change})"))
+                self.assertIn("HEAD without the excluded paths", result["message"])
+
+    def test_a_result_is_applied_and_the_excluded_files_stay_untouched(self):
+        self.add_shots()
+        git(self.worktree, "config", "i18n.commitEncoding", "ISO-8859-1")  # must not change the recomputed base
+        (self.worktree / "shots/a.png").write_bytes(b"local edit")
+        (self.worktree / "shots/deep/b.png").chmod(0o755)
+        paths = [self.worktree / name for name in ("shots/a.png", "shots/deep/b.png", "docs/run.sh")]
+        for path in paths: os.utime(path, ns=(10**18, 10**18))
+        before = self.files()
+        self.mode(work="echo two >> src/a.txt; echo x > src/new.txt; rm src/old.txt")
+        result = self.run_cloud(exclude=self.SHOTS)
+        self.assertEqual((result["status"], result["files"]), ("applied", ["src/a.txt", "src/new.txt", "src/old.txt"]), result)
+        after = self.files()
+        for name in ("src/a.txt", "src/new.txt", "src/old.txt"):
+            before.pop(name, None)
+            after.pop(name, None)
+        self.assertEqual(after, before)
+        self.assertEqual([path.stat().st_mtime_ns for path in paths], [10**18] * 3)
+        self.assertTrue(os.access(paths[2], os.X_OK))
+
+    def test_a_result_that_touches_an_excluded_path_is_refused_as_a_whole(self):
+        self.add_shots()
+        self.each_job({name: {"work": f"echo two >> src/a.txt; {work}"} for name, work in {
+            "add the excluded file": "mkdir -p docs; printf 'echo run\\n' > docs/run.sh; chmod +x docs/run.sh",
+            "other content": "mkdir -p docs; echo evil > docs/run.sh",
+            "other mode": "mkdir -p docs; printf 'echo run\\n' > docs/run.sh",
+            "add below the folder": "mkdir shots; echo x > shots/new.png",
+            "folder becomes a file": "echo x > shots",
+            "file becomes a folder": "mkdir -p docs/run.sh; echo x > docs/run.sh/x",
+            "rename into": "mkdir shots; mv src/old.txt shots/old.txt",
+            "symlink": "mkdir shots; ln -s /etc shots/a.png",
+            "folder becomes a symlink": "ln -s src shots",
+            "other case": "mkdir SHOTS; echo x > SHOTS/a.png",
+            "other case of a file": "mkdir -p docs; echo x > docs/RUN.SH",
+        }.items()}, "scope_violation", exclude=self.SHOTS)
+
+    def test_a_patch_that_needs_an_excluded_file_is_refused_as_a_whole(self):
+        self.add_shots()
+        good = "diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1 +1 @@\n-one\n+two\n"
+        header = good + "diff --git a/docs/run.sh b/docs/run.sh\n"
+        self.each_job({
+            "delete": {"raw_patch": header + "deleted file mode 100755\n--- a/docs/run.sh\n+++ /dev/null\n"
+                                             "@@ -1 +0,0 @@\n-echo run\n"},
+            "mode": {"raw_patch": header + "old mode 100755\nnew mode 100644\n"},
+            "change": {"raw_patch": header + "--- a/docs/run.sh\n+++ b/docs/run.sh\n@@ -1 +1 @@\n-echo run\n+evil\n"},
+        }, "apply_failed", exclude=self.SHOTS)
+
+    def test_check_scope_refuses_excluded_paths_whatever_the_allow_list_says(self):
+        added, removed = ("000000", "100644", "0", "1"), ("100644", "000000", "1", "0")
+        everything = ["shots/", "shots", "SHOTS/", "docs/", "docs/run.sh", "docs/RUN.sh", "docs/run.sh/", "src/"]
+        for path, change in (("shots/a.png", added), ("shots/a.png", removed), ("shots/a.png", ("100755", "100644", "1", "1")),
+                             ("shots/new", added), ("shots", added), ("SHOTS/a.png", added), ("docs/run.sh", removed),
+                             ("docs/RUN.sh", added), ("docs/run.sh/x", added), ("shots/l", ("000000", "120000", "0", "1"))):
+            with self.subTest(path=path, change=change):
+                changes = {"src/a.txt": ("100644", "100644", "1", "2"), path: change}
+                with self.assertRaises(cloud_writer.Stop) as stop:
+                    cloud_writer.check_scope(changes, everything, list(self.SHOTS))
+                self.assertEqual(stop.exception.status, "scope_violation")
+                self.assertIn("--exclude-files", stop.exception.message)
+        cloud_writer.check_scope({"docs/guide.txt": added}, everything, list(self.SHOTS))
+
+    def test_only_an_excluded_file_escapes_the_scan(self):
+        self.add_shots()
+        (self.worktree / "shots/key.txt").write_text(f"{SECRET}\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "finding")
+        self.assertIn("snapshot", self.assert_stop("secrets_found", 0, exclude=("docs/run.sh",))["message"])
+        self.assertEqual(self.run_cloud(exclude=self.SHOTS)["status"], "applied")
+
+    def test_a_finding_in_the_excluded_list_itself_stops(self):
+        name = f"shots/{SECRET}.txt"
+        self.add_shots()
+        (self.worktree / name).write_text("x\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "finding in a name")
+        before = self.fingerprint()
+        # Not through run_cloud: the result repeats the list of the caller, so here it does contain the text.
+        completed = subprocess.run(self.command(exclude=(name,)), input=b"do it", env=self.env, capture_output=True)
+        result = json.loads(completed.stdout)
+        self.assertEqual((result["status"], result["excluded"]), ("secrets_found", [name]))
+        self.assertIn("in the prompt", result["message"])
+        self.assertNotIn(SECRET, result["message"])
+        self.assertEqual((self.fingerprint(), self.calls(), self.state()), (before, [], None))
+
+    def test_the_size_limit_counts_the_reduced_copy(self):
+        self.add_shots()
+        (self.worktree / "shots/big.bin").write_bytes(hashlib.shake_256(b"big").digest(50_000))
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "big")
+        def limit(size):
+            return ("-c", f"import sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer; "
+                          f"cloud_writer.MAX_BUNDLE_BYTES = {size}; raise SystemExit(cloud_writer.main())")
+        self.assert_stop("too_large", 0, runner=limit(20_000), exclude=("docs/run.sh",))
+        self.assert_stop("too_large", 0, runner=limit(100), exclude=self.SHOTS)
+        self.assertEqual(self.run_cloud(runner=limit(20_000), exclude=self.SHOTS)["status"], "applied")
+
+    def test_the_prompt_names_the_commit_and_the_excluded_paths(self):
+        self.add_shots()
+        self.assertEqual(self.run_cloud(exclude=self.SHOTS)["status"], "applied")
+        prompt = self.calls()[0]["argv"][3]
+        rules = prompt[prompt.index("Rules for this cloud session"):prompt.index("Export step 1")]
+        for text in (f"commit {git(self.worktree, 'rev-parse', 'HEAD')} of the project without these paths",
+                     "\n- docs/run.sh\n- shots/\n", "Do not create or change", "only the tests the task names",
+                     "as a missing file", "change, skip or weaken"):
+            self.assertIn(text, rules)
+
+    def test_the_prompt_without_a_list_is_unchanged(self):
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        record = self.record()
+        prompt = self.calls()[0]["argv"][3].replace(record["nonce"], "NONCE").replace(record["base"], "BASE")
+        self.assertEqual(hashlib.sha256(prompt.encode()).hexdigest(),
+                         "17f7045c7fd97c1e09560c0d742fd5726c96750d15d72e46811791ad38d1dfe8")
+
+    def test_the_record_and_the_result_name_head_and_the_excluded_paths(self):
+        self.add_shots()
+        head = git(self.worktree, "rev-parse", "HEAD")
+        expected = (head, sorted(self.SHOTS))
+        def shown(value): return value["head"], value["excluded"]
+        self.mode(auth={"loggedIn": False})
+        self.assertEqual(shown(self.run_cloud(exclude=self.SHOTS)), expected)
+        self.mode()
+        self.assertEqual(shown(self.run_cloud(exclude=("nope",))), (head, ["nope"]))
+        self.assertEqual(shown(self.run_cloud(exclude=("../x",)))[1], ["../x"])
+        applied = self.run_cloud(exclude=self.SHOTS)
+        self.assertEqual((applied["status"], shown(applied), shown(self.record())), ("applied", expected, expected))
+        self.mode(auth={"loggedIn": False})  # the finished job is not the job of another request
+        self.assertEqual(shown(self.run_cloud()), (head, []))
+        self.mode(work="echo x > src/new.txt")
+        self.assertEqual(shown(self.run_cloud()), (head, []))
+        self.assertEqual(shown(self.record()), (head, []))
+
+    def test_a_job_with_excluded_paths_is_resumed_with_the_recorded_list(self):
+        self.add_shots()
+        self.mode(fetch="running")
+        first = self.assert_stop("timeout", 1, timeout=3, exclude=self.SHOTS)
+        self.mode()
+        before = self.fingerprint()
+        for other in ((), ("shots/",), (*self.SHOTS, "docs/guide.txt")):
+            with self.subTest(other=other):
+                result = self.run_cloud(exclude=other)
+                self.assertEqual((result["status"], result["excluded"]), ("pending_job", sorted(self.SHOTS)), result)
+                self.assertEqual((self.fingerprint(), len(self.calls())), (before, 1))
+        result = self.run_cloud(exclude=reversed(self.SHOTS))
+        self.assertEqual((result["status"], result["session"]), ("applied", first["session"]), result)
+        self.assertEqual((result["excluded"], len(self.calls())), (sorted(self.SHOTS), 1))
+
+    def test_a_changed_excluded_list_in_the_record_never_applies(self):
+        self.add_shots()
+        self.mode(fetch="running")
+        self.run_cloud(timeout=3, exclude=self.SHOTS)
+        self.mode()
+        before, original = self.fingerprint(), self.job.read_text()
+        for status, lists in (("integrity_failed", ([], ["shots/"], ["docs/run.sh", "shots"], [*self.SHOTS, "docs/guide.txt"],
+                                                    ["\ud800"])),
+                              ("submission_unknown", ("shots/", None, {"shots/": 1}, ["shots/", 1]))):
+            for changed in lists:
+                with self.subTest(changed=changed):
+                    self.job.write_text(original)
+                    self.record(excluded=changed)
+                    result = self.run_cloud(exclude=self.SHOTS)
+                    self.assertEqual(result["status"], status)
+                    self.assertEqual((self.fingerprint(), len(self.calls())), (before, 1))
+                    if status == "submission_unknown":  # unreadable record: the result shows the request instead
+                        self.assertEqual((result["head"], result["excluded"]),
+                                         (json.loads(original)["head"], sorted(self.SHOTS)))
+        self.job.write_text(original)
+        self.assertEqual(self.run_cloud(exclude=self.SHOTS)["status"], "applied")
+
+    def test_a_record_of_the_version_without_excluded_paths_is_resumed(self):
+        self.mode(fetch="running")
+        self.run_cloud(timeout=3)
+        record = self.record()
+        record.pop("excluded")
+        self.assertEqual(record["request"], hashlib.sha256(json.dumps(
+            ["do it", ["src/"], "opus", record["head"]]).encode()).hexdigest())
+        self.job.write_text(json.dumps(record))
+        self.mode()
+        result = self.run_cloud()
+        self.assertEqual((result["status"], result["excluded"], len(self.calls())), ("applied", [], 1), result)
 
     # --- setup -------------------------------------------------------------------------------
 

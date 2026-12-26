@@ -8,6 +8,7 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import termios
 import time
+import unicodedata
 import uuid
 import zlib
 
@@ -54,7 +56,9 @@ GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_LF
            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
 GIT_OPTIONS = [part for option in (
     "core.hooksPath=/dev/null", "core.fsmonitor=false", "core.protectHFS=true", "core.protectNTFS=true",
-    "apply.whitespace=nowarn", "apply.ignoreWhitespace=no") for part in ("-c", option)]
+    "apply.whitespace=nowarn", "apply.ignoreWhitespace=no",
+    "i18n.commitEncoding=UTF-8")  # the snapshot commit must be the same in every repository
+    for part in ("-c", option)]
 RESUME_RE = re.compile(r"Resume\s*with:\s*claude\s*--teleport\s*(session_[A-Za-z0-9_-]+)(?=\s)")
 SESSION_RE = re.compile(r"session_[A-Za-z0-9_-]+")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -80,7 +84,7 @@ You are working in a cloud copy of a repository: one commit, no history, no remo
 Rules for this cloud session, which win over anything above:
 - Change only these paths (an entry ending in / covers everything below it):
 {allowed}
-- Do not commit, push, open a pull request, deploy, or read or print secrets.
+{excluded}- Do not commit, push, open a pull request, deploy, or read or print secrets.
 - Remove every temporary file you created in the repository.
 - When the work is finished, run the export below exactly as written and then end your turn. Nothing else
   leaves this session: work that is not exported is lost.
@@ -109,6 +113,12 @@ its own command, with the last number 0, then 1, and so on up to the chunk count
 python3 -I -c 'import hashlib, sys; i = int(sys.argv[1]); c = open("/tmp/af-export-{nonce}.b64").read()[i * {size}:(i + 1) * {size}]; print("AF-EXPORT-CHUNK", "{nonce}", i, hashlib.sha256(c.encode()).hexdigest(), c)' 0
 ```
 If step 1 prints AF-EXPORT-TOO-LARGE, skip step 2.
+"""
+EXCLUDED_RULES = """\
+- This copy is commit {head} of the project without these paths (an entry ending in / covers everything below it):
+{excluded}
+- Do not create or change those paths. Run only the tests the task names. Report a failure caused by a missing
+  file as a missing file; do not change, skip or weaken any test to get past it.
 """
 
 
@@ -233,25 +243,63 @@ def client_environment():
             "CLAUDE_CONFIG_DIR": str(config_dir())}
 
 
-# --- allow list ------------------------------------------------------------------------------
+# --- allow list and excluded paths -----------------------------------------------------------
 
 def safe_components(path):
     return all(part not in ("", ".", "..") and part.lower() != ".git" for part in path.split("/"))
 
-def check_allow_list(entries):
+def check_allow_list(entries, option="--allow-files"):
     for entry in entries:
         try:
             entry.encode()
         except UnicodeEncodeError:
-            raise Stop("invalid_request", "--allow-files entries must be UTF-8") from None
+            raise Stop("invalid_request", f"{option} entries must be UTF-8") from None
         if "\0" in entry or "\n" in entry or not safe_components(entry.removesuffix("/")):
-            raise Stop("invalid_request", "--allow-files takes repo-relative files, or directories ending in /, "
+            raise Stop("invalid_request", f"{option} takes repo-relative files, or directories ending in /, "
                                           "without empty, '.', '..' or .git components")
     return sorted(set(entries))
 
+def covered(path, entries):
+    return any(path.startswith(entry) if entry.endswith("/") else path == entry for entry in entries)
+
 def allowed(path, entries):
-    return safe_components(path) and any(
-        path.startswith(entry) if entry.endswith("/") else path == entry for entry in entries)
+    return safe_components(path) and covered(path, entries)
+
+@functools.lru_cache(maxsize=None)
+def folded(path):
+    def fold(part): return unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold())
+    return tuple(map(fold, path.removesuffix("/").split("/")))
+
+def overlaps(one, other):
+    """Say whether one path is the other or lies below it, for a file system that ignores case and Unicode form."""
+    one, other = folded(one), folded(other)
+    shared = min(len(one), len(other))
+    return one[:shared] == other[:shared]
+
+def tree_entries(repo, tree):
+    """Return {path: "mode type object"} of every file in a tree."""
+    entries = {}
+    for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", tree).split(b"\0")[:-1]:
+        details, _, name = entry.partition(b"\t")
+        entries[os.fsdecode(name)] = details.decode()
+    return entries
+
+def check_excluded(tree, entries, excluded):
+    """Refuse a list that does not name exactly which paths of HEAD, given as tree_entries, stay here."""
+    for entry in excluded:
+        if any(overlaps(entry, other) for other in entries):
+            raise Stop("invalid_request", f"--exclude-files {entry} overlaps an --allow-files entry")
+        if tree.get(entry, "").startswith("120000 "):
+            raise Stop("invalid_request", f"--exclude-files {entry} is a symlink in HEAD")
+        if not any(covered(path, [entry]) for path in tree):
+            raise Stop("invalid_request", f"--exclude-files {entry} is not in HEAD; the spelling must be exact and a "
+                                          "directory must end in /")
+    if any(overlaps(path, entry) and not covered(path, excluded) for entry in excluded for path in tree):
+        raise Stop("invalid_request", "--exclude-files is ambiguous: HEAD has another path that differs from an entry "
+                                      "only in case or Unicode form")
+
+def printable(entries):
+    return [entry.encode(errors="replace").decode() for entry in entries]
 
 
 # --- job record ------------------------------------------------------------------------------
@@ -274,6 +322,8 @@ class Job:
                 state == "applied" and isinstance(record["request"], str)) or (
                 state == "submitted" and SESSION_RE.fullmatch(record["session"])
                 and all(isinstance(record[key], str) for key in ("nonce", "head", "base", "request")))
+            excluded = record.get("excluded", [])
+            known = known and isinstance(excluded, list) and all(isinstance(entry, str) for entry in excluded)
         except (ValueError, KeyError, TypeError):
             known = False
         self.record = record if known else {"state": "submitting"}
@@ -358,8 +408,11 @@ def new_repository(path, object_format="sha1"):
     (path / ".git" / MARKER).touch()
     git(path, "init", "-q", "--template=", f"--object-format={object_format}", "--initial-branch=main")
 
+def snapshot_commit(repo, tree, env=None):
+    return git_text(repo, "commit-tree", tree, "-m", "Snapshot", env={**IDENTITY, **(env or {})})
+
 def commit_tree(repo, tree):
-    commit = git_text(repo, "commit-tree", tree, "-m", "Snapshot", env=IDENTITY)
+    commit = snapshot_commit(repo, tree)
     git(repo, "update-ref", "refs/heads/main", commit, env=IDENTITY)
     return commit
 
@@ -368,13 +421,21 @@ def one_file_repository(path, name, data):
     blob = git_text(path, "hash-object", "-w", "--stdin", stdin=data)
     return commit_tree(path, git_text(path, "mktree", stdin=f"100644 blob {blob}\t{name}\n".encode()))
 
-def build_snapshot(source, path, head):
-    """Fill path with one parentless commit whose tree is head's; return the commit."""
+def uploaded_tree(repo, head, excluded, env=None):
+    """Fill the index with head minus the excluded paths; return that tree."""
+    git(repo, "read-tree", head, env=env)
+    if not excluded: return git_text(repo, "rev-parse", f"{head}^{{tree}}")
+    left_out = [os.fsencode(path) + b"\0" for path in tree_entries(repo, head) if covered(path, excluded)]
+    git(repo, "update-index", "-z", "--force-remove", "--stdin", stdin=b"".join(left_out), env=env)
+    return git_text(repo, "write-tree", env=env)
+
+def build_snapshot(source, path, head, excluded):
+    """Fill path with one parentless commit whose tree is head's without the excluded paths; return the commit."""
     new_repository(path, git_text(source, "rev-parse", "--show-object-format"))
-    tree = git_text(source, "rev-parse", f"{head}^{{tree}}")
     alternates = path / ".git/objects/info/alternates"
     alternates.parent.mkdir(exist_ok=True)
     alternates.write_bytes(git(source, "rev-parse", "--path-format=absolute", "--git-path", "objects"))
+    tree = uploaded_tree(path, head, excluded)
     commit = commit_tree(path, tree)
     git(path, "repack", "-q", "-a", "-d")
     alternates.unlink()
@@ -386,6 +447,9 @@ def build_snapshot(source, path, head):
             or git_text(path, "rev-parse", "HEAD", "HEAD^{tree}").split() != [commit, tree]
             or reachable != present or git(path, "status", "--porcelain", "--ignored")):
         raise Stop("snapshot_failed", "the snapshot is not one clean commit equal to HEAD")
+    expected = {name: entry for name, entry in tree_entries(source, head).items() if not covered(name, excluded)}
+    if tree_entries(path, "HEAD") != expected:
+        raise Stop("snapshot_failed", "the snapshot is not HEAD without the excluded paths")
     return commit
 
 def check_size(repo, work):
@@ -487,14 +551,16 @@ def unknown_message(job):
     return ("it is not known whether a cloud session was created, so af will not submit again: check "
             f"https://claude.ai/code, then move {job.path} away")
 
-def prepare_and_submit(args, root, prompt, entries, job, request, head, deadline):
+def prepare_and_submit(args, root, prompt, entries, excluded, job, request, head, deadline):
     nonce = secrets.token_hex(8)
     try:
         with upload_slot() as repo, tempfile.TemporaryDirectory(prefix="af-cloud-") as temporary:
             work = Path(temporary)
-            base = build_snapshot(root, repo, head)
-            full = PROMPT.format(task=prompt, allowed="\n".join(f"- {entry}" for entry in entries), base=base,
-                                 nonce=nonce, size=CHUNK_CHARS, limit=MAX_CHUNKS)
+            base = build_snapshot(root, repo, head, excluded)
+            allow_list, exclude_list = ("\n".join(f"- {entry}" for entry in paths) for paths in (entries, excluded))
+            rules = EXCLUDED_RULES.format(head=head, excluded=exclude_list) if excluded else ""
+            full = PROMPT.format(task=prompt, allowed=allow_list, excluded=rules, base=base, nonce=nonce,
+                                 size=CHUNK_CHARS, limit=MAX_CHUNKS)
             if len(full.encode()) > MAX_PROMPT_BYTES:
                 raise Stop("too_large", f"the prompt is over {MAX_PROMPT_BYTES} bytes")
             check_size(repo, work)
@@ -505,7 +571,8 @@ def prepare_and_submit(args, root, prompt, entries, job, request, head, deadline
             scan(message, work, "prompt", deadline)
             if time.monotonic() >= deadline: raise Stop("timeout", "no time left before the submission; nothing was sent")
             job.record = {}
-            job.save(state="submitting", session=None, nonce=nonce, head=head, base=base, request=request)
+            job.save(state="submitting", session=None, nonce=nonce, head=head, base=base, request=request,
+                     excluded=excluded)
             try:
                 submit(full, args.model, repo, job, deadline)
             except Consent:  # raised after the client is dead: nothing was sent
@@ -661,14 +728,21 @@ def check_head(root, flow_id, head):
     if actual != (head, f"refs/heads/af/{flow_id}"):
         raise Stop("head_moved", f"the worktree is not on af/{flow_id} at the commit of this job")
 
-def planned_changes(root, head, patch_path, work):
-    """Let git apply the patch to a scratch index; return {path: (old mode, new mode, old blob, new blob)}."""
+def scratch_tree(root, record, work):
+    """Fill a scratch index with what was uploaded, rebuilt from the job record alone; return its tree."""
     objects = work / "objects"
     (objects / "info").mkdir(parents=True)
     (objects / "info/alternates").write_bytes(
         git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects"))
     env = {"GIT_INDEX_FILE": str(work / "index"), "GIT_OBJECT_DIRECTORY": str(objects)}
-    git(root, "read-tree", head, env=env)
+    tree = uploaded_tree(root, record["head"], record.get("excluded", []), env)
+    if snapshot_commit(root, tree, env) != record["base"]:
+        raise Stop("integrity_failed", "the job record does not describe the uploaded commit; nothing was changed")
+    return tree
+
+def planned_changes(root, tree, patch_path, work):
+    """Let git apply the patch to the scratch index; return {path: (old mode, new mode, old blob, new blob)}."""
+    env = {"GIT_INDEX_FILE": str(work / "index"), "GIT_OBJECT_DIRECTORY": str(work / "objects")}
     try:
         git(root, "apply", "--cached", str(patch_path), env=env)
     except GitError as error:
@@ -676,7 +750,7 @@ def planned_changes(root, head, patch_path, work):
             raise Stop("scope_violation", "the patch names a path git refuses; nothing was changed") from None
         raise Stop("apply_failed", "the patch does not apply to the job's commit; nothing was changed") from None
     fields = git(root, "diff-index", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames",
-                 "--ignore-submodules=none", head, env=env).split(b"\0")[:-1]
+                 "--ignore-submodules=none", tree, env=env).split(b"\0")[:-1]
     changes = {}
     for entry, name in zip(fields[::2], fields[1::2]):
         old_mode, new_mode, old_blob, new_blob, _ = entry.decode().lstrip(":").split(" ")
@@ -684,14 +758,16 @@ def planned_changes(root, head, patch_path, work):
     if not changes: raise Stop("no_export", "the cloud session changed nothing")
     return changes
 
-def checked_patch(root, head, work):
+def checked_patch(root, tree, work):
     """Return the patch to the checked scratch index: unlike the received one it names no path but the changed ones."""
     env = {"GIT_INDEX_FILE": str(work / "index"), "GIT_OBJECT_DIRECTORY": str(work / "objects")}
     return git(root, "diff-index", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
                "--no-textconv", "--no-color", "--no-relative", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
-               head, env=env)
+               tree, env=env)
 
-def check_scope(changes, entries):
+def check_scope(changes, entries, excluded):
+    if any(overlaps(path, entry) for path in changes for entry in excluded):
+        raise Stop("scope_violation", "the result touches a path named in --exclude-files; nothing was changed")
     if any(not allowed(path, entries) for path in changes):
         raise Stop("scope_violation", "the result touches a path outside --allow-files; nothing was changed")
     if any(mode not in ("000000", "100644", "100755") for change in changes.values() for mode in change[:2]):
@@ -788,12 +864,13 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
     head = job.record["head"]
     check_head(root, flow_id, head)
     with tempfile.TemporaryDirectory(prefix="af-cloud-") as work:
-        changes = planned_changes(root, head, patch_path, Path(work))
-        check_scope(changes, entries)
+        tree = scratch_tree(root, job.record, Path(work))
+        changes = planned_changes(root, tree, patch_path, Path(work))
+        check_scope(changes, entries, job.record.get("excluded", []))
         files, folders = record_before(root, changes)
         try:
             written = written_files(root, changes, Path(work))
-            patch = checked_patch(root, head, Path(work))
+            patch = checked_patch(root, tree, Path(work))
         except GitError:
             raise Stop("apply_failed", "the files of the result could not be prepared; nothing was changed") from None
         patch_path = patch_path.with_name("checked.patch")  # the received patch never reaches the worktree
@@ -830,7 +907,12 @@ def run_job(args, result):
     if not (math.isfinite(args.timeout) and args.timeout > 0):
         raise Stop("invalid_request", "--timeout must be a positive number of seconds")
     deadline = time.monotonic() + args.timeout
+    result["excluded"] = printable(args.exclude_files)
     entries = check_allow_list(args.allow_files)
+    excluded = check_allow_list(args.exclude_files, "--exclude-files")
+    if any(character in entry for entry in excluded for character in "*?"):
+        raise Stop("invalid_request", "--exclude-files takes no wildcards: name each file, or a directory ending in /")
+    result["excluded"] = excluded
     try:
         validate_flow_id(args.flow_id)
         prompt = sys.stdin.buffer.read().decode()
@@ -844,7 +926,9 @@ def run_job(args, result):
     except GitError:
         raise Stop("invalid_request", "--worktree is not a git worktree with a commit") from None
     if root != Path(args.worktree).resolve(): raise Stop("invalid_request", "--worktree must be the worktree root")
-    request = sha256(json.dumps([prompt, entries, args.model, head]).encode())
+    result["head"] = head
+    # Only a list that is not empty counts: jobs of the version without it must still resume.
+    request = sha256(json.dumps([prompt, entries, args.model, head, *([excluded] if excluded else [])]).encode())
 
     directory = common / ".af" / "cloud" / args.flow_id
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -854,6 +938,8 @@ def run_job(args, result):
     with lock(directory / "lock", "another run of this flow's cloud job is active"):
         job.load()
         result["session"] = job.record.get("session")
+        if "head" in job.record and not (job.state == "applied" and job.record["request"] != request):
+            result.update(head=job.record["head"], excluded=printable(job.record.get("excluded", [])))
         if job.state == "submitting": raise Stop("submission_unknown", unknown_message(job))
         if job.state == "applying":
             raise Stop("apply_failed", f"a former run died while applying: inspect {root}, then move {job.path} away")
@@ -862,12 +948,13 @@ def run_job(args, result):
                                           f"nothing was sent or changed. To send it again, move {job.path} away")
         resumed = job.state == "submitted"
         if resumed and job.record["request"] != request:
-            raise Stop("pending_job", "an unfinished cloud job has another prompt, allow list, model or HEAD; repeat "
-                                      f"that command, or move {job.path} away to drop it. Nothing was sent")
+            raise Stop("pending_job", "an unfinished cloud job has another prompt, allow list, exclude list, model or "
+                                      f"HEAD; repeat that command, or move {job.path} away to drop it. Nothing was sent")
         check_head(root, args.flow_id, head)
+        if excluded: check_excluded(tree_entries(root, head), entries, excluded)
         check_account(args.account, deadline)
         try:
-            if not resumed: prepare_and_submit(args, root, prompt, entries, job, request, head, deadline)
+            if not resumed: prepare_and_submit(args, root, prompt, entries, excluded, job, request, head, deadline)
         finally:
             result["session"] = job.record.get("session")
         lines = wait_for_result(job, directory, deadline, fresh=not resumed)
@@ -903,6 +990,7 @@ def build_parser():
     job.add_argument("--account", required=True, help="the part of the login email before the @")
     job.add_argument("--timeout", type=float, required=True, metavar="SECONDS")
     job.add_argument("--allow-files", nargs="+", action="extend", required=True, metavar="PATH")
+    job.add_argument("--exclude-files", nargs="+", action="extend", default=[], metavar="PATH")
     job.set_defaults(handler=run_job)
     commands.add_parser("setup", help="give the two one-time consents in a terminal").set_defaults(handler=run_setup)
     return parser
@@ -912,7 +1000,8 @@ def interrupt(number, frame):
     raise Stop("interrupted", "stopped by a signal; the job record says where to continue")
 
 def main():
-    result = {"status": None, "message": None, "session": None, "job": None, "files": [], "patch_sha256": None}
+    result = {"status": None, "message": None, "session": None, "job": None, "files": [], "patch_sha256": None,
+              "head": None, "excluded": []}
     for number in SIGNALS: signal.signal(number, interrupt)
     try:
         args = build_parser().parse_args()

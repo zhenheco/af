@@ -247,7 +247,7 @@ class DispatchCommandTests(unittest.TestCase):
     def dispatches(self):
         return json.loads((self.repo / ".git/.af/flows/dispatch-001.json").read_text()).get("dispatches", 0)
 
-    def cloud_invocation(self, code, worker_timeout=3600.0, allow=("src/", "-odd")):
+    def cloud_invocation(self, code, worker_timeout=3600.0, allow=("src/", "-odd"), exclude=()):
         """Run run_dispatch in this process with a stand-in for cloud_writer.py; return (exit, output, call)."""
         self.write_config({"writer_cloud": [self.CLOUD]}, worker_timeout_minutes=worker_timeout / 60)
         script = self.base / "fake_cloud_writer.py"
@@ -257,7 +257,8 @@ class DispatchCommandTests(unittest.TestCase):
                           + code)
         args = build_parser().parse_args(["dispatch", "--worktree", str(self.worktree), "--flow-id", "dispatch-001",
                                           "--role", "writer_cloud", "--prompt", "do it",
-                                          *(f"--allow-files={path}" for path in allow)])
+                                          *(f"--allow-files={path}" for path in allow),
+                                          *(f"--exclude-files={path}" for path in exclude)])
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(output), \
                 mock.patch.object(dispatch_module, "CLOUD_WRITER", script):
@@ -291,6 +292,24 @@ class DispatchCommandTests(unittest.TestCase):
                                         "--allow-files=src/", "--allow-files=-odd"])
         self.assertEqual(call["stdin"], f"{dispatch_module.WRITER_ROLE}\n\ndo it")
         self.assertEqual(self.dispatches(), 1)
+
+    def test_writer_cloud_passes_each_excluded_path_as_one_argument(self):
+        status, output, call = self.cloud_invocation(
+            "print(json.dumps({'status': 'applied', 'head': 'abc', 'excluded': ['-odd dir/', 'shots/']}))\n",
+            allow=("src/",), exclude=("shots/", "-odd dir/"))
+        self.assertEqual((status, output["cloud"]["head"], output["cloud"]["excluded"]),
+                         (0, "abc", ["-odd dir/", "shots/"]))
+        self.assertEqual(call["argv"][-3:], ["--allow-files=src/", "--exclude-files=shots/", "--exclude-files=-odd dir/"])
+
+    def test_exclude_files_is_refused_for_every_other_role(self):
+        for role in ("writer", "small_review"):
+            with self.subTest(role=role):
+                result = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
+                                     "--role", role, "--prompt", "x", "--exclude-files", "shots/")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--exclude-files is refused for this role", result.stderr)
+                self.assertEqual(self.dispatches(), 0)
+                self.assertFalse(self.pi_args_file.exists())
 
     def test_writer_cloud_outer_kill_leaves_the_script_extra_time(self):
         with mock.patch.object(dispatch_module, "CLOUD_GRACE_SECONDS", 20):
