@@ -938,6 +938,74 @@ class CloudWriterTests(unittest.TestCase):
             "apply", "--check", before="raise cloud_writer.GitError('apply', b'')"))
         self.assertIn("does not apply to the worktree; nothing was changed", result["message"])
 
+    def test_files_that_cannot_be_prepared_have_their_own_message(self):
+        (self.worktree / ".gitattributes").write_text("*.sm filter=broken\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "attributes")
+        git(self.worktree, "config", "filter.broken.smudge", "false")
+        git(self.worktree, "config", "filter.broken.required", "true")
+        self.mode(work="echo x > src/new.sm")
+        result = self.assert_stop("apply_failed", 1)
+        self.assertIn("could not be prepared; nothing was changed", result["message"])
+        self.assertNotIn("does not apply", result["message"])
+
+    def test_a_path_that_is_changed_and_changed_back_is_never_written(self):
+        def section(name, old, new):
+            return f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-{old}\n+{new}\n"
+
+        outside = self.worktree / "other.txt"
+        for name, content in (("clean", "other\n"), ("edited", "other\nmine\n")):
+            with self.subTest(name=name):
+                self.fresh_job()
+                if name == "edited": outside.write_text(content)
+                self.mode(raw_patch=section("src/a.txt", "one", "two") + section("other.txt", "other", "evil")
+                          + section("other.txt", "evil", "other"))
+                before = outside.stat()
+                result = self.run_cloud()
+                after = outside.stat()
+                self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns), result)
+                self.assertEqual(outside.read_text(), content)
+                self.assertEqual((result["status"], result.get("files")), ("applied", ["src/a.txt"]), result)
+                self.assertEqual((self.worktree / "src/a.txt").read_text(), "two\n")
+
+    def test_repository_diff_settings_do_not_change_what_arrives(self):
+        source = self.worktree / "src"
+        (self.worktree / ".gitattributes").write_text("*.txt diff=odd\n*.forced diff\n")
+        (source / "old.bin").write_bytes(bytes(range(256)) * 8)
+        (source / "crlf.txt").write_bytes(b"one\r\ntwo\r\nthree\r\n")
+        (source / "same.txt").write_text("same\n" * 30)
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "more files")
+        work = ("printf 'one\\nno newline' > src/a.txt; rm src/old.txt; chmod +x src/tool.sh; : > src/empty\n"
+                "printf 'one\\r\\n2\\nthree\\r\\n' > src/crlf.txt; printf '\\000\\001\\377' >> src/old.bin\n"
+                "printf 'a\\000b\\n\\377' > src/new.forced; printf '\\000\\n' > src/new.bin; chmod +x src/new.bin\n"
+                "echo x > 'src/ä name.txt'; echo x > 'src/ two  spaces '; echo x > $'src/tab\\t\"quote\\\\.txt'\n"
+                "{ for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo same; done; echo new; "
+                "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do echo same; done; } > src/same.txt")
+        for number, settings in enumerate((
+                {"diff.noprefix": "true"}, {"diff.mnemonicPrefix": "true"},
+                {"diff.srcPrefix": "x/", "diff.dstPrefix": "y/"},
+                {"diff.external": "false", "diff.odd.command": "false"},
+                {"diff.odd.textconv": "echo converted; :", "diff.odd.binary": "true"},
+                {"diff.context": "0", "diff.renames": "copies", "color.ui": "always", "color.diff": "always",
+                 "diff.suppressBlankEmpty": "true", "core.abbrev": "4"})):
+            with self.subTest(settings=settings):
+                self.fresh_job()
+                (self.fake / "polls").unlink(missing_ok=True)
+                for name, value in settings.items(): git(self.worktree, "config", name, value)
+                try:
+                    self.mode(work=work)
+                    result = self.run_cloud(prompt=f"do it {number}")
+                finally:
+                    for name in settings: git(self.worktree, "config", "--unset", name)
+                self.assertEqual(result["status"], "applied", result)
+                clone = self.fake / "cloud" / result["session"] / "src"
+                def content(folder):
+                    return {str(path.relative_to(folder)): (path.read_bytes(), os.access(path, os.X_OK))
+                            for path in folder.rglob("*") if path.is_file()}
+                self.assertEqual(content(source), content(clone))
+                self.assertEqual(len(result["files"]), 12)
+
     def test_head_moved_between_the_check_and_the_apply(self):
         files = self.files()
         result = self.run_cloud(runner=self.around_git(

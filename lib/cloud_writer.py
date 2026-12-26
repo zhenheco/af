@@ -684,6 +684,13 @@ def planned_changes(root, head, patch_path, work):
     if not changes: raise Stop("no_export", "the cloud session changed nothing")
     return changes
 
+def checked_patch(root, head, work):
+    """Return the patch to the checked scratch index: unlike the received one it names no path but the changed ones."""
+    env = {"GIT_INDEX_FILE": str(work / "index"), "GIT_OBJECT_DIRECTORY": str(work / "objects")}
+    return git(root, "diff-index", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
+               "--no-textconv", "--no-color", "--no-relative", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
+               head, env=env)
+
 def check_scope(changes, entries):
     if any(not allowed(path, entries) for path in changes):
         raise Stop("scope_violation", "the result touches a path outside --allow-files; nothing was changed")
@@ -786,6 +793,12 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
         files, folders = record_before(root, changes)
         try:
             written = written_files(root, changes, Path(work))
+            patch = checked_patch(root, head, Path(work))
+        except GitError:
+            raise Stop("apply_failed", "the files of the result could not be prepared; nothing was changed") from None
+        patch_path = patch_path.with_name("checked.patch")  # the received patch never reaches the worktree
+        write_private(patch_path, patch)
+        try:
             git(root, "apply", "--check", str(patch_path))
         except GitError:
             raise Stop("apply_failed", "the patch does not apply to the worktree; nothing was changed") from None
