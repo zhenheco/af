@@ -955,20 +955,63 @@ class CloudWriterTests(unittest.TestCase):
         def section(name, old, new):
             return f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-{old}\n+{new}\n"
 
-        outside = self.worktree / "other.txt"
-        for name, content in (("clean", "other\n"), ("edited", "other\nmine\n")):
+        def file(name, mode, line):
+            old, new, sign, hunk = (("/dev/null", f"b/{name}", "+", "-0,0 +1") if mode == "new" else
+                                    (f"a/{name}", "/dev/null", "-", "-1 +0,0"))
+            return (f"diff --git a/{name} b/{name}\n{mode} file mode 100644\n--- {old}\n+++ {new}\n@@ {hunk} @@\n"
+                    f"{sign}{line}\n")
+
+        def flip(name, old, new):
+            return f"diff --git a/{name} b/{name}\nold mode {old}\nnew mode {new}\n"
+
+        def state(path):
+            info = path.stat()
+            return info.st_ino, info.st_mtime_ns, info.st_mode, path.read_text()
+
+        edits = section("other.txt", "other", "evil") + section("other.txt", "evil", "other")
+        for name, path, content, detour in (
+                ("clean", "other.txt", "other\n", edits),
+                ("edited", "other.txt", "other\nmine\n", edits),
+                ("deleted then recreated", "other.txt", "other\n",
+                 file("other.txt", "deleted", "other") + file("other.txt", "new", "other")),
+                ("mode flipped twice", "other.txt", "other\n",
+                 flip("other.txt", "100644", "100755") + flip("other.txt", "100755", "100644"))):
             with self.subTest(name=name):
                 self.fresh_job()
+                outside = self.worktree / path
                 if name == "edited": outside.write_text(content)
-                self.mode(raw_patch=section("src/a.txt", "one", "two") + section("other.txt", "other", "evil")
-                          + section("other.txt", "evil", "other"))
-                before = outside.stat()
+                os.utime(outside, ns=(10**18, 10**18))
+                self.mode(raw_patch=section("src/a.txt", "one", "two") + detour)
+                before = state(outside)
+                self.assertEqual(before[3], content)
                 result = self.run_cloud()
-                after = outside.stat()
-                self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns), result)
-                self.assertEqual(outside.read_text(), content)
+                self.assertEqual(state(outside), before, result)
                 self.assertEqual((result["status"], result.get("files")), ("applied", ["src/a.txt"]), result)
                 self.assertEqual((self.worktree / "src/a.txt").read_text(), "two\n")
+        with self.subTest(name="added then deleted"):  # git removes before it writes, so the file is left: a real change
+            self.fresh_job()
+            self.mode(raw_patch=section("src/a.txt", "one", "two") + file("extra.txt", "new", "evil")
+                      + file("extra.txt", "deleted", "evil"))
+            self.assertIn("outside --allow-files", self.assert_stop("scope_violation", 1)["message"])
+            self.assertFalse(os.path.lexists(self.worktree / "extra.txt"))
+
+    def test_the_checked_patch_shows_a_submodule_the_configuration_ignores(self):
+        def link(commit): return "update-index", "--add", "--cacheinfo", f"160000,{commit * 40},sub"
+        modules = '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n'
+        for name, text in (("repository", modules), (".gitmodules", modules + "\tignore = all\n")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                (self.worktree / ".gitmodules").write_text(text)
+                git(self.worktree, "add", ".gitmodules")
+                git(self.worktree, *link("1"))
+                git(self.worktree, "commit", "-qm", f"submodule {name}")
+                if name == "repository": git(self.worktree, "config", "submodule.sub.ignore", "all")
+                work, head = Path(temporary), git(self.worktree, "rev-parse", "HEAD")
+                base = cloud_writer.snapshot_commit(self.worktree, f"{head}^{{tree}}")
+                tree = cloud_writer.scratch_tree(self.worktree, {"head": head, "base": base}, work)
+                cloud_writer.git(self.worktree, *link("2"), env={"GIT_INDEX_FILE": str(work / "index")})
+                patch = cloud_writer.checked_patch(self.worktree, tree, work).decode()
+                if name == "repository": git(self.worktree, "config", "--unset", "submodule.sub.ignore")
+                self.assertIn(f"-Subproject commit {'1' * 40}\n+Subproject commit {'2' * 40}\n", patch)
 
     def test_repository_diff_settings_do_not_change_what_arrives(self):
         source = self.worktree / "src"
@@ -1283,6 +1326,92 @@ class CloudWriterTests(unittest.TestCase):
         self.assertEqual([path.stat().st_mtime_ns for path in paths], [10**18] * 3)
         self.assertTrue(os.access(paths[2], os.X_OK))
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_a_failed_apply_with_excluded_paths_is_rolled_back_and_can_be_resumed(self):
+        self.add_shots()
+        (self.worktree / "docs/run.sh").write_text("echo local edit\n")
+        (self.worktree / "docs/run.sh").chmod(0o755)
+        (self.worktree / "notes.txt").write_text("untracked\n")
+        locked = self.worktree / "src/locked"
+        locked.chmod(0o555)
+        self.addCleanup(lambda: locked.exists() and locked.chmod(0o755))
+        self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep/er; echo x > src/deep/er/new.txt;"
+                       "chmod +x src/tool.sh; echo x > src/locked/new.txt")
+        seen = self.fake / "seen"
+        runner = ("-c", f"import json, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n"
+                        "real = cloud_writer.restore\n"
+                        "def restore(root, files, *rest):\n"
+                        "    found = {path: (root / path).read_text() if (root / path).exists() else None for path in files}\n"
+                        "    done = real(root, files, *rest)\n"
+                        f"    with open({str(seen)!r}, 'a') as stream: print(json.dumps([found, done]), file=stream)\n"
+                        "    return done\n"
+                        "cloud_writer.restore = restore\n"
+                        "raise SystemExit(cloud_writer.main())")
+        # compares content and mode of every local file
+        result = self.assert_stop("apply_failed", 1, exclude=self.SHOTS, runner=runner)
+        self.assertIn("was rolled back", result["message"])
+        rollbacks = [json.loads(line) for line in seen.read_text().splitlines()] if seen.exists() else []
+        self.assertEqual(len(rollbacks), 2, "each of the two runs must change files and then roll back")
+        for found, done in rollbacks:
+            self.assertEqual((found["src/a.txt"], found["src/old.txt"], found["src/deep/er/new.txt"]),
+                             ("one\ntwo\n", None, "x\n"))
+            self.assertIsNone(found["src/locked/new.txt"])  # the read-only directory is what stopped git
+            self.assertIs(done, True)
+        locked.chmod(0o755)
+        before = self.files()
+        result = self.run_cloud(exclude=self.SHOTS)
+        self.assertEqual((result["status"], len(self.calls())), ("applied", 1), result)
+        after = self.files()
+        self.assertEqual({path for path in {*before, *after} if before.get(path) != after.get(path)},
+                         {"src/a.txt", "src/old.txt", "src/deep", "src/deep/er", "src/deep/er/new.txt", "src/tool.sh",
+                          "src/locked/new.txt"})
+
+    def add_submodule(self, path="sub"):
+        """Commit a gitlink at path, with its repository on disk."""
+        sub = self.worktree / path
+        sub.mkdir(parents=True)
+        git(sub, "init", "-q")
+        (sub / "file.txt").write_text("inside\n")
+        git(sub, "add", "-A")
+        git(sub, "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", f"core.hooksPath={self.base / 'no-hooks'}",
+            "commit", "-qm", "inside")
+        with open(self.worktree / ".gitmodules", "a") as modules:
+            modules.write(f'[submodule "{path}"]\n\tpath = {path}\n\turl = ./{path}\n')
+        git(self.worktree, "add", ".gitmodules", path)
+        git(self.worktree, "commit", "-qm", "submodule")
+
+    def test_an_excluded_submodule_is_not_uploaded_and_stays_untouched(self):
+        self.add_submodule()
+        head, before, index = self.tree(self.worktree), self.files(), self.index()
+        self.assertTrue(head["sub"].startswith("160000 commit "), head)
+        result = self.run_cloud(exclude=("sub",))
+        self.assertEqual((result["status"], result["files"]), ("applied", ["src/a.txt"]), result)
+        self.assertEqual(self.tree(self.fake / "cloud" / result["session"]),
+                         {path: entry for path, entry in head.items() if path != "sub"})
+        self.assertEqual((self.tree(self.worktree), self.index()), (head, index))
+        after = self.files()
+        self.assertEqual(after.pop("src/a.txt")[1], b"one\ntwo\n")
+        before.pop("src/a.txt")
+        self.assertEqual(after, before)
+
+    def test_a_submodule_in_another_form_gets_its_own_message(self):
+        self.add_submodule()
+        self.add_submodule("vendor/sub")
+        for allow, entry, module in (("src/", "sub/", "sub"), ("src/", "sub/file.txt", "sub"), ("src/", "sub/deep/", "sub"),
+                                     ("src/", "sub/deep/x", "sub"), ("vendor/sub/src/", "vendor/sub/tests/", "vendor/sub")):
+            with self.subTest(entry=entry):
+                message = self.assert_stop("invalid_request", 0, allow, exclude=(entry,))["message"]
+                for text in (f"--exclude-files {entry} ", "a submodule is one entry in HEAD",
+                             "its files are not part of this repo and are not uploaded",
+                             f"name it as `{module}`, without a trailing /",
+                             "--allow-files must then not contain the submodule or a path below it"):
+                    self.assertIn(text, message)
+        for entry in ("SUB/", "subway/", "sub.txt"):
+            with self.subTest(entry=entry):
+                self.assertIn(f"--exclude-files {entry} is not in HEAD; the spelling must be exact and a directory must "
+                              "end in /", self.assert_stop("invalid_request", 0, exclude=(entry,))["message"])
+        self.assertEqual(self.calls("auth"), [])
+
     def test_a_result_that_touches_an_excluded_path_is_refused_as_a_whole(self):
         self.add_shots()
         self.each_job({name: {"work": f"echo two >> src/a.txt; {work}"} for name, work in {
@@ -1385,7 +1514,11 @@ class CloudWriterTests(unittest.TestCase):
         self.assertEqual(shown(self.run_cloud(exclude=self.SHOTS)), expected)
         self.mode()
         self.assertEqual(shown(self.run_cloud(exclude=("nope",))), (head, ["nope"]))
-        self.assertEqual(shown(self.run_cloud(exclude=("../x",)))[1], ["../x"])
+        self.assertEqual(shown(self.run_cloud(exclude=("../x",))), (None, ["../x"]))
+        with mock.patch.object(self, "worktree", self.worktree / "src"):
+            below = self.run_cloud(exclude=self.SHOTS)
+        self.assertIn("must be the worktree root", below["message"])
+        self.assertEqual((below["status"], shown(below)), ("invalid_request", (None, sorted(self.SHOTS))))
         applied = self.run_cloud(exclude=self.SHOTS)
         self.assertEqual((applied["status"], shown(applied), shown(self.record())), ("applied", expected, expected))
         self.mode(auth={"loggedIn": False})  # the finished job is not the job of another request
