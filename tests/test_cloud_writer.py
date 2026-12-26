@@ -1,4 +1,6 @@
 import base64
+from datetime import datetime, timedelta, timezone
+import fcntl
 import gzip
 import hashlib
 import json
@@ -26,6 +28,12 @@ from dispatch import RESERVED_EXIT_STATUSES
 
 FLOW = "cloud-1"
 SECRET = "SECRET-TOKEN"
+TEAM = "Sample Crew"
+USER = f"someone@example.invalid \u00b7 {TEAM}"
+
+def ago(seconds):
+    """A readAt as magpie writes it."""
+    return (datetime.now(timezone(timedelta(hours=8))) - timedelta(seconds=seconds)).isoformat()
 
 FAKE_CLAUDE = r'''
 import base64, glob, gzip, hashlib, json, os, re, signal, subprocess, sys, time, uuid
@@ -47,12 +55,17 @@ with open(fake / "calls.jsonl", "a") as log:
 def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
 
+def for_segment(prompt):
+    for title, changes in mode.get("segments", {}).items():
+        if f": {title}\n" in prompt: mode.update(changes)
+
 def auth():
     if mode.get("auth_hang"):
         time.sleep(60)
     if "auth_text" in mode:
         print(mode["auth_text"]); return 0
-    status = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.invalid"}
+    status = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.invalid",
+              "orgName": "Sample Crew"}
     status.update(mode.get("auth", {}))
     print(json.dumps(status))
     return 0 if status["loggedIn"] else 1
@@ -75,6 +88,7 @@ def record_consent():
 def cloud():
     if not os.isatty(0):
         return 1
+    for_segment(argv[argv.index("--cloud") + 1])
     submit = mode.get("submit", "ok")
     if submit == "trust":
         say("\x1b[1mTrust\x1b[1Cthis\x1b[1Cfolder?\x1b[0m"); time.sleep(60)
@@ -159,6 +173,7 @@ def tamper(outputs):
 
 def poll():
     session = argv[argv.index("--teleport") + 1]
+    for_segment((fake / "cloud" / f"{session}.prompt").read_text())
     fetch = mode.get("fetch", "ok")
     if fetch == "not_found":
         print(f"Session not found: {session}", file=sys.stderr); return 1
@@ -253,7 +268,7 @@ def new_file_patch(name):
             "@@ -0,0 +1 @@\n+x\n")
 
 
-class CloudWriterTests(unittest.TestCase):
+class CloudFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -263,7 +278,7 @@ class CloudWriterTests(unittest.TestCase):
         (self.fake / "cloud").mkdir(parents=True)
         self.bin = self.base / "bin"
         self.bin.mkdir()
-        for name in ("git", "bash", "sh", "python3", "ln", "mv", "rm", "mkdir", "chmod"):
+        for name in ("git", "bash", "sh", "python3", "ln", "mv", "rm", "mkdir", "chmod", "ps"):
             (self.bin / name).symlink_to(shutil.which(name))
         for name, code in (("claude", FAKE_CLAUDE), ("gitleaks", FAKE_GITLEAKS)):
             (self.bin / name).write_text(f"#!{sys.executable}\n{code}")
@@ -271,7 +286,9 @@ class CloudWriterTests(unittest.TestCase):
         self.tmp = self.base / "tmp"
         self.tmp.mkdir()
         self.env = {"HOME": str(self.home), "PATH": str(self.bin), "TMPDIR": str(self.tmp), "USER": "tester",
-                    "PYTHONDONTWRITEBYTECODE": "1", "AF_CLOUD_POLL_SECONDS": "0.02"}
+                    "PYTHONDONTWRITEBYTECODE": "1", "AF_CLOUD_POLL_SECONDS": "0.02",
+                    "AF_QUOTA_URL": (self.base / "quota.json").as_uri()}
+        self.quota(self.quota_row())
         repo = self.base / "project"
         repo.mkdir()
         git(repo, "init", "-q")
@@ -299,10 +316,18 @@ class CloudWriterTests(unittest.TestCase):
     def mode(self, **settings):
         (self.fake / "mode.json").write_text(json.dumps(settings))
 
-    def command(self, *allow, exclude=(), timeout=60, flow=FLOW, runner=(str(SCRIPT),)):
+    def quota_row(self, five=10, seven=20, **changes):
+        return {"provider": "claude", "user": USER, "readAt": ago(0), "windows": [
+            {"name": "5 hours", "used": five}, {"name": "7 days", "used": seven},
+            {"name": "7 days · Fable", "used": 100}], **changes}
+
+    def quota(self, *rows):
+        (self.base / "quota.json").write_text(json.dumps({"data": rows}))
+
+    def command(self, *allow, exclude=(), timeout=60, flow=FLOW, runner=(str(SCRIPT),), extra=()):
         return [sys.executable, *runner, "run", "--worktree", str(self.worktree), "--flow-id", flow,
                 "--model", "opus", "--account", "someone", "--timeout", str(timeout),
-                *(f"--allow-files={path}" for path in allow or ("src/",)),
+                *extra, *(f"--allow-files={path}" for path in allow or ("src/",)),
                 *(f"--exclude-files={path}" for path in exclude)]
 
     def run_cloud(self, *allow, prompt="do it", **options):
@@ -315,6 +340,7 @@ class CloudWriterTests(unittest.TestCase):
         result = json.loads(stdout.strip().splitlines()[-1])
         self.assertEqual(code, cloud_writer.EXIT_CODES[result["status"]], result)
         self.assertNotIn("example.invalid", stdout + stderr)
+        self.assertNotIn(TEAM, stdout + stderr)
         self.assertNotIn(SECRET, stdout + stderr)
         self.assertNotIn("Traceback", stderr)
         return result
@@ -362,6 +388,66 @@ class CloudWriterTests(unittest.TestCase):
         self.assertEqual([path.name for path in self.tmp.iterdir()], [])
         return result
 
+    def tree(self, repo, commit="HEAD"):
+        listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", commit], check=True, capture_output=True)
+        return dict(reversed(line.split("\t", 1)) for line in listed.stdout.decode().split("\0")[:-1])
+
+    def record(self, **changes):
+        record = json.loads(self.job.read_text())
+        if changes: self.job.write_text(json.dumps({**record, **changes}))
+        return record
+
+    def handover(self, flow=FLOW):
+        done = subprocess.run([sys.executable, str(SCRIPT), "handover", "--worktree", str(self.worktree),
+                               "--flow-id", flow], env=self.env, capture_output=True, timeout=60)
+        return self.parsed(done.returncode, done.stdout.decode(), done.stderr.decode())
+
+    def patched(self, code):
+        """Return a runner that executes code, which may replace parts of cloud_writer, before main."""
+        return ("-c", f"import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n{code}\n"
+                      "raise SystemExit(cloud_writer.main())")
+
+    def af(self, *args):
+        return [sys.executable, str(ROOT / "lib/af.py"), *map(str, args)]
+
+    def start_flow(self, pi, *writers, **config):
+        """Record a flow with these pi models as local writers and pi (Python code) as the client."""
+        path = self.base / "af.config.json"
+        path.write_text(json.dumps({"roles": {
+            "writer": [{"via": "pi", "provider": "p", "model": name, "company": "Other"} for name in writers or ("m",)],
+            "small_review": [{"via": "pi", "provider": "p", "model": "review", "company": "Reviewer"}],
+            "writer_cloud": [{"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}]},
+            **config}))
+        (self.bin / "pi").write_text(f"#!{sys.executable}\n{pi}")
+        (self.bin / "pi").chmod(0o755)
+        started = subprocess.run(self.af("state", "start", "--repo", self.worktree, "--flow-id", FLOW, "--base-sha",
+                                         git(self.worktree, "rev-parse", "HEAD"), "--config", path, "--chain", "tdd"),
+                                 env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(started.returncode, 0, started.stderr)
+
+    def dispatch(self, role="writer", *extra, prompt="shared"):
+        return subprocess.run(self.dispatch_command(role, *extra, prompt=prompt), env=self.env, capture_output=True,
+                              text=True, timeout=120)
+
+    def dispatch_command(self, role="writer", *extra, prompt="shared"):
+        return self.af("dispatch", "--worktree", self.worktree, "--flow-id", FLOW, "--role", role, "--prompt", prompt, *extra)
+
+    def dispatches(self):
+        return json.loads((self.job.parents[2] / "flows" / f"{FLOW}.json").read_text()).get("dispatches", 0)
+
+    def wait_for(self, ready, *processes, seconds=60):
+        """Wait until ready() holds; fail when time is up or, with its output, when a process ends before that."""
+        end = time.monotonic() + seconds
+        while not ready():
+            for process in processes:
+                if process.poll() is not None and not ready():
+                    self.fail(f"a process ended early with status {process.returncode}: {process.communicate()}")
+            self.assertLess(time.monotonic(), end, "waited too long")
+            time.sleep(0.02)
+
+
+
+class CloudWriterTests(CloudFixture):
     # --- happy paths -------------------------------------------------------------------------
 
     def test_applies_binary_delete_rename_new_nested_and_mode_changes_without_touching_the_index(self):
@@ -462,7 +548,7 @@ class CloudWriterTests(unittest.TestCase):
     # --- request, job record and locks -------------------------------------------------------
 
     def test_exit_codes_are_distinct_and_never_reserved(self):
-        codes = [code for status, code in cloud_writer.EXIT_CODES.items() if status not in ("applied", "setup_done")]
+        codes = [code for status, code in cloud_writer.EXIT_CODES.items() if status not in ("applied", "setup_done", "handed_over")]
         self.assertEqual(len(codes), len(set(codes)))
         self.assertFalse(set(codes) & (RESERVED_EXIT_STATUSES | {0, 1}))
         self.assertLess(max(codes), 126)
@@ -1079,6 +1165,66 @@ class CloudWriterTests(unittest.TestCase):
         self.assertEqual((result["status"], self.state()), ("head_moved", "submitted"), result)
         self.assertEqual((self.files(), git(self.worktree, "log", "-1", "--format=%s")), (files, "person"))
 
+    PERSON_COMMITS = ("real(root, '-c', 'user.name=p', '-c', 'user.email=p@localhost', "
+                      "'commit', '-q', '--allow-empty', '-m', 'person')")
+
+    def after_applying(self, statement):
+        """Return a runner that executes a statement right after the job was saved as `applying`."""
+        return self.patched("save, real = cloud_writer.Job.save, cloud_writer.git\n"
+                            "def saved(job, **changes):\n"
+                            "    save(job, **changes)\n"
+                            f"    root = {str(self.worktree)!r}\n"
+                            f"    if changes['state'] == 'applying': {statement}\n"
+                            "cloud_writer.Job.save = saved")
+
+    def test_head_moved_around_the_apply_leaves_nothing_applied(self):
+        self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.txt")
+        switch = "real(root, 'checkout', '-q', '-B', 'elsewhere')"
+        for name, runner in (("after the save", self.after_applying(self.PERSON_COMMITS)),
+                             ("branch after the save", self.after_applying(switch)),
+                             ("during the apply", self.around_git("apply", after=self.PERSON_COMMITS)),
+                             ("branch during the apply", self.around_git("apply", after=switch)),
+                             ("before a failed apply", self.around_git("apply", before=self.PERSON_COMMITS + "; raise OSError"))):
+            with self.subTest(name=name):
+                self.fresh_job()
+                head, before = git(self.worktree, "rev-parse", "HEAD"), self.files()
+                result = self.run_cloud(runner=runner)
+                self.assertEqual((result["status"], self.state()), ("head_moved", "submitted"), result)
+                self.assertEqual(self.files(), before)
+                git(self.worktree, "checkout", "-q", "-B", f"af/{FLOW}", head)
+                self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
+
+    def test_head_moved_before_the_apply_does_not_touch_what_somebody_changed(self):
+        result = self.run_cloud(runner=self.after_applying(
+            f"{self.PERSON_COMMITS}; open(root + '/src/a.txt', 'w').write('mine')"))
+        self.assertEqual((result["status"], self.state()), ("head_moved", "submitted"), result)
+        self.assertEqual((self.worktree / "src/a.txt").read_text(), "mine")
+
+    def test_head_moved_during_the_apply_with_a_failed_rollback_asks_for_an_inspection(self):
+        result = self.run_cloud(runner=self.around_git(
+            "apply", after=f"{self.PERSON_COMMITS}; (root / 'src/a.txt').write_text('mine')"))
+        self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+        self.assertIn("so did the rollback: inspect", result["message"])
+        self.assertEqual((self.worktree / "src/a.txt").read_text(), "mine")
+
+    def test_a_check_of_head_that_breaks_around_the_apply_leaves_the_job_submitted(self):
+        for call in (3, 4):  # after the save, after the apply
+            with self.subTest(call=call):
+                self.fresh_job()
+                before = self.files()
+                result = self.run_cloud(runner=self.patched(
+                    "real, state, calls = cloud_writer.check_head, cloud_writer.Job.save, []\n"
+                    "def save(job, **changes):\n"
+                    "    state(job, **changes)\n"
+                    "    if changes['state'] == 'applying': calls.extend([1, 2])\n"
+                    "def check(*args):\n"
+                    "    if calls: calls.append(0)\n"
+                    f"    if len(calls) == {call}: raise OSError\n"
+                    "    real(*args)\n"
+                    "cloud_writer.check_head, cloud_writer.Job.save = check, save"))
+                self.assertEqual((result["status"], self.state(), self.files()), ("apply_failed", "submitted", before))
+                self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
+
     def test_signals_during_the_apply_are_ignored(self):
         for number in cloud_writer.SIGNALS:
             for when in ("before", "after"):
@@ -1242,15 +1388,6 @@ class CloudWriterTests(unittest.TestCase):
         (self.worktree / "link").symlink_to("shots")
         git(self.worktree, "add", "-A")
         git(self.worktree, "commit", "-qm", "shots")
-
-    def tree(self, repo, commit="HEAD"):
-        listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", commit], check=True, capture_output=True)
-        return dict(reversed(line.split("\t", 1)) for line in listed.stdout.decode().split("\0")[:-1])
-
-    def record(self, **changes):
-        record = json.loads(self.job.read_text())
-        if changes: self.job.write_text(json.dumps({**record, **changes}))
-        return record
 
     def test_excluded_entries_are_checked_before_the_account(self):
         self.add_shots()
@@ -1967,6 +2104,959 @@ class CloudWriterTests(unittest.TestCase):
                 self.assertEqual((result["status"], len(self.calls())), ("applied", 1), result)
                 git(self.worktree, "checkout", "-q", "--", ".")
                 self.record(state="submitted")
+
+
+class QuotaTests(CloudFixture):
+    def test_nothing_is_sent_without_one_healthy_quota_row(self):
+        row = self.quota_row
+        window = lambda name, used: {"name": name, "used": used}
+        five, seven = window("5 hours", 1), window("7 days", 1)
+        for name, rows in (
+                ("5 hours at the ceiling", [row(five=90)]), ("7 days over the ceiling", [row(seven=95.5)]),
+                ("no row", []), ("another login", [row(user=f"other@example.invalid · {TEAM}")]),
+                ("same name, other domain", [row(user=f"someone@other.invalid · {TEAM}")]),
+                ("another team", [row(user="someone@example.invalid · Other Crew")]),
+                ("longer team", [row(user=f"{USER} · Other Crew")]), ("team in other case", [row(user=USER.lower())]),
+                ("no team", [row(user="someone@example.invalid")]),
+                ("empty team", [row(user="someone@example.invalid · ")]), ("user is not text", [row(user=[USER])]),
+                ("another provider", [row(provider="codex")]), ("two rows", [row(), row()]),
+                ("no 5 hours", [row(windows=[seven])]), ("no 7 days", [row(windows=[five])]),
+                ("a window twice", [row(windows=[five, five, seven])]), ("no windows", [row(windows=None)]),
+                ("used as text", [row(five="10")]), ("used as bool", [row(seven=True)]), ("used null", [row(five=None)]),
+                ("used NaN", [row(five=float("nan"))]), ("used negative", [row(five=-1)]),
+                ("no used", [row(windows=[{"name": "5 hours"}, seven])]),
+                ("readError", [row(readError="failed")]), ("error", [row(error="failed")]),
+                ("balance", [row(five=100, balance=50, holds=False)])):
+            with self.subTest(name=name):
+                self.quota(*rows)
+                result = self.assert_stop("quota_unavailable", 0)
+                self.assertIn("nothing was sent", result["message"])
+
+    def test_nothing_is_sent_when_the_login_names_no_team(self):
+        for team, user in ((None, "someone@example.invalid"), ("", "someone@example.invalid"),
+                           ("", "someone@example.invalid · "), (5, "someone@example.invalid · 5")):
+            with self.subTest(team=team, user=user):
+                self.mode(auth={"orgName": team})
+                self.quota(self.quota_row(user=user))
+                self.assert_stop("quota_unavailable", 0)
+        with self.subTest("missing"):
+            self.mode(auth_text=json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                                            "email": "someone@example.invalid"}))
+            self.quota(self.quota_row(user="someone@example.invalid"))
+            self.assert_stop("quota_unavailable", 0)
+
+    def test_nothing_is_sent_on_a_quota_without_a_recent_time(self):
+        no_time = self.quota_row()
+        del no_time["readAt"]
+        rows = {"missing": no_time}
+        for name, value in (("null", None), ("number", time.time()), ("garbage", "just now"), ("empty", ""),
+                            ("no offset", ago(0)[:-6]), ("future", ago(-60)), ("old", ago(301))):
+            rows[name] = self.quota_row(readAt=value)
+        for name, row in rows.items():
+            for deferred in ({}, {"readDeferred": True}):
+                with self.subTest(name=name, **deferred):
+                    self.quota({**row, **deferred})
+                    self.assert_stop("quota_unavailable", 0)
+
+    def test_the_task_is_sent_with_one_recent_row_of_the_login_and_its_team(self):
+        row = self.quota_row
+        utc = datetime.now(timezone.utc).isoformat()
+        for name, rows in (
+                ("beside other accounts", [row(provider="codex"), row(user="someone@example.invalid · Other Crew"), row()]),
+                ("deferred", [row(readDeferred=True)]), ("almost 5 minutes", [row(readAt=ago(270))]),
+                ("Z", [row(readAt=utc.replace("+00:00", "Z"))])):
+            with self.subTest(name=name):
+                self.quota(*rows)
+                sent = len(self.calls())
+                self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", sent + 1))
+                for path in (*self.job.parent.rglob("*"), *self.upload.parent.rglob("*")):
+                    if path.is_file():
+                        self.assertNotIn(TEAM.encode(), path.read_bytes(), path)
+                        self.assertNotIn(b"someone@example.invalid", path.read_bytes(), path)
+                git(self.worktree, "checkout", "-q", "--", ".")
+                self.job.unlink()
+
+    def test_the_age_limit_is_exact_and_the_clock_is_read_once(self):
+        now = datetime(2026, 12, 26, 13, 35, tzinfo=timezone.utc)
+        for read_at, accepted in (
+                ("2026-12-26T21:35:00+08:00", True), ("2026-12-26T21:33:33.478313+08:00", True),
+                ("2026-12-26T21:30:00+08:00", True), ("2026-12-26T21:29:59.999999+08:00", False),
+                ("2026-12-26T21:35:00.000001+08:00", False), ("2026-12-26T13:33:33Z", True),
+                ("2026-12-26T13:33:33.47831Z", True), ("2026-12-26T13:33:33.478313123Z", True),
+                ("2026-12-26T13:33:33.478Z", True), ("2026-12-26T13:33:33.478313-00:00", True),
+                ("2026-12-26T13:35:00.000000000Z", True), ("2026-12-26T13:34:59.999999999Z", True),
+                ("2026-12-26T13:35:00.000000999Z", False), ("2026-12-26T13:35:00.000000001Z", False),
+                ("2026-12-26T13:30:00.000000001Z", True), ("2026-12-26T13:29:59.999999999Z", False),
+                ("2026-12-26T13:34:00+00:60", False), ("2026-12-26T13:34:00+24:00", False),
+                ("2026-12-26T13:34:00+0000", False), ("2026-12-26T13:34:00+00:00:01", False),
+                ("2026-12-26 13:34:00Z", False), ("2026-12-26T13:34Z", False), ("2026-12-26T13:34:00Z\n", False),
+                ("2026-12-26T13:34:00.Z", False), ("2026-12-26T13:34:00", False), ("2026-12-26T13:34:60Z", False)):
+            with self.subTest(read_at=read_at), \
+                    mock.patch.object(cloud_writer, "fetch_quotas", return_value=[self.quota_row(readAt=read_at)]), \
+                    mock.patch.object(cloud_writer, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = now
+                if accepted: cloud_writer.check_quota("someone@example.invalid", TEAM, 90)
+                else:
+                    with self.assertRaises(cloud_writer.Stop):
+                        cloud_writer.check_quota("someone@example.invalid", TEAM, 90)
+                self.assertEqual(clock.now.call_count, 1)
+
+    def test_nothing_is_sent_when_the_quota_source_cannot_be_read(self):
+        for text in ("{", "[]", '{"data": {}}'):
+            with self.subTest(text=text):
+                (self.base / "quota.json").write_text(text)
+                self.assert_stop("quota_unavailable", 0)
+        self.env["AF_QUOTA_URL"] = "http://127.0.0.1:1/"
+        self.assert_stop("quota_unavailable", 0)
+
+    def test_login_and_quota_are_checked_again_after_the_scans(self):
+        login = {"email": "someone@other.invalid"}
+        both = [self.quota_row(), self.quota_row(user=f"someone@other.invalid \u00b7 {TEAM}")]
+        segments = self.base / "segments.json"
+        segments.write_text(json.dumps([ONE]))
+        mode, quota = self.fake / "mode.json", self.base / "quota.json"
+        for name, path, value, status in (
+                ("another login", mode, {"auth": login}, "account_mismatch"),
+                ("another team", mode, {"auth": {"orgName": "Other Crew"}}, "account_mismatch"),
+                ("logged out", mode, {"auth": {"loggedIn": False}}, "login_expired"),
+                ("stale", quota, {"data": [self.quota_row(readAt=ago(301))]}, "quota_unavailable"),
+                ("over the ceiling", quota, {"data": [self.quota_row(five=95)]}, "quota_unavailable")):
+            for extra in ((), (f"--segments={segments}",)):
+                with self.subTest(name=name, extra=extra):
+                    self.mode()
+                    self.quota(*both)
+                    runner = self.patched("real = cloud_writer.scan\n"
+                                          "def scan(repo, work, what, deadline):\n"
+                                          "    real(repo, work, what, deadline)\n"
+                                          f"    if what == 'prompt': open({str(path)!r}, 'w').write({json.dumps(value)!r})\n"
+                                          "cloud_writer.scan = scan")
+                    result = self.run_cloud(runner=runner, extra=extra)
+                    self.assertEqual((result["status"], self.calls()), (status, []), result)
+                    self.assertEqual([path.name for path in self.job.parent.iterdir()], ["lock"])
+
+    def test_the_ceiling_is_an_option(self):
+        self.quota(self.quota_row(five=50))
+        self.assert_stop("quota_unavailable", 0, extra=("--quota-ceiling", "50"))
+        for value in ("0", "101", "nan", "x"):
+            self.assertEqual(self.run_cloud(extra=("--quota-ceiling", value))["status"], "invalid_request")
+        self.assertEqual(self.run_cloud(extra=("--quota-ceiling", "51"))["status"], "applied")
+
+    def test_a_submitted_job_is_fetched_without_a_quota_check(self):
+        self.mode(fetch="fail")
+        self.assertEqual(self.run_cloud()["status"], "fetch_failed")
+        self.quota()
+        self.mode(auth={"orgName": None})
+        self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
+
+
+WAITING_PI = """
+import os, sys, time
+from pathlib import Path
+fake = Path(os.environ["HOME"]) / "fake"
+(fake / f"ran-{os.getpid()}").touch()
+if "review" in sys.argv: sys.exit(0)
+if "empty" in sys.argv: sys.exit(75)  # the first account has no quota left
+lock = os.stat(LOCK)
+for number in range(256):
+    try: found = os.fstat(number)
+    except OSError: continue
+    if (found.st_dev, found.st_ino) == (lock.st_dev, lock.st_ino): (fake / "leaked").touch()
+(fake / f"started-{os.getpid()}").touch()
+(fake / "started").touch()
+end = time.monotonic() + 120
+while not (fake / "go").exists():
+    if time.monotonic() > end: sys.exit("nobody released this writer")
+    time.sleep(0.02)
+sys.exit(int((fake / "go").read_text()))
+"""
+
+
+class OneWriterTests(CloudFixture):
+    """Two local writers, or a local writer and a cloud run, of one flow never work at the same time."""
+
+    def start(self, command, **options):
+        process = subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, **options)
+        self.addCleanup(self.release, process)
+        return process
+
+    def release(self, process):
+        """Let a waiting process go on and reap it, whatever the test did."""
+        if process.poll() is None: (self.fake / "go").write_text("1")
+        try:
+            process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+
+    def test_waiting_for_a_process_that_ended_or_never_gets_ready_fails(self):
+        ended = self.start([sys.executable, "-c", "raise SystemExit('the reason')"])
+        with self.assertRaisesRegex(AssertionError, "the reason"): self.wait_for(lambda: False, ended)
+        with self.assertRaisesRegex(AssertionError, "waited too long"): self.wait_for(lambda: False, seconds=0.05)
+
+    def test_cloud_commands_are_busy_until_a_local_writer_has_ended(self):
+        self.start_flow(WAITING_PI.replace("LOCK", repr(str(self.job.with_name("lock")))), "empty", "full")
+        for code in (0, 9):
+            with self.subTest(code=code):
+                before = self.dispatches()
+                writer = self.start(self.dispatch_command())
+                try:
+                    self.wait_for((self.fake / "started").exists, writer)  # its second attempt, after a failover
+                    second = self.start(self.dispatch_command())
+                    self.wait_for(lambda: second.poll() is not None or len(list(self.fake.glob("ran-*"))) > 2)
+                    self.assertEqual((second.poll(), len(list(self.fake.glob("ran-*"))), self.dispatches()),
+                                     (2, 2, before + 1))
+                    refusal = second.communicate(timeout=60)[1].decode()
+                    self.assertIn("a cloud run or another local writer of this flow is active: wait for it, or stop "
+                                  "it first", refusal)
+                    self.assertNotIn("cloud_writer.py handover", refusal)
+                    review = self.dispatch("small_review", "--writer-company", "Other")
+                    self.assertEqual((review.returncode, len(list(self.fake.glob("ran-*")))), (0, 3), review.stderr)
+                    for result in (self.run_cloud(), self.handover()):
+                        self.assertEqual(result["status"], "busy", result)
+                        self.assertIn("a cloud run or a local writer", result["message"])
+                    self.assertEqual((self.calls("auth"), self.state()), ([], None))
+                    self.assertIsNone(writer.poll())
+                    (self.fake / "go").write_text(str(code))
+                    out, err = writer.communicate(timeout=60)
+                    self.assertEqual((writer.returncode, len(json.loads(out)["attempts"])), (code, 2), err)
+                    self.assertEqual(self.handover()["status"], "invalid_request")  # not busy
+                    accepted = self.dispatch()  # "go" is there, so this one does not wait
+                    self.assertEqual((accepted.returncode, len(list(self.fake.glob("ran-*"))), self.dispatches()),
+                                     (code, 5, before + 2), accepted.stderr)
+                finally:
+                    self.release(writer)
+                    for pattern in ("go", "started*", "ran-*"):
+                        for path in self.fake.glob(pattern): path.unlink()
+        self.assertFalse((self.fake / "leaked").exists())
+        self.assertEqual(stat.S_IMODE(self.job.parent.stat().st_mode), 0o700)
+        self.assertEqual(self.run_cloud()["status"], "applied")
+
+    def test_a_symlink_in_place_of_a_job_folder_is_refused_by_all_three(self):
+        self.start_flow("raise SystemExit(0)")
+        folder, target = self.job.parent, self.base / "target"
+        def look():
+            return {str(path): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+                    for path in (target, *target.rglob("*"))}
+        for level in (folder, folder.parent, folder.parents[1]):
+            with self.subTest(level=level.name):
+                folder.mkdir(parents=True, exist_ok=True)
+                level.rename(target)
+                target.chmod(0o755)
+                level.symlink_to(target)
+                before = look()
+                for result in (self.run_cloud(), self.handover()):
+                    self.assertEqual(result["status"], "invalid_request", result)
+                    self.assertIn(f"{level} is not a real directory", result["message"])
+                refused = self.dispatch()
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertIn(f"{level} is not a real directory", refused.stderr)
+                self.assertNotIn("cloud_writer.py handover", refused.stderr)  # it would stop at the same symlink
+                self.assertEqual((look(), self.calls("auth")), (before, []))
+                level.unlink()
+                target.rename(level)
+        self.assertEqual((self.dispatch().returncode, self.run_cloud()["status"]), (0, "applied"))
+
+    def test_the_lock_is_released_after_a_local_writer_timed_out(self):
+        self.start_flow(WAITING_PI.replace("LOCK", repr(str(self.job.with_name("lock")))), worker_timeout_minutes=0.05)
+        writer = self.start(self.dispatch_command())
+        self.wait_for((self.fake / "started").exists, writer)
+        self.assertEqual(self.handover()["status"], "busy")
+        writer.communicate(timeout=60)
+        self.assertEqual((writer.returncode, self.handover()["status"]), (124, "invalid_request"))
+
+    def test_a_local_writer_is_refused_until_a_cloud_run_has_ended(self):
+        self.start_flow("from pathlib import Path\nimport os\nPath(os.environ['HOME'], 'fake/pi-ran').touch()\n")
+        waiting, go, ran = (self.fake / name for name in ("waiting", "go", "pi-ran"))
+        runner = self.patched("from pathlib import Path\nimport time\n"
+                              "real = cloud_writer.check_quota\n"
+                              "def quota(*args):\n"
+                              f"    Path({str(waiting)!r}).touch()\n"
+                              "    end = time.monotonic() + 120\n"
+                              f"    while not Path({str(go)!r}).exists() and time.monotonic() < end: time.sleep(0.02)\n"
+                              "    real(*args)\n"
+                              "cloud_writer.check_quota = quota")
+        cloud = self.start(self.command(runner=runner))
+        cloud.stdin.write(b"do it")
+        cloud.stdin.close()
+        cloud.stdin = None
+        self.wait_for(waiting.exists, cloud)
+        refused = self.dispatch()
+        self.assertEqual((refused.returncode, ran.exists(), self.dispatches(), self.state()), (2, False, 0, None), refused.stderr)
+        self.assertIn("a cloud run or another local writer of this flow is active", refused.stderr)
+        go.touch()
+        out, err = cloud.communicate(timeout=60)
+        self.assertEqual(self.parsed(cloud.returncode, out.decode(), err.decode())["status"], "applied")
+        accepted = self.dispatch()
+        self.assertEqual((accepted.returncode, ran.exists(), self.dispatches()), (0, True, 1), accepted.stderr)
+
+
+ONE, TWO = {"title": "First", "task": "make one"}, {"title": "Second", "task": "make two"}
+THREE = {"title": "Third", "task": "make three"}
+WORK = {"First": {"work": "echo 1 >> src/a.txt; echo new > src/new.txt"},
+        "Second": {"work": "[[ $(<src/a.txt) == *1* ]]; echo 2 >> src/a.txt; echo more >> src/new.txt"}}
+
+
+class SegmentTests(CloudFixture):
+    def setUp(self):
+        super().setUp()
+        self.plan = self.job.with_name("plan.json")
+        self.head = git(self.worktree, "rev-parse", "HEAD")
+        self.start = self.index()
+        self.mode(segments=WORK)
+
+    def run_plan(self, *segments, **options):
+        path = self.base / "segments.json"
+        path.write_text(json.dumps(segments or (ONE, TWO)))
+        return self.run_cloud(extra=(f"--segments={path}",), **options)
+
+    def second(self, **changes):
+        """Let the second segment behave differently; the first one works."""
+        self.mode(segments={**WORK, "Second": {**WORK["Second"], **changes}})
+
+    def done(self):
+        return json.loads(self.plan.read_text())["done"]
+
+    def refs(self):
+        listed = git(self.worktree, "for-each-ref", "--format=%(refname) %(objectname)", "refs/af/cloud")
+        return dict(line.split(" ") for line in listed.splitlines())
+
+    def assert_untouched_history(self):
+        """HEAD, branch and index are as at the start and every commit is reachable through a ref."""
+        self.assertEqual((git(self.worktree, "rev-parse", "HEAD"), git(self.worktree, "symbolic-ref", "HEAD"), self.index()),
+                         (self.head, f"refs/heads/af/{FLOW}", self.start))
+        lost = git(self.worktree, "fsck", "--unreachable", "--no-reflogs", "--no-progress")
+        self.assertNotIn("unreachable commit", lost)
+        for entry in self.done(): self.assertIn(entry["checkpoint"], self.refs().values())
+
+    def assert_result(self, text="one\n1\n2\n", new="new\nmore\n"):
+        self.assertEqual(((self.worktree / "src/a.txt").read_text(), (self.worktree / "src/new.txt").read_text()), (text, new))
+
+    def test_segments_run_in_order_and_each_upload_holds_the_result_before_it(self):
+        result = self.run_plan(exclude=("other.txt",))
+        self.assertEqual((result["status"], result["files"]), ("applied", ["src/a.txt", "src/new.txt"]), result)
+        self.assert_result()
+        self.assert_untouched_history()
+        self.assertEqual([entry["title"] for entry in self.done()], ["First", "Second"])
+        self.assertEqual(sorted(self.refs()), [f"refs/af/cloud/{FLOW}/1", f"refs/af/cloud/{FLOW}/2"])
+        for commit in self.refs().values():
+            self.assertEqual(git(self.worktree, "rev-parse", f"{commit}^@"), self.head)
+        clones = [self.fake / "cloud" / name for name in self.sessions()]
+        self.assertEqual([git(clone, "rev-list", "--all", "--count") for clone in clones], ["1", "1"])
+        expected = self.tree(self.worktree, self.done()[0]["checkpoint"])
+        self.assertIn("other.txt", expected)
+        del expected["other.txt"]
+        self.assertEqual(self.tree(clones[1]), expected)
+        self.assertEqual(git(clones[1], "show", "HEAD:src/a.txt"), "one\n1")
+        self.assertEqual((len(self.calls()), len(self.scans())), (2, 4))
+        prompts = [call["argv"][-1] for call in self.calls()]
+        for prompt, inside, outside in ((prompts[0], "make one", "make two"), (prompts[1], "make two", "make one")):
+            self.assertIn("do it", prompt)
+            self.assertIn(inside, prompt)
+            self.assertNotIn(outside, prompt)
+        again = self.run_plan(exclude=("other.txt",))
+        self.assertEqual((again["status"], len(self.calls())), ("already_applied", 2))
+        self.assert_result()
+
+    def sessions(self):
+        return [path.stem for path in sorted((self.fake / "cloud").glob("*.prompt"), key=lambda path: path.stat().st_mtime_ns)]
+
+    def test_a_secret_made_by_the_first_segment_is_not_sent_with_the_second(self):
+        self.mode(segments={**WORK, "First": {"work": "echo SECRET-'TOKEN' > src/new.txt"}})
+        self.assertEqual(self.run_plan()["status"], "secrets_found")
+        self.assertEqual((len(self.calls()), len(self.done())), (1, 1))
+
+    def test_quota_is_checked_before_every_segment(self):
+        self.mode(segments={**WORK, "First": {"work": WORK["First"]["work"] + f"; echo '{{\"data\": []}}' > '{self.base}/quota.json'"}})
+        result = self.run_plan()
+        self.assertEqual((result["status"], len(self.calls()), len(self.done())), ("quota_unavailable", 1, 1), result)
+        self.assertEqual(result["files"], ["src/a.txt", "src/new.txt"])
+        self.quota(self.quota_row())
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("applied", 2))
+        self.assert_result()
+
+    def test_a_stop_before_anything_was_sent_does_not_bind_the_flow(self):
+        self.quota()
+        self.assertEqual(self.run_plan()["status"], "quota_unavailable")
+        self.quota(self.quota_row())
+        self.mode(segments={"First": {"submit": "trust"}})
+        self.assertEqual(self.run_plan()["status"], "setup_required")
+        self.assertFalse(self.plan.exists() or self.job.exists())
+        self.assertEqual(self.handover()["status"], "invalid_request")
+
+    def test_another_plan_or_a_single_task_is_refused_while_one_is_unfinished(self):
+        self.second(fetch="fail")
+        self.assertEqual(self.run_plan()["status"], "fetch_failed")
+        before = self.fingerprint()
+        for run in (lambda: self.run_plan(ONE), lambda: self.run_plan(prompt="other"), self.run_cloud):
+            self.assertEqual(run()["status"], "pending_job")
+        self.assertEqual((self.fingerprint(), len(self.calls())), (before, 2))
+        self.job.unlink()
+        self.assertEqual(self.run_cloud()["status"], "pending_job")
+
+    def test_a_damaged_plan_never_submits(self):
+        self.job.parent.mkdir(parents=True)
+        good = {"request": "r", "head": self.head, "segments": [ONE], "done": []}
+        for text in ("{", "[]", "{}", *(json.dumps({**good, **change}) for change in (
+                {"done": [{}]}, {"segments": []}, {"head": 1}, {"done": [{"title": "First"}] * 2}))):
+            with self.subTest(text=text):
+                self.plan.write_text(text)
+                self.assertEqual([self.run_plan()["status"], self.run_cloud()["status"], self.handover()["status"]],
+                                 ["pending_job"] * 3)
+        self.assertEqual(self.calls(), [])
+
+    def test_an_oversized_later_segment_stops_the_plan_before_anything_is_sent(self):
+        # The task alone is under the limit: only the complete prompt is over it.
+        big = {**TWO, "task": "x" * (cloud_writer.MAX_PROMPT_BYTES - 1000)}
+        result = self.run_plan(ONE, big)
+        self.assertEqual((result["status"], len(self.calls())), ("too_large", 0), result)
+        self.assertIn("segment 2", result["message"])
+        self.assertEqual((self.plan.exists(), self.job.exists(), self.refs()), (False, False, {}))
+        self.assertEqual(git(self.worktree, "status", "--porcelain"), "")
+        self.assertEqual(self.run_plan()["status"], "applied")  # shortened, the flow goes on
+
+    def test_the_size_check_of_a_plan_and_of_a_submission_agree_to_the_byte(self):
+        self.assertEqual(self.run_plan(exclude=("other.txt",))["status"], "applied")
+        sizes = [len(call["argv"][-1].encode()) for call in self.calls()]
+        git(self.worktree, "checkout", "-q", "--", ".")
+        (self.worktree / "src/new.txt").unlink()
+        shutil.rmtree(self.job.parent)
+        for limit, expected in ((max(sizes) - 1, ("too_large", 2)), (max(sizes), ("applied", 4))):
+            with self.subTest(limit=limit):
+                result = self.run_plan(exclude=("other.txt",),
+                                       runner=self.patched(f"cloud_writer.MAX_PROMPT_BYTES = {limit}"))
+                self.assertEqual((result["status"], len(self.calls())), expected, result)
+
+    def test_bad_segment_files_are_refused(self):
+        for text in ("", "{}", "[]", "[1]", '[{"title": "a"}]', '[{"title": "a", "task": "b", "x": 1}]',
+                     '[{"title": "", "task": "b"}]', '[{"title": "a", "task": " "}]', '[{"title": "a", "task": 1}]',
+                     '[{"title": "a\\nb", "task": "b"}]', '[{"title": "a\\n", "task": "b"}]',
+                     '[{"title": "a\\r\\n", "task": "b"}]', '[{"title": "a\\u2028", "task": "b"}]', '[{"title": "a", "task": "\\u0000"}]',
+                     '[{"title": "a", "task": "\\ud800"}]'):
+            with self.subTest(text=text):
+                (self.base / "bad.json").write_text(text)
+                self.assertEqual(self.run_cloud(extra=(f"--segments={self.base}/bad.json",))["status"], "invalid_request")
+        self.assertEqual(self.run_cloud(extra=(f"--segments={self.base}/none.json",))["status"], "invalid_request")
+        self.assertEqual(self.calls("auth"), [])
+
+    def test_a_run_interrupted_after_the_second_submission_resumes_that_session(self):
+        self.second(fetch="running")
+        self.assertEqual(self.run_plan(timeout=6)["status"], "timeout")
+        session = self.record()["session"]
+        self.second()
+        result = self.run_plan()
+        self.assertEqual((result["status"], result["session"], len(self.calls())), ("applied", session, 2), result)
+        self.assert_result()
+        self.assert_untouched_history()
+
+    def crash_before_done(self, number):
+        """Return a runner that dies after the job is `applied` and before the plan counts that segment as done."""
+        return ("-c", f"import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n"
+                      "real = cloud_writer.save_plan\n"
+                      "def save(directory, plan):\n"
+                      f"    if len(plan['done']) == {number}: os._exit(9)\n"
+                      "    real(directory, plan)\n"
+                      "cloud_writer.save_plan = save\n"
+                      "raise SystemExit(cloud_writer.main())")
+
+    def crash(self, number):
+        path = self.base / "segments.json"
+        path.write_text(json.dumps([ONE, TWO]))
+        done = subprocess.run(self.command(runner=self.crash_before_done(number), extra=(f"--segments={path}",)),
+                              input=b"do it", env=self.env, capture_output=True, timeout=60)
+        self.assertEqual((done.returncode, self.state(), len(self.done())), (9, "applied", number - 1), done.stderr)
+
+    def kill_before_submitting(self, *segments):
+        """SIGKILL the run after its plan is on disk and before the job record says `submitting`."""
+        path = self.base / "segments.json"
+        path.write_text(json.dumps(segments or (ONE, TWO)))
+        before = self.state(), len(self.calls())
+        runner = self.patched("real = cloud_writer.Job.save\n"
+                              "def save(job, **changes):\n"
+                              "    if changes['state'] == 'submitting': os.kill(os.getpid(), 9)\n"
+                              "    real(job, **changes)\n"
+                              "cloud_writer.Job.save = save")
+        done = subprocess.run(self.command(runner=runner, extra=(f"--segments={path}",)), input=b"do it", env=self.env,
+                              capture_output=True, timeout=60)
+        self.assertEqual((done.returncode, (self.state(), len(self.calls()))), (-9, before), done.stderr)
+
+    def live(self):
+        return cloud_writer.cloud_work_is_live(self.job.parent)
+
+    def test_a_plan_that_was_never_sent_does_not_bind_the_flow(self):
+        for name, run in (("the same plan", self.run_plan), ("another plan", lambda: self.run_plan(ONE)),
+                          ("another prompt", lambda: self.run_plan(prompt="other")), ("a single task", self.run_cloud)):
+            with self.subTest(name=name):
+                self.kill_before_submitting()
+                self.assertEqual((self.done(), self.live()), ([], False))
+                handover = self.handover()
+                self.assertEqual((handover["status"], self.state()), ("invalid_request", None), handover)
+                self.assertIn("no unfinished cloud work", handover["message"])
+                self.assertEqual(run()["status"], "applied")
+                git(self.worktree, "checkout", "-q", "--", ".")
+                (self.worktree / "src/new.txt").unlink(missing_ok=True)
+                shutil.rmtree(self.job.parent)
+
+    def test_an_older_single_job_beside_a_plan_that_was_never_sent_keeps_its_meaning(self):
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        git(self.worktree, "checkout", "-q", "--", ".")
+        self.kill_before_submitting()
+        self.assertEqual((self.state(), self.live(), self.handover()["status"]), ("applied", False, "invalid_request"))
+        self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("already_applied", 1))
+        self.mode(fetch="fail")
+        self.assertEqual((self.run_cloud(prompt="other")["status"], self.live()), ("fetch_failed", True))
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("pending_job", 2))
+        first = self.handover()
+        self.assertEqual((first["status"], self.state()), ("handed_over", "void"))
+        self.assertIn("the whole task", first["handover"])
+        self.assertNotIn("make one", first["handover"])
+        self.assertEqual(self.handover(), first)
+
+    def test_a_plan_with_a_finished_segment_binds_after_a_kill_before_the_next_submission(self):
+        self.mode(segments={**WORK, "First": {"work": WORK["First"]["work"] + f"; echo '{{\"data\": []}}' > '{self.base}/quota.json'"}})
+        self.assertEqual(self.run_plan()["status"], "quota_unavailable")
+        self.quota(self.quota_row())
+        self.kill_before_submitting()
+        for moved in (False, True):
+            if moved: self.job.unlink()
+            self.assertEqual((self.live(), self.run_cloud()["status"]), (True, "pending_job"))
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("applied", 2))
+        self.assert_result()
+
+    def test_a_first_segment_that_was_submitted_binds_the_flow(self):
+        self.mode(segments={"First": {"fetch": "fail"}})
+        self.assertEqual(self.run_plan()["status"], "fetch_failed")
+        for state in ("submitted", "submitting"):
+            self.record(state=state)
+            self.assertEqual((self.done(), self.live()), ([], True))
+        self.assertEqual(self.run_plan(ONE)["status"], "submission_unknown")
+        self.record(state="submitted")
+        self.assertEqual((self.run_plan(ONE)["status"], self.run_cloud()["status"]), ("pending_job",) * 2)
+        first = self.handover()
+        self.assertEqual(first["status"], "handed_over")
+        self.assertIn("make one", first["handover"])
+        self.assertEqual(self.handover(), first)
+
+    def third(self, **changes):
+        self.mode(segments={**WORK, "Third": {"work": "echo 3 > src/third.txt", **changes}})
+
+    def test_a_finished_plan_counts_until_the_next_one_was_sent(self):
+        self.third()
+        self.assertEqual(self.run_plan(ONE)["status"], "applied")
+        for segments in ((THREE,), (THREE, TWO)):  # also a second plan that was never sent
+            self.kill_before_submitting(*segments)
+            self.assertEqual((self.run_plan(ONE)["status"], len(self.calls())), ("already_applied", 1))
+            self.assertEqual((self.live(), self.handover()["status"]), (False, "invalid_request"))
+        self.assertEqual((self.run_plan(THREE)["status"], len(self.calls())), ("applied", 2))
+        self.assertEqual([entry["title"] for entry in self.done()], ["Third"])
+        self.assertEqual(sorted(path.name for path in self.job.parent.glob("plan*")), ["plan.json"])
+
+    def test_a_finished_plan_counts_after_the_next_one_needed_a_consent(self):
+        self.third(submit="trust")
+        self.assertEqual(self.run_plan(ONE)["status"], "applied")
+        self.assertEqual(self.run_plan(THREE)["status"], "setup_required")
+        self.assertEqual((self.run_plan(ONE)["status"], len(self.calls())), ("already_applied", 2))
+        self.third()
+        self.assertEqual((self.run_plan(THREE)["status"], len(self.calls())), ("applied", 3))
+        self.assertEqual(sorted(path.name for path in self.job.parent.glob("plan*")), ["plan.json"])
+
+    def previous(self):
+        return sorted(path.name for path in self.job.parent.glob("*.previous.json"))
+
+    def test_a_finished_job_counts_after_the_next_one_needed_a_consent(self):
+        for name, following in (("plan", lambda: self.run_plan(THREE)), ("single", lambda: self.run_cloud(prompt="other"))):
+            with self.subTest(following=name):
+                self.mode()
+                self.assertEqual(self.run_cloud()["status"], "applied")
+                record, sent = self.job.read_bytes(), len(self.calls())
+                self.mode(submit="trust")
+                self.assertEqual(following()["status"], "setup_required")
+                self.assertEqual((self.job.read_bytes() if self.job.exists() else None, self.previous()), (record, []))
+                self.mode()
+                self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("already_applied", sent + 1))
+                self.assertEqual((self.live(), self.handover()["status"]), (False, "invalid_request"))
+                git(self.worktree, "checkout", "-q", "--", ".")
+                shutil.rmtree(self.job.parent)
+
+    def test_a_finished_job_counts_after_a_kill_at_any_step_of_the_next_one(self):
+        kill = "os.kill(os.getpid(), 9)"
+        consent = "def submit(*args): raise cloud_writer.Consent\ncloud_writer.submit = submit\n"
+        steps = {"before the client": f"cloud_writer.submit = lambda *args: {kill}",
+                 "before the consent is undone": f"{consent}cloud_writer.Job.forget = lambda job: {kill}",
+                 "while the consent is undone": f"{consent}real = cloud_writer.Job.forget\n"
+                                                f"cloud_writer.Job.forget = lambda job: (real(job), {kill})"}
+        path = self.base / "segments.json"
+        jobs = {"plan": lambda: self.run_plan(ONE), "single": self.run_cloud}
+        later = {"plan": lambda: self.run_plan(THREE), "single": lambda: self.run_cloud(prompt="other")}
+        for first, second, step in ((a, b, c) for a in jobs for b in later for c in steps):
+            with self.subTest(first=first, second=second, step=step):
+                self.third()
+                self.assertEqual(jobs[first]()["status"], "applied")
+                sent = len(self.calls())
+                path.write_text(json.dumps([THREE]))
+                killed = subprocess.run(self.command(runner=self.patched(steps[step]), extra=(
+                    (f"--segments={path}",) if second == "plan" else ())), input=b"other" if second == "single" else b"do it",
+                    env=self.env, capture_output=True, timeout=60)
+                self.assertEqual(killed.returncode, -9, killed.stderr)
+                if self.state() == "submitting":
+                    self.assertEqual(jobs[first]()["status"], "submission_unknown")
+                    self.job.unlink()  # what the message says once a person has looked
+                self.assertEqual((jobs[first]()["status"], len(self.calls()), self.live()), ("already_applied", sent, False))
+                self.mode(work="echo b > src/b.txt")
+                self.assertEqual((later[second]()["status"], len(self.calls()), self.previous()), ("applied", sent + 1, []))
+                git(self.worktree, "checkout", "-q", "--", ".")
+                git(self.worktree, "clean", "-qfd")
+                shutil.rmtree(self.job.parent)
+
+    def test_the_kept_record_goes_when_a_killed_run_is_resumed(self):
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.mode(work="echo b > src/b.txt")
+        killed = subprocess.run(self.command(runner=self.patched(
+            "real = cloud_writer.Job.save\n"
+            "def save(job, **changes):\n"
+            "    real(job, **changes)\n"
+            "    if changes.get('session'): os.kill(os.getpid(), 9)\n"
+            "cloud_writer.Job.save = save")), input=b"other", env=self.env, capture_output=True, timeout=60)
+        self.assertEqual((killed.returncode, self.state(), self.previous()), (-9, "submitted", ["job.previous.json"]))
+        self.assertEqual((self.run_cloud(prompt="other")["status"], len(self.calls()), self.previous()), ("applied", 2, []))
+
+    def test_a_damaged_kept_record_stops_and_is_named(self):
+        kept = self.job.with_name("job.previous.json")
+        kept.parent.mkdir(parents=True)
+        for text in ("{", '{"state": "applying"}'):
+            kept.write_text(text)
+            for result in (self.run_cloud(), self.handover()):
+                self.assertEqual(result["status"], "submission_unknown")
+                self.assertIn(str(kept), result["message"])
+            self.assertEqual((self.live(), self.calls("auth")), (True, []))
+
+    def test_a_plan_moved_away_does_not_come_back(self):
+        self.third()
+        self.assertEqual(self.run_plan(THREE)["status"], "applied")
+        self.kill_before_submitting(ONE)
+        message = self.run_plan(THREE)["message"]
+        for path in (self.job, self.job.with_name("job.previous.json"), self.plan):
+            self.assertIn(str(path), message)
+            path.unlink()
+        (self.worktree / "src/third.txt").unlink()
+        self.kill_before_submitting(THREE)
+        self.assertEqual((self.run_plan(THREE)["status"], len(self.calls())), ("applied", 2))
+
+    def test_a_finished_plan_does_not_hide_another_live_job(self):
+        self.assertEqual(self.run_plan(ONE)["status"], "applied")
+        self.mode(fetch="fail", work="echo b > src/b.txt")
+        self.assertEqual(self.run_cloud(prompt="other")["status"], "fetch_failed")
+        before = self.job.read_bytes()
+        self.assertEqual(self.run_plan(ONE)["status"], "pending_job")
+        self.assertEqual((self.job.read_bytes(), len(self.calls())), (before, 2))
+        self.mode(work="echo b > src/b.txt")
+        self.assertEqual((self.run_cloud(prompt="other")["status"], len(self.calls())), ("applied", 2))
+
+    def test_a_plan_with_a_line_break_after_a_title_is_damaged(self):
+        old = {**ONE, "title": "First\n"}
+        self.job.parent.mkdir(parents=True)
+        self.plan.write_text(json.dumps({"request": "r", "head": self.head, "segments": [old, TWO], "done": [
+            {"title": "First\n", "checkpoint": self.head, "patch_sha256": "p", "files": []}]}))
+        before = self.plan.read_bytes()
+        for result in (self.handover(), self.run_plan()):
+            self.assertEqual(result["status"], "pending_job")
+            self.assertIn("damaged", result["message"])
+        self.assertEqual((self.live(), self.state(), self.plan.read_bytes()), (True, None, before))
+
+    def test_a_run_counts_as_live_before_its_first_record(self):
+        seen = self.base / "seen"
+        runner = self.patched("def quota(*args):\n"
+                              "    try:\n"
+                              f"        with cloud_writer.no_cloud_work(cloud_writer.Path({str(self.job.parent)!r})): live = 'no'\n"
+                              "    except cloud_writer.Stop as stop: live = stop.status\n"
+                              f"    open({str(seen)!r}, 'w').write(live)\n"
+                              "    raise cloud_writer.Stop('quota_unavailable', 'stop')\n"
+                              "cloud_writer.check_quota = quota")
+        self.assertEqual(self.run_cloud(runner=runner)["status"], "quota_unavailable")
+        self.assertEqual((seen.read_text(), self.state(), self.live()), ("busy", None, False))
+
+    def test_a_segment_applied_but_not_recorded_is_only_recorded(self):
+        for number in (1, 2):
+            with self.subTest(number=number):
+                self.crash(number)
+                self.assertEqual(len(self.calls()), number)
+        polls = len(self.calls("poll"))
+        self.assertEqual(self.run_plan()["status"], "applied")
+        self.assertEqual((len(self.calls()), len(self.calls("poll")), len(self.done())), (2, polls, 2))
+        self.assert_result()
+        self.assert_untouched_history()
+        self.assertEqual(self.run_plan()["status"], "already_applied")
+
+    def test_a_segment_applied_but_not_recorded_is_compared_with_the_worktree_first(self):
+        self.crash(1)
+        self.crash(2)
+        records = self.job.read_bytes(), self.plan.read_bytes()
+        new = self.worktree / "src/new.txt"
+        def edit(): new.write_text("edited\n")
+        def branch(): git(self.worktree, "checkout", "-q", "-b", "elsewhere")
+        def commit(): git(self.worktree, "commit", "-q", "--allow-empty", "-m", "person")
+        for change, undo, status in (
+                (edit, lambda: new.write_text("new\nmore\n"), "worktree_conflict"),
+                (branch, lambda: git(self.worktree, "checkout", "-q", f"af/{FLOW}"), "head_moved"),
+                (commit, lambda: git(self.worktree, "reset", "-q", "--soft", self.head), "pending_job")):
+            with self.subTest(change=change.__name__):
+                change()
+                self.assertEqual(self.run_plan()["status"], status)
+                self.assertEqual((self.job.read_bytes(), self.plan.read_bytes(), len(self.calls())), (*records, 2))
+                undo()
+        self.assertEqual((self.run_plan()["status"], len(self.calls()), len(self.done())), ("applied", 2, 2))
+
+    def test_a_signal_after_the_checkpoint_commit_leaves_no_commit_without_a_ref(self):
+        runner = CloudWriterTests.around_git(self, "commit-tree", after="'-p' in args and os.kill(os.getpid(), 15)")
+        self.assertEqual(self.run_plan(runner=runner)["status"], "interrupted")
+        self.assert_untouched_history()
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("applied", 2))
+        self.assert_untouched_history()
+
+    def test_a_kill_after_the_checkpoint_commit_is_repaired_by_a_rerun(self):
+        path = self.base / "segments.json"
+        path.write_text(json.dumps([ONE, TWO]))
+        runner = CloudWriterTests.around_git(self, "commit-tree", after="'-p' in args and os.kill(os.getpid(), 9)")
+        killed = subprocess.run(self.command(runner=runner, extra=(f"--segments={path}",)), input=b"do it",
+                                env=self.env, capture_output=True, timeout=60)
+        self.assertEqual((killed.returncode, self.state(), self.refs()), (-9, "submitted", {}), killed.stderr)
+        self.assertEqual((self.worktree / "src/a.txt").read_text(), "one\n")
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("applied", 2))
+        self.assert_result()
+        self.assert_untouched_history()
+
+    def test_a_handover_records_a_segment_that_was_only_applied(self):
+        self.crash(1)
+        result = self.handover()
+        self.assertEqual((result["status"], len(self.done())), ("handed_over", 1))
+        self.assertIn("make two", result["handover"])
+        self.assertNotIn("make one", result["handover"])
+
+    def test_a_handover_checks_a_segment_that_was_only_applied_before_it_records_it(self):
+        new = self.worktree / "src/new.txt"
+        for number, text in ((1, "new\n"), (2, "new\nmore\n")):  # 2 is the last one
+            self.crash(number)
+            records = self.job.read_bytes(), self.plan.read_bytes()
+            for change, undo, status in (
+                    (lambda: new.write_text("edited\n"), lambda: new.write_text(text), "worktree_conflict"),
+                    (lambda: git(self.worktree, "checkout", "-q", "-B", "elsewhere"),
+                     lambda: git(self.worktree, "checkout", "-q", f"af/{FLOW}"), "head_moved")):
+                with self.subTest(number=number, status=status):
+                    change()
+                    self.assertEqual(self.handover()["status"], status)
+                    self.assertEqual((self.job.read_bytes(), self.plan.read_bytes(), self.live()), (*records, True))
+                    undo()
+        self.assertEqual((self.handover()["status"], len(self.done()), self.live()), ("invalid_request", 2, False))
+
+    def test_nothing_is_left_to_hand_over_when_the_last_segment_was_applied(self):
+        self.crash(1)
+        self.crash(2)
+        self.assertEqual(self.handover()["status"], "invalid_request")
+        self.assertEqual((self.state(), len(self.done())), ("applied", 2))
+
+    def test_files_of_finished_segments_must_stay_as_they_were_applied(self):
+        self.second(fetch="fail")
+        self.assertEqual(self.run_plan()["status"], "fetch_failed")
+        self.second()
+        (self.worktree / "src/new.txt").write_text("edited\n")
+        before = self.fingerprint()
+        self.assertEqual(self.run_plan()["status"], "worktree_conflict")
+        self.assertEqual(self.handover()["status"], "worktree_conflict")
+        self.assertEqual((self.fingerprint(), self.state()), (before, "submitted"))
+        (self.worktree / "src/new.txt").write_text("new\n")
+        git(self.worktree, "add", "src/a.txt")
+        self.assertEqual(self.run_plan()["status"], "worktree_conflict")
+        git(self.worktree, "reset", "-q")
+        self.assertEqual(self.run_plan()["status"], "applied")
+        self.assert_result()
+
+    def test_a_failed_apply_of_the_second_segment_keeps_the_first_and_can_be_resumed(self):
+        self.second(fetch="fail")
+        self.assertEqual(self.run_plan()["status"], "fetch_failed")
+        self.second()
+        broken = CloudWriterTests.broken_after_apply(self, "matches")
+        self.assertEqual(self.run_plan(runner=broken)["status"], "apply_failed")
+        self.assertEqual((self.state(), len(self.done())), ("submitted", 1))
+        self.assert_result("one\n1\n", "new\n")
+        self.assertEqual(self.run_plan()["status"], "applied")
+        self.assertEqual((len(self.calls()), len(self.refs())), (2, 2))
+        self.assert_result()
+        self.assert_untouched_history()
+
+    def test_a_deleted_file_may_become_a_folder_in_the_next_segment(self):
+        self.mode(segments={"First": {"work": "rm src/old.txt; echo 1 >> src/a.txt"},
+                            "Second": {"work": "mkdir src/old.txt; echo x > src/old.txt/x; git checkout -q HEAD -- src/a.txt"}})
+        self.assertEqual(self.run_plan()["status"], "applied")
+        self.assertEqual((self.worktree / "src/old.txt/x").read_text(), "x\n")
+        self.assert_untouched_history()
+
+    def test_other_content_staged_at_a_deleted_path_is_in_the_way(self):
+        for name, path, first, second in (
+                ("file to folder", "src/old.txt", "rm src/old.txt", "mkdir src/old.txt; echo x > src/old.txt/x"),
+                ("folder to file", "src/locked/keep.txt", "rm src/locked/keep.txt", "echo f > src/locked")):
+            with self.subTest(name=name):
+                self.mode(segments={"First": {"work": first}, "Second": {"fetch": "fail"}})
+                self.assertEqual(self.run_plan()["status"], "fetch_failed")
+                self.mode(segments={"Second": {"work": second}})
+                other = git(self.worktree, "rev-parse", "HEAD:other.txt")
+                same = git(self.worktree, "rev-parse", f"HEAD:{path}")
+                for entry in (f"100644,{other},{path}", f"100755,{same},{path}"):
+                    git(self.worktree, "update-index", "--cacheinfo", entry)
+                    before = self.fingerprint()
+                    self.assertEqual((self.run_plan()["status"], self.state()), ("worktree_conflict", "submitted"))
+                    self.assertEqual(self.fingerprint(), before)
+                git(self.worktree, "reset", "-q")
+                self.assertEqual(self.run_plan()["status"], "applied")
+                shutil.rmtree(self.worktree / "src")
+                git(self.worktree, "checkout", "-q", "--", ".")
+                shutil.rmtree(self.job.parent)
+
+    def plan_of(self, *work):
+        """Run one segment per command; the last one stays submitted. Every earlier one must have been applied."""
+        names = [f"Step {number}" for number in range(len(work) + 1)]
+        self.mode(segments={**{name: {"work": text} for name, text in zip(names, work)}, names[-1]: {"fetch": "fail"}})
+        result = self.run_plan(*({"title": name, "task": "x"} for name in names))
+        self.assertEqual((result["status"], len(self.done())), ("fetch_failed", len(work)), result)
+
+    def assert_conflict(self, change, undo):
+        change()
+        self.assertEqual((self.handover()["status"], self.state()), ("worktree_conflict", "submitted"))
+        undo()
+
+    def test_a_file_that_became_a_folder_does_not_stop_later_segments_or_a_handover(self):
+        self.plan_of("rm src/old.txt", "mkdir src/old.txt; echo x > src/old.txt/x", "echo 3 > src/third.txt")
+        folder, moved = self.worktree / "src/old.txt", self.base / "moved"
+        def link():
+            folder.rename(moved)
+            folder.symlink_to(moved)
+        def unlink():
+            folder.unlink()
+            moved.rename(folder)
+        self.assert_conflict(link, unlink)
+        self.assertEqual(self.handover()["status"], "handed_over")
+
+    def test_a_folder_that_became_a_file_does_not_stop_later_segments_or_a_handover(self):
+        self.plan_of("echo x >> src/locked/keep.txt", "rm src/locked/keep.txt", "echo f > src/locked", "echo 3 > src/third.txt")
+        path, moved = self.worktree / "src/locked", self.base / "moved"
+        def link():
+            path.rename(moved)
+            path.symlink_to(moved)
+        def back():
+            path.unlink()
+            moved.rename(path)
+        self.assert_conflict(link, back)
+        self.assert_conflict(lambda: path.write_text("edited\n"), lambda: path.write_text("f\n"))
+        def folder():
+            path.unlink()
+            path.mkdir()
+        def file():
+            path.rmdir()
+            path.write_text("f\n")
+        self.assert_conflict(folder, file)
+        self.assertEqual(self.handover()["status"], "handed_over")
+
+    def test_an_unexpected_folder_in_place_of_a_deleted_file_is_a_conflict(self):
+        self.plan_of("rm src/old.txt")
+        self.assert_conflict((self.worktree / "src/old.txt").mkdir, (self.worktree / "src/old.txt").rmdir)
+        self.assertEqual(self.handover()["status"], "handed_over")
+
+    def test_a_signal_during_an_apply_stops_before_the_next_segment(self):
+        runner = CloudWriterTests.around_git(self, "apply", before="os.kill(os.getpid(), 15)")
+        result = self.run_plan(runner=runner)
+        self.assertEqual((result["status"], len(self.calls()), len(self.done())), ("interrupted", 1, 1), result)
+        self.assert_result("one\n1\n", "new\n")
+        self.assertEqual(self.run_plan()["status"], "applied")
+        self.assert_result()
+
+    def test_a_later_plan_keeps_the_checkpoints_of_the_one_before(self):
+        self.assertEqual(self.run_plan(ONE)["status"], "applied")
+        old = self.refs()
+        git(self.worktree, "add", "src")
+        git(self.worktree, "commit", "-qm", "step")
+        self.assertEqual(self.run_plan(TWO)["status"], "applied")
+        self.assertEqual((len(self.refs()), {**self.refs(), **old}), (2, self.refs()))
+
+    def test_a_record_without_the_new_fields_is_resumed(self):
+        self.mode(fetch="fail")
+        self.assertEqual(self.run_cloud()["status"], "fetch_failed")
+        record = self.record()
+        self.assertEqual(record.pop("source"), self.head)
+        self.job.write_text(json.dumps(record))
+        self.mode()
+        self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
+        self.assertEqual(self.refs(), {})
+
+    # --- handover ----------------------------------------------------------------------------
+
+    def test_a_voided_job_never_fetches_its_late_result(self):
+        self.second(fetch="running")
+        self.assertEqual(self.run_plan(timeout=6)["status"], "timeout")
+        first = self.handover()
+        self.assertEqual((first["status"], self.state()), ("handed_over", "void"), first)
+        self.assertEqual(first["files"], ["src/a.txt", "src/new.txt"])
+        text = first["handover"]
+        for part in ("First", '"src/new.txt"', "Second", "make two", "lost"): self.assertIn(part, text)
+        self.second()  # the late result is there now
+        before, calls = self.fingerprint(), [len(self.calls(kind)) for kind in ("auth", "cloud", "poll")]
+        for run in (self.run_plan, self.run_cloud, lambda: self.run_plan(TWO)):
+            self.assertEqual(run()["status"], "voided")
+        self.assertEqual((self.fingerprint(), [len(self.calls(kind)) for kind in ("auth", "cloud", "poll")]),
+                         (before, calls))
+        (self.worktree / "src/a.txt").write_text("the local writer goes on\n")
+        git(self.worktree, "commit", "-qam", "local work")
+        self.assertEqual(self.handover(), first)
+
+    def test_a_single_task_can_be_handed_over(self):
+        for state in ("submitting", "submitted"):
+            with self.subTest(state=state):
+                self.mode(fetch="fail")
+                if not self.job.exists(): self.assertEqual(self.run_cloud()["status"], "fetch_failed")
+                self.record(state=state)
+                self.assertEqual((self.handover()["status"], self.run_cloud()["status"]), ("handed_over", "voided"))
+
+    def test_handover_refusals(self):
+        self.assertEqual(self.handover()["status"], "invalid_request")
+        self.assertFalse(self.job.parent.exists())
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual(self.handover()["status"], "invalid_request")
+        self.record(state="applying")
+        self.assertEqual((self.handover()["status"], self.state()), ("apply_failed", "applying"))
+        self.record(state="submitted")
+        git(self.worktree, "checkout", "-q", "-b", "elsewhere")
+        self.assertEqual((self.handover()["status"], self.state()), ("head_moved", "submitted"))
+        git(self.worktree, "checkout", "-q", f"af/{FLOW}")
+        with open(self.job.with_name("lock")) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual((self.handover()["status"], self.state()), ("busy", "submitted"))
+        self.job.write_text("{")
+        self.assertEqual((self.handover()["status"], self.job.read_text()), ("submission_unknown", "{"))
+
+    def test_a_local_writer_of_another_account_finishes_after_the_cloud_quota_ends(self):
+        self.start_flow("import sys\nfrom pathlib import Path\n"
+                        "text = sys.stdin.read()\n"
+                        "finished, _, rest = text.partition('Next step:\\n')\n"
+                        "if ('shared\\n' not in finished or '\\n1. First; files: \"src/a.txt\", \"src/new.txt\"\\n' not in finished\n"
+                        "        or not rest.startswith('2. Second\\nmake two\\n')):\n"
+                        "    sys.exit('the prompt does not say what is finished and what is next')\n"
+                        "for name, line in (('src/a.txt', '2'), ('src/new.txt', 'more')):\n"
+                        "    with open(name, 'a') as file: file.write(line + '\\n')\n")
+        segments = self.base / "segments.json"
+        segments.write_text(json.dumps([ONE, TWO]))
+        self.second(api_error="You've hit your usage limit")
+        cloud = self.dispatch("writer_cloud", "--segments", segments, "--allow-files", "src/")
+        self.assertEqual(json.loads(cloud.stdout)["cloud"]["status"], "quota_exhausted", cloud.stderr)
+        self.assert_result("one\n1\n", "new\n")
+        refused = self.dispatch()
+        self.assertEqual((refused.returncode, "handover" in refused.stderr), (2, True), refused.stderr)
+        handover = self.handover()
+        self.assertEqual(handover["status"], "handed_over")
+        local = self.dispatch(prompt="shared\n\n" + handover["handover"])
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assert_result()  # the first segment is there once: it was not done again
+        final = subprocess.run(["bash", "-c", 'test "$(cat src/a.txt)" = "$(printf "one\\n1\\n2")" && '
+                                              'test "$(cat src/new.txt)" = "$(printf "new\\nmore")"'], cwd=self.worktree)
+        self.assertEqual((final.returncode, len(self.calls())), (0, 2))
+        self.assert_untouched_history()
 
 
 if __name__ == "__main__":

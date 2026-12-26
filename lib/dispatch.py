@@ -1,18 +1,21 @@
 """Run workers with logged output and quota-only safe failover."""
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 
+from cloud_writer import Stop, no_cloud_work, read_segments
 from config import load_recorded_config
 from selection import REVIEW_ROLES, choose
 from state import locked, now, read_record, state_path, write_record
@@ -74,7 +77,8 @@ def resolve_api_key(candidate, worktree, environment, paths):
     Path(paths["stderr"]).write_text(text)
     return None, (1, text, False)
 
-def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_files=(), exclude_files=()):
+def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_files=(), exclude_files=(),
+           cloud_options=()):
     environment = gemini_home = None
     if candidate["via"] in ("pi", "claude") and "env_allow" in candidate:
         allowed_environment = {
@@ -127,7 +131,7 @@ def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_file
     elif candidate["via"] == "claude-cloud":
         # One option=X per path: a path may start with "-".
         command = [sys.executable, str(CLOUD_WRITER), "run", "--worktree", str(worktree), "--flow-id", flow_id,
-                   "--model", candidate["model"], "--account", candidate["account"], "--timeout", str(timeout),
+                   "--model", candidate["model"], "--account", candidate["account"], "--timeout", str(timeout), *cloud_options,
                    *(f"--allow-files={path}" for path in allow_files),
                    *(f"--exclude-files={path}" for path in exclude_files)]
         timeout += CLOUD_GRACE_SECONDS
@@ -230,6 +234,8 @@ def add_dispatch_parser(commands):
                         help="writer_cloud only: files (or directories ending in /) the result may touch")
     parser.add_argument("--exclude-files", nargs="+", action="extend", metavar="PATH",
                         help="writer_cloud only: files (or directories ending in /) of HEAD that are not uploaded")
+    parser.add_argument("--segments", metavar="FILE",
+                        help='writer_cloud only: JSON list of {"title", "task"}, run one after the other')
 
 EXIT_BUDGET = 77  # distinct from 2, 75, 76 and 124 used by dispatch
 # Exit statuses af gives its own meaning (2 error/blocked, 3 owner, 4 waiting_for_ci, 5 escalate,
@@ -258,6 +264,20 @@ def refund_dispatch(worktree, flow_id):
         record.update({"dispatches": max(record.get("dispatches", 0) - 1, 0), "updated_at": now()})
         write_record(path, record)
 
+def refuse_beside_cloud_work(worktree, flow_id, held):
+    """A local writer must not edit files that another writer or a cloud result may still change. Keep both out until
+    held ends."""
+    try:
+        held.enter_context(no_cloud_work(common_dir(worktree) / ".af" / "cloud" / flow_id))
+    except OSError as error:  # a lock that cannot be opened counts as held
+        raise RuntimeError("af cannot tell whether a cloud run or another writer of this flow is active: "
+                           f"{error}") from None
+    except Stop as stop:
+        if stop.status != "pending_job": raise RuntimeError(stop.message) from None
+        command = shlex.join(["python3", str(CLOUD_WRITER), "handover", "--worktree", str(worktree), "--flow-id", flow_id])
+        raise RuntimeError("this flow has unfinished cloud work; continue it with role writer_cloud, or hand it over to "
+                           f"a local writer first. Command: {command}") from None
+
 def run_dispatch(args):
     if args.config is not None:
         raise RuntimeError("dispatch does not accept --config; it uses the config recorded by `af state start` for this flow")
@@ -278,10 +298,27 @@ def run_dispatch(args):
         raise RuntimeError("--allow-files is refused for this role: only writer_cloud enforces it")
     if args.role != "writer_cloud" and args.exclude_files:
         raise RuntimeError("--exclude-files is refused for this role: only writer_cloud uploads a copy")
+    cloud_options = []
+    if args.segments is not None:
+        if args.role != "writer_cloud":
+            raise RuntimeError("--segments is refused for this role: only writer_cloud runs segments")
+        try:
+            read_segments(args.segments)
+        except Stop as error:
+            raise RuntimeError(error.message) from None
+        cloud_options.append(f"--segments={Path(args.segments).resolve()}")  # the script runs in the worktree
     worktree = validate_worktree(worktree_arg, args.flow_id)
     record = read_record(state_path(worktree, args.flow_id))
     config = load_recorded_config(record, worktree)
 
+    if "quota_ceiling_percent" in config:
+        cloud_options[:0] = ["--quota-ceiling", str(config["quota_ceiling_percent"])]
+    with contextlib.ExitStack() as held:
+        if args.role != "writer_cloud" and args.role not in REVIEW_ROLES:
+            refuse_beside_cloud_work(worktree, args.flow_id, held)
+        return run_candidates(args, worktree, config, cloud_options)
+
+def run_candidates(args, worktree, config, cloud_options):
     selection = choose(args.role, config, args.writer_company)
     if selection.get("quota_ceiling_reached"):
         return emit({"status": "waiting_for_quota", "role": args.role,
@@ -314,7 +351,8 @@ def run_dispatch(args):
         paths = create_log_paths(worktree, args.flow_id, args.role, len(attempts) + 1)
         cloud = candidate["via"] == "claude-cloud"
         exit_status, stderr, timed_out = invoke(candidate, worktree, prompt, timeout, paths,
-                                                args.flow_id, args.allow_files or (), args.exclude_files or ())
+                                                args.flow_id, args.allow_files or (), args.exclude_files or (),
+                                                cloud_options)
         current, after = head_and_status(worktree)
         # cloud_writer.py never commits: a commit made while it waited is somebody else's.
         new_commits = [] if cloud else normalize_worker_commits(worktree, start, current)
