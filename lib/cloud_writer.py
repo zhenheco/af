@@ -228,7 +228,7 @@ def linked_lock(path, other=""):
 BUSY = "a cloud run or a local writer of this flow is active: wait for it, or stop it first"
 
 @contextlib.contextmanager
-def lock(path, message, other="", kind=fcntl.LOCK_EX):
+def lock(path, message, other=""):
     try:
         descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     except OSError as error:
@@ -236,7 +236,7 @@ def lock(path, message, other="", kind=fcntl.LOCK_EX):
         raise linked_lock(path, other) from None
     try:
         try:
-            fcntl.flock(descriptor, kind | fcntl.LOCK_NB)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stop("busy", message) from None
         yield
@@ -493,9 +493,11 @@ def real_job_directory(directory, create=True):
 
 @contextlib.contextmanager
 def no_cloud_work(directory):
-    """Keep cloud runs and handovers of the flow out while a local writer works; stop when there is cloud work."""
+    """Keep cloud runs, handovers and other local writers of the flow out while a local writer works; stop when there
+    is cloud work."""
     real_job_directory(directory)
-    with lock(directory / "lock", BUSY, kind=fcntl.LOCK_SH):  # shared: local writers do not exclude each other
+    with lock(directory / "lock", "a cloud run or another local writer of this flow is active: wait for it, or stop it "
+                                  "first"):
         if cloud_work_is_live(directory): raise Stop("pending_job", "the flow has unfinished cloud work")
         yield
 

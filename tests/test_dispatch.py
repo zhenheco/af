@@ -404,8 +404,9 @@ class DispatchCommandTests(unittest.TestCase):
                     refused = self.dispatch()
                 self.assertEqual((refused.returncode, self.dispatches(), self.pi_args_file.exists()),
                                  (2, before, False), refused.stderr)
-                self.assertIn("stop that run first", refused.stderr)
-                self.assertIn("cloud_writer.py handover", refused.stderr)
+                self.assertIn("a cloud run or another local writer of this flow is active: wait for it, or stop it first",
+                              refused.stderr)
+                self.assertNotIn("cloud_writer.py handover", refused.stderr)  # it would only answer busy
                 accepted = self.dispatch()
                 self.assertEqual((accepted.returncode, self.dispatches()), (0, before + 1), accepted.stderr)
 
@@ -419,8 +420,16 @@ class DispatchCommandTests(unittest.TestCase):
         (directory / "lock").symlink_to(target)
         for exists in (False, True):
             if exists: target.write_text("")
-            self.assertEqual(self.dispatch().returncode, 2)  # it cannot tell, so it refuses; handover names the symlink
-            self.assertEqual(target.exists(), exists)
+            refused = self.dispatch()  # it cannot tell, so it refuses
+            self.assertEqual((refused.returncode, target.exists()), (2, exists))
+            self.assertIn(f"{directory / 'lock'} is a symlink", refused.stderr)
+        (directory / "lock").unlink()
+        (directory / "lock").mkdir()
+        before = self.dispatches()
+        refused = self.dispatch()
+        self.assertEqual((refused.returncode, self.dispatches()), (2, before))
+        self.assertIn("af cannot tell whether a cloud run or another writer of this flow is active", refused.stderr)
+        self.assertNotIn("cloud_writer.py handover", refused.stderr)
 
     def test_writer_cloud_outer_kill_leaves_the_script_extra_time(self):
         with mock.patch.object(dispatch_module, "CLOUD_GRACE_SECONDS", 20):

@@ -415,6 +415,7 @@ class CloudFixture(unittest.TestCase):
         path = self.base / "af.config.json"
         path.write_text(json.dumps({"roles": {
             "writer": [{"via": "pi", "provider": "p", "model": name, "company": "Other"} for name in writers or ("m",)],
+            "small_review": [{"via": "pi", "provider": "p", "model": "review", "company": "Reviewer"}],
             "writer_cloud": [{"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}]},
             **config}))
         (self.bin / "pi").write_text(f"#!{sys.executable}\n{pi}")
@@ -2252,6 +2253,8 @@ WAITING_PI = """
 import os, sys, time
 from pathlib import Path
 fake = Path(os.environ["HOME"]) / "fake"
+(fake / f"ran-{os.getpid()}").touch()
+if "review" in sys.argv: sys.exit(0)
 if "empty" in sys.argv: sys.exit(75)  # the first account has no quota left
 lock = os.stat(LOCK)
 for number in range(256):
@@ -2269,7 +2272,7 @@ sys.exit(int((fake / "go").read_text()))
 
 
 class OneWriterTests(CloudFixture):
-    """A local writer and a cloud run of one flow never work at the same time."""
+    """Two local writers, or a local writer and a cloud run, of one flow never work at the same time."""
 
     def start(self, command, **options):
         process = subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2295,21 +2298,36 @@ class OneWriterTests(CloudFixture):
         self.start_flow(WAITING_PI.replace("LOCK", repr(str(self.job.with_name("lock")))), "empty", "full")
         for code in (0, 9):
             with self.subTest(code=code):
-                writers = [self.start(self.dispatch_command()) for _ in range(2)]  # two local ones go together
+                before = self.dispatches()
+                writer = self.start(self.dispatch_command())
                 try:
-                    self.wait_for(lambda: len(list(self.fake.glob("started-*"))) == 2, *writers)
+                    self.wait_for((self.fake / "started").exists, writer)  # its second attempt, after a failover
+                    second = self.start(self.dispatch_command())
+                    self.wait_for(lambda: second.poll() is not None or len(list(self.fake.glob("ran-*"))) > 2)
+                    self.assertEqual((second.poll(), len(list(self.fake.glob("ran-*"))), self.dispatches()),
+                                     (2, 2, before + 1))
+                    refusal = second.communicate(timeout=60)[1].decode()
+                    self.assertIn("a cloud run or another local writer of this flow is active: wait for it, or stop "
+                                  "it first", refusal)
+                    self.assertNotIn("cloud_writer.py handover", refusal)
+                    review = self.dispatch("small_review", "--writer-company", "Other")
+                    self.assertEqual((review.returncode, len(list(self.fake.glob("ran-*")))), (0, 3), review.stderr)
                     for result in (self.run_cloud(), self.handover()):
                         self.assertEqual(result["status"], "busy", result)
                         self.assertIn("a cloud run or a local writer", result["message"])
                     self.assertEqual((self.calls("auth"), self.state()), ([], None))
+                    self.assertIsNone(writer.poll())
                     (self.fake / "go").write_text(str(code))
-                    for writer in writers:
-                        out, err = writer.communicate(timeout=60)
-                        self.assertEqual((writer.returncode, len(json.loads(out)["attempts"])), (code, 2), err)
+                    out, err = writer.communicate(timeout=60)
+                    self.assertEqual((writer.returncode, len(json.loads(out)["attempts"])), (code, 2), err)
                     self.assertEqual(self.handover()["status"], "invalid_request")  # not busy
+                    accepted = self.dispatch()  # "go" is there, so this one does not wait
+                    self.assertEqual((accepted.returncode, len(list(self.fake.glob("ran-*"))), self.dispatches()),
+                                     (code, 5, before + 2), accepted.stderr)
                 finally:
-                    for writer in writers: self.release(writer)
-                    for path in (self.fake / "go", *self.fake.glob("started*")): path.unlink(missing_ok=True)
+                    self.release(writer)
+                    for pattern in ("go", "started*", "ran-*"):
+                        for path in self.fake.glob(pattern): path.unlink()
         self.assertFalse((self.fake / "leaked").exists())
         self.assertEqual(stat.S_IMODE(self.job.parent.stat().st_mode), 0o700)
         self.assertEqual(self.run_cloud()["status"], "applied")
@@ -2331,7 +2349,9 @@ class OneWriterTests(CloudFixture):
                     self.assertEqual(result["status"], "invalid_request", result)
                     self.assertIn(f"{level} is not a real directory", result["message"])
                 refused = self.dispatch()
-                self.assertEqual((refused.returncode, "handover" in refused.stderr), (2, True), refused.stderr)
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertIn(f"{level} is not a real directory", refused.stderr)
+                self.assertNotIn("cloud_writer.py handover", refused.stderr)  # it would stop at the same symlink
                 self.assertEqual((look(), self.calls("auth")), (before, []))
                 level.unlink()
                 target.rename(level)
@@ -2363,6 +2383,7 @@ class OneWriterTests(CloudFixture):
         self.wait_for(waiting.exists, cloud)
         refused = self.dispatch()
         self.assertEqual((refused.returncode, ran.exists(), self.dispatches(), self.state()), (2, False, 0, None), refused.stderr)
+        self.assertIn("a cloud run or another local writer of this flow is active", refused.stderr)
         go.touch()
         out, err = cloud.communicate(timeout=60)
         self.assertEqual(self.parsed(cloud.returncode, out.decode(), err.decode())["status"], "applied")

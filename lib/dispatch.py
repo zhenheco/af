@@ -265,14 +265,18 @@ def refund_dispatch(worktree, flow_id):
         write_record(path, record)
 
 def refuse_beside_cloud_work(worktree, flow_id, held):
-    """A local writer must not edit files that a cloud result may still change. Keep cloud runs out until held ends."""
+    """A local writer must not edit files that another writer or a cloud result may still change. Keep both out until
+    held ends."""
     try:
         held.enter_context(no_cloud_work(common_dir(worktree) / ".af" / "cloud" / flow_id))
-    except (Stop, OSError):  # a lock that cannot be opened counts as held
+    except OSError as error:  # a lock that cannot be opened counts as held
+        raise RuntimeError("af cannot tell whether a cloud run or another writer of this flow is active: "
+                           f"{error}") from None
+    except Stop as stop:
+        if stop.status != "pending_job": raise RuntimeError(stop.message) from None
         command = shlex.join(["python3", str(CLOUD_WRITER), "handover", "--worktree", str(worktree), "--flow-id", flow_id])
-        raise RuntimeError("this flow has unfinished cloud work or an active cloud run; continue it with role "
-                           "writer_cloud, or hand it over to a local writer first. If a run is still active, the "
-                           f"handover answers `busy`: stop that run first. Command: {command}") from None
+        raise RuntimeError("this flow has unfinished cloud work; continue it with role writer_cloud, or hand it over to "
+                           f"a local writer first. Command: {command}") from None
 
 def run_dispatch(args):
     if args.config is not None:

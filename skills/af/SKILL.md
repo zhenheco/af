@@ -74,7 +74,7 @@ af select --repo "$W" --flow-id <id> --role writer
 af dispatch --worktree "$W" --flow-id <id> --role writer --prompt "<task>" > "$S/writer-1.json"
 ```
 
-Run a writer dispatch alone. Dispatch compares HEAD and `git status` before and after, soft-resets worker commits, and refuses failover when the worktree changed, all of which assume it is the only worker in that worktree. Never run a writer dispatch at the same time as any other dispatch, or while the host edits `W`.
+Run a writer dispatch alone. Dispatch compares HEAD and `git status` before and after, soft-resets worker commits, and refuses failover when the worktree changed, all of which assume it is the only worker in that worktree. Never run a writer dispatch at the same time as any other dispatch, or while the host edits `W`. af refuses a second local writer dispatch of the same flow with exit 2; it cannot see a `host` subagent or your own edits.
 
 Cloud writer: only when the owner explicitly asks for the cloud, and only when `writer_cloud` is configured; never as a default or fallback.
 
@@ -88,13 +88,13 @@ For a large task add `--segments "$S/segments.json"`, a JSON list of `{"title", 
 
 Before every submission af checks the cloud login in magpie's quota list, and again after the scans. An account missing from that list, or whose quota magpie last read more than 5 minutes ago, is never used. `quota_unavailable`: nothing was sent for the current segment or task; report `cloud.message`. Hand over as below, or run the identical command again after the quota has reset, magpie has read it again or the owner has fixed the list.
 
-While a cloud run of the flow is active or its cloud work is unfinished, a local writer dispatch exits 2 and names the handover command. af does not switch by itself. When a `writer_cloud` run stops with `quota_exhausted` or `quota_unavailable`, you may hand over without asking the owner and let the local writer finish. Handover voids this flow's cloud work for good, and cloud changes that were not fetched are lost:
+While a cloud run or another local writer of the flow is active, a local writer dispatch exits 2: wait for it, or stop it first. While the flow's cloud work is unfinished, it exits 2 and names the handover command. af does not switch by itself. When a `writer_cloud` run stops with `quota_exhausted` or `quota_unavailable`, you may hand over without asking the owner and let the local writer finish. Handover voids this flow's cloud work for good, and cloud changes that were not fetched are lost:
 
 ```sh
 python3 lib/cloud_writer.py handover --worktree "$W" --flow-id <id> > "$S/handover.json"
 ```
 
-Run it from the af checkout, or copy the full command from the refusal. Give the local writer the shared prompt followed by the `handover` text. It keeps the finished segments. `busy`: a cloud run or a local writer of the flow is still active; wait for it, or stop it first. af cannot see a `host` subagent: do not start a cloud run while one writes. `invalid_request` with "no unfinished cloud work": nothing is pending, so dispatch the local writer directly with the full task. `voided` from a later `writer_cloud` run means exactly this: continue with the local writer.
+Run it from the af checkout, or copy the full command from the refusal. Give the local writer the shared prompt followed by the `handover` text. It keeps the finished segments. `busy`: a cloud run or a local writer of the flow is still active; wait for it, or stop it first. af cannot see a `host` subagent: do not start a cloud run or another writer while one writes. `invalid_request` with "no unfinished cloud work": nothing is pending, so dispatch the local writer directly with the full task. `voided` from a later `writer_cloud` run means exactly this: continue with the local writer.
 
 Commit first what the cloud must see: it gets the files of `HEAD`, without history or uncommitted work. Read `cloud.status` in the output. `applied`: the result is uncommitted in `W`; test and review it like any writer's. `already_applied`: this identical request was applied before and nothing was sent now; look for its result in `W` and do not resubmit. `timeout`, `interrupted`, `fetch_failed`: run the identical command again; it fetches the same session. `submission_unknown`, `pending_job`, or a `cloud` of `null`: never resubmit and never move the job record yourself; report `cloud.message` to the owner. `setup_required`, `login_expired`: the owner must act in a terminal; report `cloud.message`, which says what to do. `invalid_request` can mean a refused upload folder (`AF_CLOUD_UPLOAD_DIR`): report `cloud.message`; do not change the variable yourself. Every other stop status: report `cloud.message` and stop; never submit again. Never send work that needs password vaults, production hosts, logged-in browsers or desktop apps, iOS packaging, Codex review, merging or releasing.
 
