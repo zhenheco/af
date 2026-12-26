@@ -76,6 +76,14 @@ af dispatch --worktree "$W" --flow-id <id> --role writer --prompt "<task>" > "$S
 
 Run a writer dispatch alone. Dispatch compares HEAD and `git status` before and after, soft-resets worker commits, and refuses failover when the worktree changed, all of which assume it is the only worker in that worktree. Never run a writer dispatch at the same time as any other dispatch, or while the host edits `W`.
 
+Cloud writer: only when the owner explicitly asks for the cloud, and only when `writer_cloud` is configured; never as a default or fallback.
+
+```sh
+af dispatch --worktree "$W" --flow-id <id> --role writer_cloud --allow-files src/ tests/test_x.py --prompt "<task>" > "$S/cloud-1.json"
+```
+
+Commit first what the cloud must see: it gets the files of `HEAD`, without history or uncommitted work. Read `cloud.status` in the output. `applied`: the result is uncommitted in `W`; test and review it like any writer's. `already_applied`: this identical request was applied before and nothing was sent now; look for its result in `W` and do not resubmit. `timeout`, `interrupted`, `fetch_failed`: run the identical command again; it fetches the same session. `submission_unknown`, `pending_job`, or a `cloud` of `null`: never resubmit and never move the job record yourself; report `cloud.message` to the owner. `setup_required`, `login_expired`: the owner must act in a terminal. `secrets_found`, `scope_violation`, `integrity_failed`: stop and report. Never send work that needs password vaults, production hosts, logged-in browsers or desktop apps, iOS packaging, Codex review, merging or releasing.
+
 When a prompt lives in a file, quote the substitution: `--prompt "$(cat "$S/prompt.md")"`.
 
 Claude Code adapter (every host except a new native Orca Claude flow, below): when dispatch returns `via: host`, start a fresh subagent with the selected `model` using the `Agent` tool, set `worktree` as its working directory, and pass the returned `prompt`.

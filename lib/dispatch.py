@@ -22,6 +22,8 @@ WRITER_ROLE = ("ROLE: You are the WRITER, started non-interactively for this wor
                "do not dispatch another writer; do not ask the user; leave changes uncommitted; never push.")
 REVIEWER_ROLE = ("ROLE: You are the REVIEWER, started non-interactively for this worktree. Review the requested "
                  "changes only; do not edit files; do not commit; do not push; do not ask the user.")
+CLOUD_WRITER = Path(__file__).with_name("cloud_writer.py")
+CLOUD_GRACE_SECONDS = 300  # cloud_writer.py owns the deadline; killing it earlier could interrupt an apply
 BUILTIN_QUOTA_PATTERNS = ("usage limit", "quota will reset", "rate limit exceeded",
                           "429 too many requests", "insufficient_quota", "quota exceeded")
 
@@ -72,7 +74,7 @@ def resolve_api_key(candidate, worktree, environment, paths):
     Path(paths["stderr"]).write_text(text)
     return None, (1, text, False)
 
-def invoke(candidate, worktree, prompt, timeout, paths):
+def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_files=()):
     environment = gemini_home = None
     if candidate["via"] in ("pi", "claude") and "env_allow" in candidate:
         allowed_environment = {
@@ -122,6 +124,12 @@ def invoke(candidate, worktree, prompt, timeout, paths):
             environment = dict(environment) if environment is not None else dict(os.environ)
             environment["GEMINI_CLI_HOME"] = gemini_home
             environment["GEMINI_API_KEY"] = key
+    elif candidate["via"] == "claude-cloud":
+        # One --allow-files=X per path: a path may start with "-".
+        command = [sys.executable, str(CLOUD_WRITER), "run", "--worktree", str(worktree), "--flow-id", flow_id,
+                   "--model", candidate["model"], "--account", candidate["account"], "--timeout", str(timeout),
+                   *(f"--allow-files={path}" for path in allow_files)]
+        timeout += CLOUD_GRACE_SECONDS
     else:
         command = ["codex", "exec", "-p", candidate["profile"], "-s", "workspace-write",
                    "-C", str(worktree), "-"]
@@ -149,6 +157,14 @@ def invoke(candidate, worktree, prompt, timeout, paths):
 
     stderr_text = Path(paths["stderr"]).read_text(errors="replace")
     return (124 if timed_out else process.returncode), stderr_text, timed_out
+
+def cloud_result(path):
+    lines = [line for line in Path(path).read_text(errors="replace").splitlines() if line.strip()]
+    try:
+        result = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+    return result if isinstance(result, dict) else None
 
 def signal_group(process_id, signal_number):
     try:
@@ -209,6 +225,8 @@ def add_dispatch_parser(commands):
     parser.add_argument("--role", required=True)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--writer-company")
+    parser.add_argument("--allow-files", nargs="+", action="extend", metavar="PATH",
+                        help="writer_cloud only: files (or directories ending in /) the result may touch")
 
 EXIT_BUDGET = 77  # distinct from 2, 75, 76 and 124 used by dispatch
 # Exit statuses af gives its own meaning (2 error/blocked, 3 owner, 4 waiting_for_ci, 5 escalate,
@@ -251,6 +269,10 @@ def run_dispatch(args):
     else:
         raise RuntimeError("dispatch requires --worktree (or its alias --repo)")
 
+    if args.role == "writer_cloud" and not args.allow_files:
+        raise RuntimeError("role writer_cloud requires --allow-files PATH [PATH ...]")
+    if args.role != "writer_cloud" and args.allow_files:
+        raise RuntimeError("--allow-files is refused for this role: only writer_cloud enforces it")
     worktree = validate_worktree(worktree_arg, args.flow_id)
     record = read_record(state_path(worktree, args.flow_id))
     config = load_recorded_config(record, worktree)
@@ -285,9 +307,12 @@ def run_dispatch(args):
                          "attempts": attempts}, 0)
         start, before = head_and_status(worktree)
         paths = create_log_paths(worktree, args.flow_id, args.role, len(attempts) + 1)
-        exit_status, stderr, timed_out = invoke(candidate, worktree, prompt, timeout, paths)
+        cloud = candidate["via"] == "claude-cloud"
+        exit_status, stderr, timed_out = invoke(candidate, worktree, prompt, timeout, paths,
+                                                args.flow_id, args.allow_files or ())
         current, after = head_and_status(worktree)
-        new_commits = normalize_worker_commits(worktree, start, current)
+        # cloud_writer.py never commits: a commit made while it waited is somebody else's.
+        new_commits = [] if cloud else normalize_worker_commits(worktree, start, current)
         normalized.extend(new_commits)
         changed = current != start or after != before
         attempt = {"via": candidate["via"], "company": candidate["company"],
@@ -297,11 +322,13 @@ def run_dispatch(args):
 
         output = {"role": args.role, "attempts": attempts, "review": selection["review"],
                   "worker_commits_normalized": normalized}
+        if cloud: output["cloud"] = cloud_result(paths["stdout"])
         if timed_out:
             output.update({"timed_out": True, "worktree_changed": changed})
             return emit(output, 124)
         if exit_status == 0: return emit(output, 0)
-        if not quota_stop(exit_status, stderr, config, prompt):
+        # A cloud stop may have a session running: never fail over, wait for quota or refund.
+        if cloud or not quota_stop(exit_status, stderr, config, prompt):
             return emit(output, 1 if exit_status in RESERVED_EXIT_STATUSES else exit_status)
         if changed:
             output.update({"status": "blocked",

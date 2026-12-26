@@ -94,6 +94,30 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pi, codex, claude, gemini, or host"):
             validate_config({"roles": {"writer": [{"via": "nope", "company": "X"}]}})
 
+    def test_writer_cloud_takes_exactly_one_claude_cloud_candidate(self):
+        cloud = {"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}
+        validate_config({"roles": {"writer_cloud": [cloud]}})
+        local = {"via": "claude", "model": "opus", "company": "Anthropic"}
+        for candidates in ([], [cloud, cloud], [cloud, local], [local]):
+            with self.subTest(candidates=candidates), \
+                    self.assertRaisesRegex(ValueError, "writer_cloud must contain exactly one claude-cloud candidate"):
+                validate_config({"roles": {"writer_cloud": candidates}})
+        for role in ("writer", "small_review"):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "only valid in role writer_cloud"):
+                validate_config({"roles": {role: [cloud]}})
+
+    def test_claude_cloud_requires_model_account_company_and_no_other_key(self):
+        cloud = {"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}
+        invalid = [{key: value for key, value in cloud.items() if key != missing}
+                   for missing in ("model", "account", "company")]
+        invalid += [dict(cloud, account=""), dict(cloud, account=7), dict(cloud, model="")]
+        invalid += [dict(cloud, **extra) for extra in (
+            {"quota_provider": "claude"}, {"quota_windows": ["5 hours"]}, {"independent_override": True},
+            {"tools": ["Read"]}, {"env_allow": []}, {"agent": "claude"}, {"api_key_command": "true"})]
+        for candidate in invalid:
+            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                validate_config({"roles": {"writer_cloud": [candidate]}})
+
     def test_project_high_risk_patterns_still_union_with_global_baseline(self):
         self.write_json(self.global_config, {
             "high_risk_paths": ["auth/", "billing/", "shared", "shared"],

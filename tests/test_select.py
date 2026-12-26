@@ -90,6 +90,20 @@ class SelectCommandTests(unittest.TestCase):
         self.assertEqual(record["selected"]["via"], "gemini")
         self.assertEqual(record["selected"]["model"], "g-model")
 
+    def test_claude_cloud_needs_the_claude_executable(self):
+        isolated = self.base / "minimal-path"
+        isolated.mkdir()
+        for name in ("bash", "python3", "dirname", "env", "git"):
+            (isolated / name).symlink_to(shutil.which(name))
+        self.env["PATH"] = f"{self.fake_bin}{os.pathsep}{isolated}"
+        path = self.config("cloud.json", {"writer_cloud": [
+            {"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}]})
+        self.assertEqual(self.run_af("select", "--role", "writer_cloud", "--config", path).returncode, 2)
+        self.write_exe("claude")
+        result = self.run_af("select", "--role", "writer_cloud", "--config", path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["selected"]["via"], "claude-cloud")
+
     def test_select_uses_global_roles_when_project_config_omits_them(self):
         global_config = self.home / ".config" / "af" / "af.config.json"
         global_config.parent.mkdir(parents=True)

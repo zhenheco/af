@@ -1,4 +1,6 @@
+import contextlib
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+from af import build_parser
 from config import config_digest, load_config, validate_config
 import dispatch as dispatch_module
 
@@ -238,6 +241,83 @@ class DispatchCommandTests(unittest.TestCase):
     def dispatch(self, prompt="implement the fixture", env=None):
         return self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
                            "--role", "writer", "--prompt", prompt, env=env)
+
+    CLOUD = {"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}
+
+    def dispatches(self):
+        return json.loads((self.repo / ".git/.af/flows/dispatch-001.json").read_text()).get("dispatches", 0)
+
+    def cloud_invocation(self, code, worker_timeout=3600.0, allow=("src/", "-odd")):
+        """Run run_dispatch in this process with a stand-in for cloud_writer.py; return (exit, output, call)."""
+        self.write_config({"writer_cloud": [self.CLOUD]}, worker_timeout_minutes=worker_timeout / 60)
+        script = self.base / "fake_cloud_writer.py"
+        call = self.base / "cloud-call.json"
+        script.write_text("import json, sys\n"
+                          f"json.dump({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}, open({str(call)!r}, 'w'))\n"
+                          + code)
+        args = build_parser().parse_args(["dispatch", "--worktree", str(self.worktree), "--flow-id", "dispatch-001",
+                                          "--role", "writer_cloud", "--prompt", "do it",
+                                          *(f"--allow-files={path}" for path in allow)])
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(output), \
+                mock.patch.object(dispatch_module, "CLOUD_WRITER", script):
+            status = dispatch_module.run_dispatch(args)
+        return status, json.loads(output.getvalue()), json.loads(call.read_text())
+
+    def test_writer_cloud_without_allow_files_is_refused_before_the_budget(self):
+        self.write_config({"writer_cloud": [self.CLOUD]})
+        result = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
+                             "--role", "writer_cloud", "--prompt", "x")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("requires --allow-files", result.stderr)
+        self.assertEqual(self.dispatches(), 0)
+        self.assertFalse(self.claude_args_file.exists())
+
+    def test_allow_files_is_refused_for_every_other_role(self):
+        result = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
+                             "--role", "writer", "--prompt", "x", "--allow-files", "src/")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only writer_cloud enforces", result.stderr)
+        self.assertEqual(self.dispatches(), 0)
+        self.assertFalse(self.pi_args_file.exists())
+
+    def test_writer_cloud_passes_the_request_and_reports_the_script_result(self):
+        status, output, call = self.cloud_invocation(
+            "print('noise')\nprint(json.dumps({'status': 'applied', 'files': ['src/a']}))\n", worker_timeout=90)
+        self.assertEqual(status, 0)
+        self.assertEqual(output["cloud"], {"status": "applied", "files": ["src/a"]})
+        self.assertEqual(call["argv"], ["run", "--worktree", str(self.worktree), "--flow-id", "dispatch-001",
+                                        "--model", "opus", "--account", "someone", "--timeout", "90.0",
+                                        "--allow-files=src/", "--allow-files=-odd"])
+        self.assertEqual(call["stdin"], f"{dispatch_module.WRITER_ROLE}\n\ndo it")
+        self.assertEqual(self.dispatches(), 1)
+
+    def test_writer_cloud_outer_kill_leaves_the_script_extra_time(self):
+        with mock.patch.object(dispatch_module, "CLOUD_GRACE_SECONDS", 20):
+            status, output, _ = self.cloud_invocation("import time; time.sleep(1); print('{}')\n", worker_timeout=0.1)
+        self.assertEqual((status, output["cloud"]), (0, {}))
+        self.assertEqual(dispatch_module.CLOUD_GRACE_SECONDS, 300)
+
+    def test_writer_cloud_quota_text_never_fails_over_waits_or_refunds(self):
+        for exit_status, reported in ((29, 29), (75, 1)):
+            with self.subTest(exit_status=exit_status):
+                before = self.dispatches()
+                status, output, _ = self.cloud_invocation(
+                    f"print('usage limit quota exceeded', file=sys.stderr); raise SystemExit({exit_status})\n")
+                self.assertEqual(status, reported)
+                self.assertNotIn("status", output)
+                self.assertIsNone(output["cloud"])
+                self.assertEqual(len(output["attempts"]), 1)
+                self.assertEqual(output["attempts"][0]["exit_status"], exit_status)
+                self.assertEqual(self.dispatches(), before + 1)
+
+    def test_writer_cloud_does_not_reset_a_commit_someone_else_made_while_it_waited(self):
+        status, output, _ = self.cloud_invocation(
+            "import subprocess\nsubprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', 'person'], check=True)\n"
+            "raise SystemExit(40)\n")
+        self.assertEqual(status, 40)
+        self.assertEqual(git(self.worktree, "log", "-1", "--format=%s"), "person")
+        self.assertEqual(output["worker_commits_normalized"], [])
 
     def test_log_paths_are_unique_per_call_even_with_a_frozen_clock(self):
         frozen = datetime(2026, 11, 4, 9, 18, 54, 398667, tzinfo=timezone.utc)

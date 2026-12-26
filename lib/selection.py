@@ -89,7 +89,7 @@ def choose(role, config, writer_company=None):
     no_host = os.environ.get("AF_NO_HOST") == "1"
     available = [item for item in candidates if
                  (item["via"] != "host" or not no_host) and
-                 (item["via"] == "host" or shutil.which(item["via"]))]
+                 (item["via"] == "host" or shutil.which("claude" if item["via"] == "claude-cloud" else item["via"]))]
     result = {"role": role, "candidates": available,
               "selected": available[0] if available else None,
               "review": "independent" if independent else "same-company" if reviewer else None}

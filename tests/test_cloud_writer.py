@@ -1,0 +1,896 @@
+import json
+import os
+from pathlib import Path
+import pty
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "lib" / "cloud_writer.py"
+sys.path.insert(0, str(ROOT / "lib"))
+import cloud_writer
+from dispatch import RESERVED_EXIT_STATUSES
+
+FLOW = "cloud-1"
+SECRET = "SECRET-TOKEN"
+
+FAKE_CLAUDE = r'''
+import base64, glob, gzip, hashlib, json, os, re, signal, subprocess, sys, time, uuid
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+fake = home / "fake"
+mode = json.loads((fake / "mode.json").read_text())
+argv = sys.argv[1:]
+names = sorted(os.environ)
+os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"  # the cloud does not have this machine's git configuration
+kind = "auth" if argv[:1] == ["auth"] else "cloud" if "--cloud" in argv else "poll"
+with open(fake / "calls.jsonl", "a") as log:
+    log.write(json.dumps({"kind": kind, "argv": argv, "env": names, "cwd": os.getcwd(),
+                          "listing": sorted(os.listdir(".")), "tty": os.isatty(0),
+                          "config": os.environ.get("CLAUDE_CONFIG_DIR")}) + "\n")
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+def auth():
+    status = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.invalid"}
+    status.update(mode.get("auth", {}))
+    print(json.dumps(status))
+    return 0 if status["loggedIn"] else 1
+
+def say(text):
+    sys.stdout.write(text + "\r\n")
+    sys.stdout.flush()
+
+def cloud():
+    if not os.isatty(0):
+        return 1
+    submit = mode.get("submit", "ok")
+    if submit == "trust":
+        say("\x1b[1mTrust\x1b[1Cthis\x1b[1Cfolder?\x1b[0m"); time.sleep(60)
+    if submit == "upload":
+        say("Upload\x1b[1Cthis repository\x1b[3Cto Anthropic?"); time.sleep(60)
+    if submit == "hang":
+        time.sleep(60)
+    if submit == "quota":
+        say("You've hit your usage limit"); return 1
+    if submit == "say":
+        say(mode["text"]); return 1
+    if submit == "login":
+        say("Not logged in. Please run /login"); return 1
+    if submit == "silent":
+        say("something else"); return 1
+    session = "session_01" + uuid.uuid4().hex[:12]
+    clone = fake / "cloud" / session
+    subprocess.run(["git", "clone", "-q", "--no-hardlinks", ".", str(clone)], check=True)
+    (fake / "cloud" / f"{session}.prompt").write_text(argv[argv.index("--cloud") + 1])
+    if submit == "kill_parent":
+        os.kill(os.getppid(), signal.SIGKILL); return 0
+    say("\x1b[32mCreated cloud session:\x1b[0m A title")
+    say(f"View: https://claude.ai/code/{session}?from=cli")
+    sys.stdout.write("Resume with: claude --teleport " + session[:14]); sys.stdout.flush(); time.sleep(0.05)
+    say(session[14:])
+    if submit == "two_ids":
+        say("Resume with: claude --teleport session_01other")
+    if submit == "linger":
+        time.sleep(60)
+    return 0
+
+def raw_export(patch, nonce, base):
+    data = base64.b64encode(gzip.compress(patch)).decode()
+    parts = [data[i:i + 20000] for i in range(0, len(data), 20000)]
+    digest = lambda value: hashlib.sha256(value).hexdigest()
+    return [" ".join(map(str, ["AF-EXPORT-META", nonce, base, digest(patch), len(patch),
+                               digest(data.encode()), len(data), len(parts)]))] + [
+        f"AF-EXPORT-CHUNK {nonce} {i} {digest(part.encode())} {part}" for i, part in enumerate(parts)]
+
+def export(clone, prompt):
+    nonce = re.search(r"af-export-([0-9a-f]+)\.patch", prompt).group(1)
+    base = git(clone, "rev-parse", "HEAD")
+    if "raw_patch" in mode:
+        return raw_export(mode["raw_patch"].encode(), nonce, base)
+    blocks = re.findall(r"```bash\n(.*?)\n```", prompt, re.S)
+    run = lambda command: subprocess.run(["bash", "-c", command], cwd=clone, capture_output=True, text=True).stdout
+    try:
+        outputs = [run(blocks[0])]
+        found = re.search(r"^AF-EXPORT-META .* (\d+)$", outputs[0], re.M)
+        for index in range(int(found.group(1)) if found else 0):
+            assert blocks[1].endswith(" 0")
+            outputs.append(run(blocks[1][:-1] + str(index)))
+    finally:
+        for name in glob.glob(f"/tmp/af-export-{nonce}.*"):
+            os.unlink(name)
+    assert all(len(text) < 30000 for text in outputs)
+    return outputs
+
+def tamper(outputs):
+    how = mode.get("tamper")
+    if how == "none": return []
+    if how == "drop": return outputs[:-1]
+    if how == "swap":
+        first, second = outputs[1].split(" "), outputs[2].split(" ")
+        first[2], second[2] = second[2], first[2]
+        return [outputs[0], " ".join(first), " ".join(second), *outputs[3:]]
+    if how == "alter":
+        last = outputs[-1].rstrip("\n")
+        return [*outputs[:-1], last[:-9] + ("A" if last[-9] != "A" else "B") + last[-8:]]
+    if how == "surrogate": return [*outputs[:-1], outputs[-1].rstrip("\n")[:-1] + "\ud800"]
+    if how == "base":
+        fields = outputs[0].split(" "); fields[2] = "0" * len(fields[2])
+        return [" ".join(fields), *outputs[1:]]
+    if how == "patch_hash":
+        fields = outputs[0].split(" "); fields[3] = "0" * 64
+        return [" ".join(fields), *outputs[1:]]
+    return outputs
+
+def poll():
+    session = argv[argv.index("--teleport") + 1]
+    fetch = mode.get("fetch", "ok")
+    if fetch == "not_found":
+        print(f"Session not found: {session}", file=sys.stderr); return 1
+    if fetch == "fail":
+        print("network trouble", file=sys.stderr); return 1
+    if fetch == "quota":
+        print("usage limit reached", file=sys.stderr); return 1
+    if fetch == "login":
+        print("Please run /login", file=sys.stderr); return 1
+    if mode.get("host_commit"):
+        git(mode["host_commit"], "commit", "-q", "--allow-empty", "-m", "person")
+    local = str(uuid.uuid4())
+    if fetch == "bad_id": local = "../../escape"
+    counter = fake / "polls"
+    count = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(count))
+    clone = fake / "cloud" / session
+    prompt = (fake / "cloud" / f"{session}.prompt").read_text()
+    lines = [{"type": "user", "message": {"role": "user", "content": prompt}},
+             {"type": "assistant", "message": {"model": "opus", "stop_reason": "tool_use", "content": []}}]
+    synthetic = lambda text: {"type": "assistant", "message": {"model": "<synthetic>", "stop_reason": "stop_sequence",
+                                                               "content": [{"type": "text", "text": text}]}}
+    if fetch == "running" or count <= mode.get("running", 0):
+        lines.append(synthetic("No response requested."))
+    elif "api_error" in mode:
+        lines.append(synthetic(mode["api_error"]))
+    else:
+        cache = fake / "cloud" / f"{session}.outputs"
+        if not cache.exists():
+            subprocess.run(["bash", "-ec", mode.get("work", "echo two >> src/a.txt")], cwd=clone, check=True)
+            cache.write_text(json.dumps(tamper(export(clone, prompt))))
+        for index, text in enumerate(json.loads(cache.read_text())):
+            content = text if index % 2 else [{"type": "text", "text": text}]
+            lines.append({"type": "user", "isSidechain": mode.get("sidechain", False),
+                          "message": {"content": [{"type": "tool_result", "content": content}]}})
+        lines.append({"type": "assistant", "message": {"model": "opus", "stop_reason": "end_turn",
+                                                       "content": [{"type": "text", "text": mode.get("last_words", "done")}]}})
+        lines.append(synthetic("No response requested."))
+    lines.append({"type": "assistant", "isSidechain": True, "message": {"model": "opus", "stop_reason": "end_turn"}})
+    lines.append({"type": "user", "isMeta": True, "message": {"content": "<command-name>/cost</command-name>"}})
+    lines.append({"type": "system", "subtype": "local_command"})
+    if fetch not in ("missing", "bad_id"):
+        folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{local}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+    print(json.dumps({"type": "result", "session_id": local}))
+    return 0
+
+raise SystemExit({"auth": auth, "cloud": cloud, "poll": poll}[kind]())
+'''
+
+FAKE_GITLEAKS = r'''
+import json, os, subprocess, sys
+from pathlib import Path
+
+fake = Path(os.environ["HOME"]) / "fake"
+mode = json.loads((fake / "mode.json").read_text()).get("gitleaks", "ok")
+argv = sys.argv[1:]
+bare = argv[1]
+value = lambda name: argv[argv.index(name) + 1]
+git = lambda *args: subprocess.run(["git", "-C", bare, *args], capture_output=True, text=True, errors="replace").stdout
+with open(fake / "gitleaks.jsonl", "a") as log:
+    log.write(json.dumps({"argv": argv, "bare": git("rev-parse", "--is-bare-repository").strip(),
+                          "attributes": (Path(bare) / "info/attributes").read_text(),
+                          "config": Path(value("--config")).read_text(),
+                          "env": sorted(os.environ), "listing": os.listdir(".")}) + "\n")
+if mode == "crash":
+    raise SystemExit(1)
+found = [{"RuleID": "x"}] if "SECRET-TOKEN" in git("log", "-p", "--all") else []
+report = "{" if mode == "bad_report" else json.dumps([{"RuleID": "x"}] if mode == "disagree" else found)
+if mode != "no_report":
+    Path(value("--report-path")).write_text(report)
+if mode != "no_count":
+    print(f"{0 if mode == 'zero' else 1} commits scanned.", file=sys.stderr)
+raise SystemExit(42 if found else 0)
+'''
+
+
+LIMIT_MESSAGES = ("You've hit your session limit · resets 3pm", "You've hit your weekly limit",
+                  "You've hit your Opus limit", "You've hit your Sonnet limit · resets 3pm",
+                  "You've hit your Haiku limit", "You've hit your Fable limit", "You've hit your Sonnet 4.5 limit",
+                  "Request rejected (429)")
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+
+def new_file_patch(name):
+    return (f"diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n"
+            "@@ -0,0 +1 @@\n+x\n")
+
+
+class CloudWriterTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.home = self.base / "home"
+        self.fake = self.home / "fake"
+        (self.fake / "cloud").mkdir(parents=True)
+        self.bin = self.base / "bin"
+        self.bin.mkdir()
+        for name in ("git", "bash", "sh", "python3", "ln", "mv", "rm", "mkdir", "chmod"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        for name, code in (("claude", FAKE_CLAUDE), ("gitleaks", FAKE_GITLEAKS)):
+            (self.bin / name).write_text(f"#!{sys.executable}\n{code}")
+            (self.bin / name).chmod(0o755)
+        self.tmp = self.base / "tmp"
+        self.tmp.mkdir()
+        self.env = {"HOME": str(self.home), "PATH": str(self.bin), "TMPDIR": str(self.tmp), "USER": "tester",
+                    "PYTHONDONTWRITEBYTECODE": "1", "AF_CLOUD_POLL_SECONDS": "0.02"}
+        repo = self.base / "project"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "test@example.invalid")
+        git(repo, "config", "user.name", "Test User")
+        (self.base / "no-hooks").mkdir()
+        git(repo, "config", "core.hooksPath", str(self.base / "no-hooks"))
+        (repo / "leaked.txt").write_text(f"{SECRET}\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "old history")
+        (repo / "leaked.txt").unlink()
+        (repo / "src/locked").mkdir(parents=True)
+        for name, text in (("README.md", "fixture\n"), ("other.txt", "other\n"), (".gitignore", "*.log\n"),
+                           ("src/a.txt", "one\n"), ("src/old.txt", "old\nold\nold\n"), ("src/tool.sh", "echo\n"),
+                           ("src/locked/keep.txt", "keep\n")):
+            (repo / name).write_text(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "fixture")
+        self.worktree = self.base / "tree"
+        git(repo, "worktree", "add", "-q", "-b", f"af/{FLOW}", str(self.worktree))
+        self.job = repo / ".git/.af/cloud" / FLOW / "job.json"
+        self.upload = self.home / ".claude-cloud/af-upload/repo"
+        self.mode()
+
+    def mode(self, **settings):
+        (self.fake / "mode.json").write_text(json.dumps(settings))
+
+    def command(self, *allow, timeout=60, flow=FLOW, runner=(str(SCRIPT),)):
+        return [sys.executable, *runner, "run", "--worktree", str(self.worktree), "--flow-id", flow,
+                "--model", "opus", "--account", "someone", "--timeout", str(timeout),
+                *(f"--allow-files={path}" for path in allow or ("src/",))]
+
+    def run_cloud(self, *allow, prompt="do it", **options):
+        completed = subprocess.run(self.command(*allow, **options), input=prompt.encode(), env=self.env,
+                                   capture_output=True, timeout=120)
+        return self.parsed(completed.returncode, completed.stdout.decode(), completed.stderr.decode())
+
+    def parsed(self, code, stdout, stderr=""):
+        self.assertTrue(stdout.strip(), stderr)
+        result = json.loads(stdout.strip().splitlines()[-1])
+        self.assertEqual(code, cloud_writer.EXIT_CODES[result["status"]], result)
+        self.assertNotIn("example.invalid", stdout + stderr)
+        self.assertNotIn(SECRET, stdout + stderr)
+        self.assertNotIn("Traceback", stderr)
+        return result
+
+    def calls(self, kind="cloud"):
+        path = self.fake / "calls.jsonl"
+        logged = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [call for call in logged if call["kind"] == kind]
+
+    def scans(self):
+        return [json.loads(line) for line in (self.fake / "gitleaks.jsonl").read_text().splitlines()]
+
+    def state(self):
+        return json.loads(self.job.read_text())["state"] if self.job.exists() else None
+
+    def files(self):
+        found = {}
+        for folder, folders, names in os.walk(self.worktree):
+            for name in folders + names:
+                path = Path(folder, name)
+                info = path.lstat()
+                content = (os.readlink(path) if path.is_symlink() else
+                           path.read_bytes() if stat.S_ISREG(info.st_mode) else None)
+                found[str(path.relative_to(self.worktree))] = (info.st_mode, content)
+        return found
+
+    def index(self):
+        return Path(git(self.worktree, "rev-parse", "--path-format=absolute", "--git-path", "index")).read_bytes()
+
+    def fingerprint(self):
+        return (self.files(), self.index(), git(self.worktree, "rev-parse", "HEAD"),
+                git(self.worktree, "symbolic-ref", "HEAD"))
+
+    def assert_stop(self, status, clouds, *allow, state="submitted", again=None, **options):
+        """Stop with status and touch nothing; the same command run again submits nothing more."""
+        before = self.fingerprint()
+        result = self.run_cloud(*allow, **options)
+        self.assertEqual(result["status"], status, result)
+        self.assertEqual(self.fingerprint(), before)
+        self.assertEqual(len(self.calls()), clouds)
+        self.assertEqual(self.state(), state if clouds else None)
+        self.assertEqual(self.run_cloud(*allow, **options)["status"], again or status)
+        self.assertEqual(self.fingerprint(), before)
+        self.assertEqual(len(self.calls()), clouds)
+        self.assertEqual([path.name for path in self.tmp.iterdir()], [])
+        return result
+
+    # --- happy paths -------------------------------------------------------------------------
+
+    def test_applies_binary_delete_rename_new_nested_and_mode_changes_without_touching_the_index(self):
+        (self.worktree / "README.md").write_text("unrelated dirty work\n")
+        index, head = self.index(), git(self.worktree, "rev-parse", "HEAD")
+        self.mode(running=2, work="echo two >> src/a.txt; mv src/old.txt src/renamed.txt; chmod +x src/tool.sh\n"
+                                  "mkdir -p src/deep/er; printf '\\000\\001\\377' > src/deep/er/data.bin\n"
+                                  "rm src/locked/keep.txt; echo 'spaced' > 'src/ä name.txt'")
+        result = self.run_cloud()
+        self.assertEqual(result["status"], "applied", result)
+        self.assertEqual(result["files"], sorted([
+            "src/a.txt", "src/deep/er/data.bin", "src/locked/keep.txt", "src/old.txt", "src/renamed.txt",
+            "src/tool.sh", "src/ä name.txt"]))
+        self.assertEqual((self.worktree / "src/a.txt").read_text(), "one\ntwo\n")
+        self.assertEqual((self.worktree / "src/deep/er/data.bin").read_bytes(), b"\0\1\xff")
+        self.assertTrue(os.access(self.worktree / "src/tool.sh", os.X_OK))
+        self.assertFalse((self.worktree / "src/old.txt").exists())
+        self.assertFalse((self.worktree / "src/locked/keep.txt").exists())
+        self.assertEqual((self.worktree / "README.md").read_text(), "unrelated dirty work\n")
+        self.assertEqual((self.index(), git(self.worktree, "rev-parse", "HEAD")), (index, head))
+        self.assertEqual((self.state(), len(self.calls()), len(self.calls("poll"))), ("applied", 1, 3))
+        self.assertEqual(result["job"], str(self.job))
+        self.assertEqual(result["session"], json.loads(self.job.read_text())["session"])
+        self.assertEqual(len(result["patch_sha256"]), 64)
+
+    def test_an_applied_job_allows_a_new_submission(self):
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        git(self.worktree, "commit", "-qam", "step one")
+        self.assertEqual(self.run_cloud(prompt="next")["status"], "applied")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_an_applied_job_is_not_sent_again_for_the_identical_request(self):
+        first = self.run_cloud()
+        self.assertEqual(first["status"], "applied")
+        before, record, polls = self.fingerprint(), self.job.read_bytes(), len(self.calls("poll"))
+        again = self.run_cloud()
+        self.assertEqual((again["status"], again["session"]), ("already_applied", first["session"]), again)
+        self.assertEqual((self.fingerprint(), self.job.read_bytes()), (before, record))
+        self.assertEqual((len(self.calls()), len(self.calls("poll"))), (1, polls))
+        self.mode(work="echo x > src/new.txt")
+        self.assertEqual(self.run_cloud(prompt="other")["status"], "applied")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_uploads_one_parentless_commit_without_old_history_or_uncommitted_work(self):
+        (self.worktree / "src/a.txt").write_text("not committed\n")
+        self.mode(work="echo new > src/new.txt")
+        result = self.run_cloud()
+        self.assertEqual(result["status"], "applied", result)
+        clone = self.fake / "cloud" / result["session"]
+        self.assertEqual(git(clone, "rev-list", "--all", "--count"), "1")
+        self.assertEqual(git(clone, "rev-parse", "HEAD^{tree}"), git(self.worktree, "rev-parse", "HEAD^{tree}"))
+        objects = git(clone, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").splitlines()
+        self.assertNotIn(git(self.worktree, "rev-parse", "HEAD~1:leaked.txt"), objects)
+        self.assertNotIn("Test User", git(clone, "log", "--format=%an%cn%ae%s"))
+        self.assertEqual(self.calls()[0]["cwd"], str(self.upload))
+        self.assertEqual(list(self.upload.iterdir()), [])
+        self.assertEqual(stat.S_IMODE(self.upload.stat().st_mode), 0o700)
+
+    def test_client_runs_with_a_clean_environment_and_the_prompt_carries_the_rules(self):
+        self.env.update({"ANTHROPIC_API_KEY": "x", "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CONFIG_DIR": "/nowhere",
+                         "GIT_DIR": "/nowhere", "GITLEAKS_CONFIG": "/nowhere"})
+        result = self.run_cloud("src/", "other.txt")
+        self.assertEqual(result["status"], "applied", result)
+        for kind in ("auth", "cloud", "poll"):
+            for call in self.calls(kind):
+                self.assertLessEqual(set(call["env"]) - {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"},
+                                     {"HOME", "PATH", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "CLAUDE_CONFIG_DIR"})
+                self.assertEqual(call["config"], str(self.home / ".claude-cloud"))
+        submit, poll = self.calls()[0], self.calls("poll")[0]
+        self.assertEqual(submit["argv"][:3], ["--model", "opus", "--cloud"])
+        self.assertTrue(submit["tty"])
+        self.assertEqual(poll["argv"], ["--setting-sources", "user", "--teleport", result["session"],
+                                        "-p", "/cost", "--output-format", "json"])
+        self.assertEqual((poll["listing"], poll["tty"]), ([], False))
+        for text in ("do it", "- src/", "- other.txt", "Do not commit"):
+            self.assertIn(text, submit["argv"][3])
+
+    def test_files_are_private_and_transcript_copies_are_removed(self):
+        self.mode(running=2)
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual(stat.S_IMODE(self.job.parent.stat().st_mode), 0o700)
+        for name in ("job.json", "transcript.jsonl"):
+            self.assertEqual(stat.S_IMODE((self.job.parent / name).stat().st_mode), 0o600)
+        self.assertEqual(list((self.home / ".claude-cloud/projects").iterdir()), [])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_several_chunks_are_joined(self):
+        self.mode(work="python3 -c \"import random; random.seed(1); "
+                       "open('src/big.bin', 'wb').write(random.randbytes(40000))\"")
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual((self.worktree / "src/big.bin").stat().st_size, 40000)
+
+    def test_export_commands_ignore_python_modules_in_the_repository(self):
+        self.mode(work="echo 'raise SystemExit(1)' > src/gzip.py; echo 'raise SystemExit(1)' > base64.py; rm base64.py;"
+                       "echo 'raise SystemExit(1)' > hashlib.py")
+        self.assertEqual(self.run_cloud("src/", "hashlib.py")["status"], "applied")
+
+    # --- request, job record and locks -------------------------------------------------------
+
+    def test_exit_codes_are_distinct_and_never_reserved(self):
+        codes = [code for status, code in cloud_writer.EXIT_CODES.items() if status not in ("applied", "setup_done")]
+        self.assertEqual(len(codes), len(set(codes)))
+        self.assertFalse(set(codes) & (RESERVED_EXIT_STATUSES | {0, 1}))
+        self.assertLess(max(codes), 126)
+
+    def test_bad_allow_lists_and_arguments_are_refused(self):
+        for entry in ("", "/etc/x", "/", "..", "../x", "src/../x", "./src", "src//x", ".git/config", "src/.GIT/x", "a\nb"):
+            with self.subTest(entry=entry):
+                self.assert_stop("invalid_request", 0, entry)
+        self.assert_stop("invalid_request", 0, prompt="  ")
+        self.assert_stop("invalid_request", 0, timeout="nan")
+        self.assert_stop("invalid_request", 0, flow="../x")
+        self.assertEqual(self.calls("auth"), [])
+
+    def test_a_worktree_on_another_branch_is_refused(self):
+        git(self.worktree, "switch", "-qc", "elsewhere")
+        self.assert_stop("head_moved", 0)
+
+    def test_second_runner_and_busy_upload_directory(self):
+        import fcntl
+        self.job.parent.mkdir(parents=True, mode=0o700)
+        self.upload.parent.mkdir(parents=True, mode=0o700)
+        for lock in (self.job.parent / "lock", self.upload.parent / "repo.lock"):
+            with self.subTest(lock=lock.name), open(lock, "w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                self.assert_stop("busy", 0)
+
+    def test_changed_request_while_pending_is_refused(self):
+        self.mode(fetch="fail")
+        self.assertEqual(self.run_cloud()["status"], "fetch_failed")
+        self.mode()
+        self.assertEqual(self.run_cloud(prompt="other")["status"], "pending_job")
+        self.assertEqual(self.run_cloud("src/", "other.txt")["status"], "pending_job")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_damaged_or_applying_record_never_submits(self):
+        self.job.parent.mkdir(parents=True, mode=0o700)
+        for text, status in (("{", "submission_unknown"), ('{"state": "odd"}', "submission_unknown"),
+                             ('{"state": "submitted"}', "submission_unknown"),
+                             ('{"state": "applied"}', "submission_unknown"),
+                             ('{"state": "submitting"}', "submission_unknown"), ('{"state": "applying"}', "apply_failed")):
+            with self.subTest(text=text):
+                self.job.write_text(text)
+                self.assertEqual(self.run_cloud()["status"], status)
+                self.assertEqual(self.job.read_text(), text)
+        self.assertEqual(self.calls(), [])
+
+    def test_an_unexpected_exception_changes_nothing_and_never_submits_again(self):
+        def broken(name):
+            return ("-c", f"import sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n"
+                          f"def fail(*args, **kwargs): raise RuntimeError({SECRET!r})\n"
+                          f"cloud_writer.{name} = fail; raise SystemExit(cloud_writer.main())")
+        with self.subTest("the client ended without a session"):
+            self.mode(submit="silent")
+            result = self.assert_stop("internal_error", 1, state="submitting", again="submission_unknown",
+                                      runner=broken("classify"))
+            self.assertEqual(result["message"], "unexpected RuntimeError")
+        self.job.unlink()
+        (self.fake / "calls.jsonl").unlink()
+        with self.subTest("the session is recorded"):
+            self.mode()
+            self.assert_stop("internal_error", 1, runner=broken("read_export"))
+            self.assertEqual(self.run_cloud()["status"], "applied")
+            self.assertEqual(len(self.calls()), 1)
+
+    # --- account -----------------------------------------------------------------------------
+
+    def test_account_checks(self):
+        for auth, status in (({"loggedIn": False}, "login_expired"),
+                             ({"email": "someone.else@example.invalid"}, "account_mismatch"),
+                             ({"email": "Someone@example.invalid"}, "account_mismatch"),
+                             ({"email": None}, "account_mismatch"),
+                             ({"authMethod": "api_key"}, "account_mismatch"),
+                             ({"apiProvider": "bedrock"}, "account_mismatch")):
+            with self.subTest(auth=auth):
+                self.mode(auth=auth)
+                self.assert_stop(status, 0)
+
+    def test_account_is_checked_again_before_a_resumed_fetch(self):
+        self.mode(fetch="fail")
+        self.run_cloud()
+        polls = len(self.calls("poll"))
+        self.mode(auth={"email": "other@example.invalid"})
+        self.assertEqual(self.run_cloud()["status"], "account_mismatch")
+        self.assertEqual(len(self.calls("poll")), polls)
+
+    # --- snapshot and scan -------------------------------------------------------------------
+
+    def test_secrets_in_head_stop_even_when_the_repository_hides_them(self):
+        (self.worktree / "src/key.txt").write_text(f"{SECRET} gitleaks:allow\n")
+        (self.worktree / ".gitattributes").write_text("*.txt -diff\n")
+        (self.worktree / ".gitleaks.toml").write_text("[allowlist]\npaths = ['.*']\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "hidden")
+        self.assertIn("1", self.assert_stop("secrets_found", 0)["message"])
+        scan = self.scans()[0]
+        argv = scan["argv"]
+        self.assertEqual((scan["bare"], scan["attributes"], scan["listing"]), ("true", "* !diff\n", []))
+        self.assertIn("useDefault = true", scan["config"])
+        self.assertEqual(argv[0], "git")
+        for flag in ("--ignore-gitleaks-allow", "--log-opts=--all", "--redact"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--exit-code") + 1], "42")
+        self.assertEqual(list(self.upload.iterdir()), [])
+
+    def test_secret_in_the_prompt_or_allow_list_stops(self):
+        self.assert_stop("secrets_found", 0, prompt=f"use {SECRET}")
+        self.assert_stop("secrets_found", 0, f"src/{SECRET}")
+
+    def test_scan_that_cannot_be_trusted_stops(self):
+        for how in ("zero", "crash", "bad_report", "disagree", "no_report", "no_count"):
+            with self.subTest(how=how):
+                self.mode(gitleaks=how)
+                self.assert_stop("scan_failed", 0)
+        (self.bin / "gitleaks").unlink()
+        self.assert_stop("scan_failed", 0)
+
+    def test_oversize_repository_or_prompt_stops(self):
+        runner = ("-c", f"import sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer; "
+                        "cloud_writer.MAX_BUNDLE_BYTES = 100; raise SystemExit(cloud_writer.main())")
+        self.assert_stop("too_large", 0, runner=runner)
+        self.assert_stop("too_large", 0, prompt="x" * 100_000)
+
+    def test_upload_directory_that_is_not_ours_is_left_alone(self):
+        self.upload.mkdir(parents=True)
+        (self.upload / "mine.txt").write_text("mine")
+        self.assert_stop("snapshot_failed", 0)
+        self.assertEqual((self.upload / "mine.txt").read_text(), "mine")
+        shutil.rmtree(self.upload)
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.upload.symlink_to(elsewhere)
+        self.assert_stop("snapshot_failed", 0)
+        self.env["AF_CLOUD_UPLOAD_DIR"] = "relative"
+        self.assert_stop("invalid_request", 0)
+
+    def test_hooks_and_filters_do_not_run(self):
+        marker = self.base / "ran"
+        hooks = self.base / "hooks"
+        hooks.mkdir()
+        for name in ("post-checkout", "reference-transaction", "post-index-change"):
+            (hooks / name).write_text(f"#!/bin/sh\necho > '{marker}'\n")
+            (hooks / name).chmod(0o755)
+        (self.home / ".gitconfig").write_text(
+            f"[core]\n\thooksPath = {hooks}\n[filter \"x\"]\n\tsmudge = sh -c 'echo > {marker}'\n")
+        (self.worktree / ".gitattributes").write_text("*.txt filter=x\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "attributes")
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertFalse(marker.exists())
+
+    # --- submission --------------------------------------------------------------------------
+
+    def test_consent_dialogs_are_not_answered_and_leave_no_job(self):
+        for dialog in ("trust", "upload"):
+            with self.subTest(dialog=dialog):
+                self.mode(submit=dialog)
+                calls = len(self.calls())
+                result = self.run_cloud()
+                self.assertEqual((result["status"], self.state()), ("setup_required", None))
+                self.assertEqual(len(self.calls()), calls + 1)
+        self.mode()
+        self.assertEqual(self.run_cloud()["status"], "applied")
+
+    def test_submissions_without_one_session_are_never_repeated(self):
+        for how, status in (("quota", "quota_exhausted"), ("login", "login_expired"), ("silent", "submission_unknown"),
+                            ("two_ids", "submission_unknown"), ("hang", "submission_unknown")):
+            with self.subTest(how=how):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                self.mode(submit=how)
+                self.assert_stop(status, 1, state="submitting", again="submission_unknown",
+                                 timeout=3 if how == "hang" else 60)
+
+    def test_a_task_that_mentions_limits_is_not_read_as_a_quota_stop(self):
+        self.mode(submit="quota")
+        self.assertEqual(self.run_cloud(prompt="handle the usage limit; also: you've hit your limit")["status"],
+                         "submission_unknown")
+        self.job.unlink()
+        self.mode(submit="say", text="You've hit your rate limit")
+        self.assertEqual(self.run_cloud(prompt="add a rate limit")["status"], "submission_unknown")
+
+    def test_documented_limit_messages_while_submitting_stop_and_block_a_resend(self):
+        for text in LIMIT_MESSAGES:
+            with self.subTest(text=text):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                self.mode(submit="say", text=text)
+                self.assert_stop("quota_exhausted", 1, state="submitting", again="submission_unknown")
+
+    def test_a_task_that_quotes_a_limit_message_is_not_read_as_a_quota_stop(self):
+        for text in LIMIT_MESSAGES:
+            with self.subTest(text=text):
+                self.job.unlink(missing_ok=True)
+                self.mode(submit="say", text=text)
+                self.assertEqual(self.run_cloud(prompt=f"show a banner for: {text}")["status"], "submission_unknown")
+
+    def test_killed_between_submission_and_record_never_submits_again(self):
+        self.mode(submit="kill_parent")
+        completed = subprocess.run(self.command(), input=b"do it", env=self.env, capture_output=True)
+        self.assertEqual((completed.returncode, self.state()), (-signal.SIGKILL, "submitting"))
+        self.mode()
+        self.assertEqual(self.run_cloud()["status"], "submission_unknown")
+        self.assertEqual(len(self.calls()), 1)
+
+    def interrupted(self, ready):
+        process = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=self.env, text=True)
+        process.stdin.write("do it")
+        process.stdin.close()
+        process.stdin = None
+        end = time.monotonic() + 30
+        while not ready() and time.monotonic() < end: time.sleep(0.02)
+        process.terminate()
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual(self.parsed(process.returncode, stdout, stderr)["status"], "interrupted")
+
+    def test_sigterm_during_submission_keeps_the_record(self):
+        self.mode(submit="hang")
+        self.interrupted(self.calls)
+        self.assertEqual(self.state(), "submitting")
+        self.mode()
+        self.assertEqual(self.run_cloud()["status"], "submission_unknown")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_sigterm_while_waiting_then_resume_fetches_the_same_session(self):
+        self.mode(fetch="running")
+        self.interrupted(lambda: self.calls("poll"))
+        session = json.loads(self.job.read_text())["session"]
+        self.mode()
+        result = self.run_cloud()
+        self.assertEqual((result["status"], result["session"]), ("applied", session))
+        self.assertEqual(len(self.calls()), 1)
+
+    # --- waiting and fetching ----------------------------------------------------------------
+
+    def test_timeout_keeps_the_session_for_a_later_run(self):
+        self.mode(fetch="running")
+        self.assert_stop("timeout", 1, timeout=3)
+        self.mode()
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_fetch_stops(self):
+        for fetch, status, polls in (("not_found", "fetch_failed", 1), ("fail", "fetch_failed", 5),
+                                     ("bad_id", "fetch_failed", 5), ("quota", "quota_exhausted", 1),
+                                     ("login", "login_expired", 1), ("missing", "transcript_missing", 1)):
+            with self.subTest(fetch=fetch):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                self.mode(fetch=fetch)
+                self.assert_stop(status, 1)
+                self.assertEqual(len(self.calls("poll")), 2 * polls)
+
+    def test_api_errors_in_the_transcript(self):
+        for text, status in (("Claude usage limit reached", "quota_exhausted"),
+                             ("Please run /login", "login_expired"), ("API Error: 500", "cloud_error")):
+            with self.subTest(text=text):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                self.mode(api_error=text)
+                self.assertNotIn(text, self.assert_stop(status, 1)["message"])
+
+    def test_documented_limit_messages_at_the_end_of_the_transcript(self):
+        for text in LIMIT_MESSAGES:
+            with self.subTest(text=text):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                self.mode(api_error=text)
+                self.assertNotIn(text, self.assert_stop("quota_exhausted", 1)["message"])
+
+    def test_a_finished_session_that_talks_about_limits_is_applied(self):
+        self.mode(last_words="The banner now says: " + "; ".join(LIMIT_MESSAGES))
+        self.assertEqual(self.run_cloud()["status"], "applied")
+
+    # --- export ------------------------------------------------------------------------------
+
+    def test_export_that_is_absent_or_damaged(self):
+        big = "python3 -c \"import random; random.seed(1); open('src/big.bin', 'wb').write(random.randbytes(40000))\""
+        for settings, status in (({"tamper": "none"}, "no_export"), ({"sidechain": True}, "no_export"),
+                                 ({"work": "true"}, "no_export"), ({"tamper": "drop"}, "integrity_failed"),
+                                 ({"tamper": "swap"}, "integrity_failed"), ({"tamper": "alter"}, "integrity_failed"),
+                                 ({"tamper": "surrogate"}, "integrity_failed"),
+                                 ({"tamper": "base"}, "integrity_failed"), ({"tamper": "patch_hash"}, "integrity_failed"),
+                                 ({"work": big.replace("40000", "200000")}, "too_large")):
+            with self.subTest(settings=settings):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                self.mode(**{"work": big, **settings})
+                self.assert_stop(status, 1)
+
+    # --- verification and apply --------------------------------------------------------------
+
+    def each_job(self, cases, status, *allow):
+        for name, settings in cases.items():
+            with self.subTest(name=name):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                self.mode(**settings)
+                self.assert_stop(status, 1, *allow)
+
+    def test_changes_outside_the_list_are_refused(self):
+        self.each_job({
+            "add": {"work": "echo x > new.txt; echo x >> src/a.txt"},
+            "delete": {"work": "rm other.txt"},
+            "rename out": {"work": "mv src/old.txt old.txt"},
+            "rename in": {"work": "mv other.txt src/other.txt"},
+            "chmod": {"work": "chmod +x other.txt"},
+            "symlink": {"work": "ln -s /etc src/link"},
+            "file to symlink": {"work": "rm src/a.txt; ln -s /etc src/a.txt"},
+            "through a symlink": {"raw_patch": "diff --git a/src/l b/src/l\nnew file mode 120000\n--- /dev/null\n"
+                                               "+++ b/src/l\n@@ -0,0 +1 @@\n+/tmp\n\\ No newline at end of file\n"
+                                               + new_file_patch("src/l/x")},
+            "submodule": {"raw_patch": "diff --git a/src/sub b/src/sub\nnew file mode 160000\n--- /dev/null\n+++ b/src/sub\n"
+                                       "@@ -0,0 +1 @@\n+Subproject commit " + "1" * 40 + "\n"},
+            "parent": {"raw_patch": new_file_patch("../evil")},
+            "inner parent": {"raw_patch": new_file_patch("src/../../evil")},
+            "git dir": {"raw_patch": new_file_patch(".git/hooks/x")},
+            "nested git dir": {"raw_patch": new_file_patch("src/.GIT/x")},
+            "absolute": {"raw_patch": new_file_patch("/evil")},
+            "wrong case": {"raw_patch": new_file_patch("SRC/new.txt")},
+        }, "scope_violation")
+
+    def test_exact_file_entries_do_not_match_prefixes(self):
+        self.each_job({"sibling": {"work": "echo x > src/a.txt.bak"}}, "scope_violation", "src/a.txt")
+
+    def test_touched_paths_must_be_clean(self):
+        def dirty(): (self.worktree / "src/a.txt").write_text("mine\n")
+        def staged():
+            dirty(); git(self.worktree, "add", "src/a.txt"); (self.worktree / "src/a.txt").write_text("one\n")
+        def mode_only(): (self.worktree / "src/a.txt").chmod(0o755)
+        def gone(): (self.worktree / "src/a.txt").unlink()
+        def untracked(): (self.worktree / "src/new.txt").write_text("mine\n")
+        def ignored(): (self.worktree / "src/new.log").write_text("mine\n")
+        def file_parent(): (self.worktree / "src/deep").write_text("mine\n")
+        def link_parent(): (self.worktree / "src/deep").symlink_to(self.base)
+        def intent():
+            untracked(); git(self.worktree, "add", "-N", "src/new.txt"); (self.worktree / "src/new.txt").unlink()
+        add = lambda name: f"mkdir -p src/deep; echo x > {name}"
+        for prepare, work in ((dirty, "echo x >> src/a.txt"), (staged, "echo x >> src/a.txt"),
+                              (mode_only, "echo x >> src/a.txt"), (gone, "echo x >> src/a.txt"),
+                              (untracked, add("src/new.txt")), (intent, add("src/new.txt")),
+                              (ignored, add("src/new.log") + "; git add -f src/new.log"),
+                              (file_parent, add("src/deep/x")), (link_parent, add("src/deep/x"))):
+            with self.subTest(prepare=prepare.__name__):
+                git(self.worktree, "reset", "-q", "--hard")
+                git(self.worktree, "clean", "-qfdx")
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                prepare()
+                self.mode(work=work)
+                self.assert_stop("worktree_conflict", 1)
+
+    def test_head_moved_while_waiting(self):
+        self.mode(host_commit=str(self.worktree))
+        files = self.files()
+        self.assertEqual(self.run_cloud()["status"], "head_moved")
+        self.assertEqual((self.files(), git(self.worktree, "log", "-1", "--format=%s")), (files, "person"))
+        self.assertEqual(self.run_cloud()["status"], "pending_job")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_patch_that_does_not_apply(self):
+        self.mode(raw_patch="diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1 +1 @@\n-zero\n+two\n")
+        self.assert_stop("apply_failed", 1)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_apply_that_fails_half_way_is_rolled_back_and_can_be_resumed(self):
+        locked = self.worktree / "src/locked"
+        locked.chmod(0o555)
+        self.addCleanup(lambda: locked.exists() and locked.chmod(0o755))
+        self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep/er; echo x > src/deep/er/new.txt;"
+                       "chmod +x src/tool.sh; echo x > src/locked/new.txt")
+        self.assert_stop("apply_failed", 1)
+        locked.chmod(0o755)
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual(len(self.calls()), 1)
+
+    def broken_after_apply(self, *names):
+        """Return a runner in which each named function raises once the patch is really in the worktree."""
+        return ("-c", f"import sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n"
+                      "from pathlib import Path\n"
+                      f"applied = Path({str(self.fake / 'really-applied')!r})\n"
+                      "def wrap(name, real):\n"
+                      "    def call(*args, **kwargs):\n"
+                      f"        if applied.exists() and name in {names!r}: raise RuntimeError({SECRET!r})\n"
+                      "        value = real(*args, **kwargs)\n"
+                      "        if name == 'git' and args[1] == 'apply' and len(args) == 3:\n"
+                      "            applied.write_text((Path(args[0]) / 'src/a.txt').read_text())\n"
+                      f"            if name in {names!r}: raise RuntimeError({SECRET!r})\n"
+                      "        return value\n"
+                      "    return call\n"
+                      "for name in ('git', 'matches', 'directory_mode'):\n"
+                      "    setattr(cloud_writer, name, wrap(name, getattr(cloud_writer, name)))\n"
+                      "raise SystemExit(cloud_writer.main())")
+
+    def test_an_unexpected_exception_while_applying_is_rolled_back(self):
+        applied = self.fake / "really-applied"
+        for name in ("git", "matches"):
+            with self.subTest(raises=name):
+                self.job.unlink(missing_ok=True)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                applied.unlink(missing_ok=True)
+                git(self.worktree, "reset", "-q", "--hard")
+                git(self.worktree, "clean", "-qfdx")
+                self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.txt")
+                before = self.fingerprint()
+                for _ in range(2):
+                    result = self.run_cloud(runner=self.broken_after_apply(name))
+                    self.assertEqual(applied.read_text(), "one\ntwo\n")
+                    self.assertEqual(self.fingerprint(), before)
+                    self.assertEqual((result["status"], self.state()), ("apply_failed", "submitted"), result)
+                    self.assertIn("rolled back", result["message"])
+                    self.assertEqual(len(self.calls()), 1)
+                    applied.unlink()
+                self.assertEqual(self.run_cloud()["status"], "applied")
+                self.assertEqual(len(self.calls()), 1)
+
+    def test_an_unexpected_exception_in_the_rollback_asks_for_an_inspection(self):
+        result = self.run_cloud(runner=self.broken_after_apply("matches", "directory_mode"))
+        self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+        self.assertIn("so did the rollback: inspect", result["message"])
+        self.assertEqual(self.run_cloud()["status"], "apply_failed")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_user_git_configuration_does_not_change_the_apply(self):
+        (self.home / ".gitconfig").write_text("[apply]\n\twhitespace = fix\n[core]\n\tautocrlf = true\n")
+        self.mode(work="printf 'trail  \\n' >> src/a.txt")
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual((self.worktree / "src/a.txt").read_bytes(), b"one\ntrail  \n")
+
+    # --- setup -------------------------------------------------------------------------------
+
+    def test_setup_needs_a_terminal_and_uploads_one_harmless_file(self):
+        command = [sys.executable, str(SCRIPT), "setup"]
+        refused = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(self.parsed(refused.returncode, refused.stdout)["status"], "setup_required")
+        self.assertEqual(self.calls(), [])
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        process = subprocess.Popen(command, env=self.env, stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        output = b""
+        while True:
+            try: data = os.read(master, 65536)
+            except OSError: break
+            if not data: break
+            output += data
+        self.assertEqual(self.parsed(process.wait(), output.decode())["status"], "setup_done")
+        call, = self.calls()
+        self.assertEqual((call["argv"], call["cwd"], call["tty"]),
+                         (["--cloud", "Reply with OK and stop."], str(self.upload), True))
+        self.assertEqual(len(call["listing"]), 2)
+        self.assertEqual(list(self.upload.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

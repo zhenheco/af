@@ -180,10 +180,16 @@ def require_number(value, name, minimum, integer=False):
 def validate_config(config):
     require_object(config, "config", FIELDS)
     roles = require_object(config.get("roles", {}), "roles")
-    settings = {"pi": {"provider", "model"}, "codex": {"profile"}, "claude": {"model"}, "gemini": {"model"}, "host": {"model"}}
+    settings = {"pi": {"provider", "model"}, "codex": {"profile"}, "claude": {"model"}, "gemini": {"model"}, "host": {"model"},
+                "claude-cloud": {"model", "account"}}
     for role, candidates in roles.items():
         if not isinstance(role, str) or not isinstance(candidates, list):
             raise ValueError("roles must map role names to candidate arrays")
+        clouds = [isinstance(item, dict) and item.get("via") == "claude-cloud" for item in candidates]
+        if role == "writer_cloud" and clouds != [True]:
+            raise ValueError("role writer_cloud must contain exactly one claude-cloud candidate")
+        if role != "writer_cloud" and any(clouds):
+            raise ValueError(f"role {role}: claude-cloud is only valid in role writer_cloud")
         for candidate in candidates:
             if not isinstance(candidate, dict):
                 raise ValueError(f"role {role} candidate must be an object")
@@ -198,6 +204,10 @@ def validate_config(config):
                 allowed.add("api_key_command")
             if via == "host":
                 allowed.add("agent")
+            if via == "claude-cloud":
+                allowed = required | {"via", "company"}
+                if set(candidate) - allowed:
+                    raise ValueError(f"role {role} claude-cloud candidate takes only via, model, account and company")
             if required is None or set(candidate) - allowed:
                 raise ValueError(f"role {role} candidate must use pi, codex, claude, gemini, or host settings")
             if any(not isinstance(candidate.get(key), str) or not candidate[key] for key in required):
