@@ -13,6 +13,8 @@ REVIEW_ROLES = {"small_review", "medium_review", "big_review"}
 
 # an allowlist, so that a candidate field added later (account, key command) cannot leak into the dispatch output
 SKIPPED_CANDIDATE_KEYS = ("via", "company", "provider", "model", "profile", "agent", "quota_provider")
+SHOWN_WINDOW = re.compile(r"(?:[^\W_]|[ ·.%()+/-]){1,40}")
+EMAIL = re.compile(r"[^\s@/]@[^\s@/]+\.[^\W\d_]{2,}")  # no "/", so "@cf/meta/llama-3.1" is a model name
 
 DEFAULT_QUOTA_URL = "http://127.0.0.1:3425/v1/magpie/quotas"
 
@@ -111,13 +113,17 @@ def skipped_before(role, config, selection, writer_company, reached):
         if any(item is c for c in selection["candidates"]): continue
         quota = next((q for q in selection.get("quota_skipped", []) if q["candidate"] is item), None)
         if quota:
-            detail = {"reason": "quota_ceiling", "window": quota["window"], "used": quota["used"],
+            window = quota["window"]  # unchecked feed data
+            shown = isinstance(window, str) and SHOWN_WINDOW.fullmatch(window)
+            detail = {"reason": "quota_ceiling", "window": window if shown else None, "used": quota["used"],
                       "ceiling": config["quota_ceiling_percent"]}
         elif selection["review"] == "independent" and not is_independent(item, writer_company):
             detail = {"reason": "not_independent"}
         else:
             detail = {"reason": "host_disabled" if item["via"] == "host" else "cli_not_found"}
-        skipped.append({"candidate": {key: item[key] for key in SKIPPED_CANDIDATE_KEYS if key in item}, **detail})
+        candidate = {key: None if EMAIL.search(item[key]) else item[key]
+                     for key in SKIPPED_CANDIDATE_KEYS if key in item}
+        skipped.append({"candidate": candidate, **detail})
     return skipped
 
 def add_select_parser(commands):

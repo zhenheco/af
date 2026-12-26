@@ -1272,11 +1272,14 @@ class DispatchCommandTests(unittest.TestCase):
 
     def without_pi(self):
         (self.bin / "pi").unlink()
-        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+        for tool in ("bash", "cat", "git", "python3", "sh"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.env["PATH"] = str(self.bin)
         self.assertIsNone(shutil.which("pi", path=self.env["PATH"]))
 
     def test_skipped_names_a_missing_cli(self):
         self.without_pi()
+        self.assertEqual(self.env["PATH"], str(self.bin))  # no machine folder, so an installed pi cannot matter
         self.write_config({"writer": [self.PI, self.CODEX]})
         result = self.dispatch()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1335,6 +1338,68 @@ class DispatchCommandTests(unittest.TestCase):
         for text in ("acct-id", "mail.invalid", "Private Name", "plan-", "zero-balance", "sk-", "window-owner",
                      "gateway-owner", "OWNER_ACCOUNT_TOKEN", "PrivateTool"):
             self.assertNotIn(text, result.stdout + result.stderr)
+
+    def dispatch_over(self, first, window="5 hours", encoding="utf-8"):
+        """Dispatch with `first` over the ceiling at `window`; return the result and its one skipped entry."""
+        server = self.quota_feed(alpha=[95])
+        server.body["data"][0]["windows"][0]["name"] = window
+        self.env["PYTHONIOENCODING"] = encoding
+        self.write_config({"writer": [{**first, "quota_provider": "alpha"}, self.CLAUDE]}, quota_ceiling_percent=80)
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        record = json.loads(result.stdout)
+        self.assertEqual([item["via"] for item in record["attempts"]], ["claude"])
+        [entry] = record["skipped"]
+        self.assertEqual((entry["reason"], entry["used"], entry["ceiling"]), ("quota_ceiling", 95, 80))
+        return result, entry
+
+    def test_skipped_withholds_a_window_name_of_unexpected_form(self):
+        for window, texts in (("owner@mail.invalid 5 hours", ["owner", "mail.invalid"]),
+                              ({"email": "owner@mail.invalid", "key": "sk-window"}, ["owner", "mail.invalid", "sk-window"]),
+                              ("x" * 41, ["x" * 41]), ("5 hours\n", ["5 hours"]), ("", [])):
+            with self.subTest(window=window):
+                result, entry = self.dispatch_over(self.PI, window)
+                for text in texts:
+                    self.assertNotIn(text, result.stdout + result.stderr)
+                self.assertIsNone(entry["window"])
+                self.assertEqual(entry["candidate"], {**self.PI, "quota_provider": "alpha"})
+
+    def test_skipped_withholds_a_profile_that_is_an_email(self):
+        result, entry = self.dispatch_over({**self.CODEX, "profile": "owner@mail.invalid"})
+        for text in ("owner", "mail.invalid"):
+            self.assertNotIn(text, result.stdout + result.stderr)
+        self.assertEqual(entry["candidate"], {**self.CODEX, "profile": None, "quota_provider": "alpha"})
+        self.assertEqual(entry["window"], "5 hours")
+
+    def test_skipped_keeps_ordinary_window_and_model_names(self):
+        for window in ("5 hours", "7 days", "7 days · Fable", "Free models", "Premium requests", "每週", "x" * 40):
+            with self.subTest(window=window):
+                self.assertEqual(self.dispatch_over(self.PI, window)[1]["window"], window)
+        for model in ("deepseek/deepseek-chat:free", "claude-opus-5-6[1m]", "@cf/meta/llama-3.1"):
+            with self.subTest(model=model):
+                self.assertEqual(self.dispatch_over({**self.PI, "model": model})[1]["candidate"]["model"], model)
+
+    def test_ascii_stdout_still_gets_the_result_with_a_non_ascii_window(self):
+        for window in ("每週", "7 days · Fable"):
+            with self.subTest(window=window):
+                result, entry = self.dispatch_over(self.PI, window, encoding="ascii")
+                self.assertTrue(result.stdout.isascii())
+                self.assertEqual(entry["window"], window)
+
+    def test_unpaired_surrogate_window_is_withheld(self):
+        for encoding in ("ascii", "utf-8"):
+            with self.subTest(encoding=encoding):
+                self.assertIsNone(self.dispatch_over(self.PI, "\ud800", encoding)[1]["window"])
+
+    def test_unprintable_company_in_a_skipped_candidate_still_gets_the_result(self):
+        for company, encoding in (("\ud800", "ascii"), ("\ud800", "utf-8"), ("月之暗面", "ascii")):
+            with self.subTest(company=company, encoding=encoding):
+                _, entry = self.dispatch_over({**self.PI, "company": company}, encoding=encoding)
+                self.assertEqual(entry["candidate"]["company"], company)
+
+    def test_utf8_stdout_prints_a_non_ascii_window_raw(self):
+        self.assertIn('"window": "每週"', self.dispatch_over(self.PI, "每週")[0].stdout)
 
     def over(self, candidate):
         """The skipped entry expected for a candidate whose provider the feed shows at 95 of 80 percent."""

@@ -208,7 +208,10 @@ def head_and_status(worktree):
 def emit(output, status):
     if output.get("attempts"):
         output["report_path"] = output["attempts"][-1]["log_paths"]["stdout"]
-    print(json.dumps(output, ensure_ascii=False))
+    try:
+        print(json.dumps(output, ensure_ascii=False))
+    except UnicodeEncodeError:  # raised before anything is written, so this is the only copy
+        print(json.dumps(output))
     return status
 
 def normalize_worker_commits(worktree, start, current):
