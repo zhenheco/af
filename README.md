@@ -138,13 +138,20 @@ Dispatch needs the paths the result may touch, as exact files or directories end
 bin/af dispatch --worktree "$W" --flow-id <id> --role writer_cloud --allow-files src/ tests/test_x.py --prompt "<task>"
 ```
 
-- **What is uploaded:** the files of `HEAD` as one commit without history, and the prompt. Uncommitted work is not uploaded. Both are scanned by gitleaks first, which is required here; repository allowlists, ignore files and `gitleaks:allow` comments do not count. Binary content is not scanned.
+Some repositories cannot be uploaded whole, for example because of many screenshots or false positives of the scanner. Add `--exclude-files PATH [PATH ...]` to name paths of `HEAD` that stay out of this upload:
+
+```sh
+bin/af dispatch --worktree "$W" --flow-id <id> --role writer_cloud --allow-files src/ --exclude-files docs/screenshots/ --prompt "<task>"
+```
+
+- **Excluded paths:** exact files, or directories ending in `/`, as spelled in `HEAD`; no wildcards (`[` is literal), no symlinks, and no overlap with `--allow-files`, also not in another case or Unicode form. The prompt names these paths, so their names are uploaded; their content is not, unless an uploaded file has the same content. Everything else is scanned as always. A result that touches an excluded path is refused as a whole. Leave out only what the task and its tests do not need, and do not use the list for a real secret: a person has to deal with that. It keeps paths out of this upload and does nothing else.
+- **What is uploaded:** the files of `HEAD`, without the excluded paths, as one commit without history, and the prompt. Uncommitted work is not uploaded. Both are scanned by gitleaks first, which is required here; repository allowlists, ignore files and `gitleaks:allow` comments do not count. Binary content is not scanned.
 - **What comes back:** a patch in the session transcript, treated as untrusted data. It is applied whole or not at all, and only when every path is allowed and clean in the worktree, no symlink or submodule is involved, and `HEAD` has not moved.
-- **Never submitted twice:** the job record is `<git-common-dir>/.af/cloud/<flow-id>/job.json`. After a `timeout`, `interrupted` or `fetch_failed` with a session, run the same command again: it fetches the same session. A changed prompt, model, allow list or `HEAD` stops with `pending_job`. Once a job is applied, the identical command (same prompt, model, allow list and `HEAD`) stops with `already_applied`, sends nothing and changes no file; a different request starts a new job. Only the last job is remembered. After `submission_unknown`, check https://claude.ai/code before moving the record away.
+- **Never submitted twice:** the job record is `<git-common-dir>/.af/cloud/<flow-id>/job.json`. After a `timeout`, `interrupted` or `fetch_failed` with a session, run the same command again: it fetches the same session. A changed prompt, model, allow list, exclude list or `HEAD` stops with `pending_job`. Once a job is applied, the identical command (same prompt, model, allow list, exclude list and `HEAD`) stops with `already_applied`, sends nothing and changes no file; a different request starts a new job. Only the last job is remembered. After `submission_unknown`, check https://claude.ai/code before moving the record away.
 - **Limits:** 100 MB compressed repository, a 100,000-byte prompt, 10 export chunks of 20,000 base64 characters (about 150 KB of compressed patch). A cloud change to a Git LFS file stops as `worktree_conflict` when the LFS filter is only in the global git config, which the script does not read. `af cleanup` does not remove `.af/cloud/`.
 - **Keep out of the cloud:** password vaults, production hosts, logged-in browsers or desktop apps, iOS packaging, Codex review, merging and releasing.
 
-`$AF_CLOUD_UPLOAD_DIR` (absolute) replaces the upload directory `~/.claude-cloud/af-upload/repo`; consent is per path, so run `setup` again after changing it. The script's status is in `cloud` in the dispatch output, and each stop has its own exit status.
+`$AF_CLOUD_UPLOAD_DIR` (absolute) replaces the upload directory `~/.claude-cloud/af-upload/repo`; consent is per path, so run `setup` again after changing it. The script's status is in `cloud` in the dispatch output, with the commit (`head`) and the `excluded` paths, and each stop has its own exit status.
 
 ## Orca coordinator handoff
 

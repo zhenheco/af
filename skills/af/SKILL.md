@@ -82,6 +82,8 @@ Cloud writer: only when the owner explicitly asks for the cloud, and only when `
 af dispatch --worktree "$W" --flow-id <id> --role writer_cloud --allow-files src/ tests/test_x.py --prompt "<task>" > "$S/cloud-1.json"
 ```
 
+When the upload stops because of files the task does not need (many screenshots, scanner false positives), add `--exclude-files docs/screenshots/`: exact files or directories ending in `/` that are in `HEAD` and do not overlap `--allow-files`. Exclude only paths that neither the task nor its tests need, and name the tests to run in the prompt. Never exclude a real secret to get past the scan: list real findings to the owner. Repeat the same list when you run the command again.
+
 Commit first what the cloud must see: it gets the files of `HEAD`, without history or uncommitted work. Read `cloud.status` in the output. `applied`: the result is uncommitted in `W`; test and review it like any writer's. `already_applied`: this identical request was applied before and nothing was sent now; look for its result in `W` and do not resubmit. `timeout`, `interrupted`, `fetch_failed`: run the identical command again; it fetches the same session. `submission_unknown`, `pending_job`, or a `cloud` of `null`: never resubmit and never move the job record yourself; report `cloud.message` to the owner. `setup_required`, `login_expired`: the owner must act in a terminal. Every other stop status: report `cloud.message` and stop; never submit again. Never send work that needs password vaults, production hosts, logged-in browsers or desktop apps, iOS packaging, Codex review, merging or releasing.
 
 When a prompt lives in a file, quote the substitution: `--prompt "$(cat "$S/prompt.md")"`.
