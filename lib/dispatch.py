@@ -208,11 +208,10 @@ def head_and_status(worktree):
 def emit(output, status):
     if output.get("attempts"):
         output["report_path"] = output["attempts"][-1]["log_paths"]["stdout"]
-    try:
-        print(json.dumps(output, ensure_ascii=False))
-    except UnicodeEncodeError:  # raised before anything is written, so this is the only copy
-        if "skipped" not in output: raise
-        print(json.dumps(output))
+    line = json.dumps({key: value for key, value in output.items() if key != "skipped"}, ensure_ascii=False)
+    if "skipped" in output:  # ASCII only and last, so it can never break a stdout that can print the other fields
+        line = f'{line[:-1]}, "skipped": {json.dumps(output["skipped"])}}}'
+    print(line)
     return status
 
 def normalize_worker_commits(worktree, start, current):

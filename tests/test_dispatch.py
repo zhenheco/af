@@ -1368,13 +1368,16 @@ class DispatchCommandTests(unittest.TestCase):
                 self.assertIsNone(entry["window"])
                 self.assertEqual(entry["candidate"], {**self.PI, "quota_provider": "alpha"})
 
-    def test_skipped_withholds_a_profile_that_is_an_email(self):
-        for domain in ("mail.invalid", "intranet", "163.invalid"):
-            with self.subTest(domain=domain):
-                result, entry = self.dispatch_over({**self.CODEX, "profile": f"owner@{domain}"})
-                for text in ("owner", domain):
+    def test_skipped_withholds_a_candidate_value_with_an_at_sign(self):
+        for key, value in (("profile", "owner@mail.invalid"), ("profile", "owner@intranet"),
+                           ("profile", "employee@1corp"), ("profile", "dev@192.168.1.25"),
+                           ("model", "@cf/meta/llama-3.1"), ("model", "claude-opus-4@20250514")):
+            with self.subTest(value=value):
+                first = {**(self.CODEX if key == "profile" else self.PI), key: value}
+                result, entry = self.dispatch_over(first)
+                for text in (value, value.split("@")[1]):
                     self.assertNotIn(text, result.stdout + result.stderr)
-                self.assertEqual(entry["candidate"], {**self.CODEX, "profile": None, "quota_provider": "alpha"})
+                self.assertEqual(entry["candidate"], {**first, key: None, "quota_provider": "alpha"})
                 self.assertEqual(entry["window"], "5 hours")
 
     def test_skipped_keeps_ordinary_window_and_model_names(self):
@@ -1382,8 +1385,7 @@ class DispatchCommandTests(unittest.TestCase):
                        "7 days · Opus 4.5", "a b c d e 1234.56%", "x" * 12):
             with self.subTest(window=window):
                 self.assertEqual(self.dispatch_over(self.PI, window)[1]["window"], window)
-        for model in ("deepseek/deepseek-chat:free", "claude-opus-5-6[1m]", "@cf/meta/llama-3.1",
-                      "claude-opus-4@20250514"):
+        for model in ("deepseek/deepseek-chat:free", "claude-opus-5-6[1m]"):
             with self.subTest(model=model):
                 self.assertEqual(self.dispatch_over({**self.PI, "model": model})[1]["candidate"]["model"], model)
 
@@ -1399,24 +1401,21 @@ class DispatchCommandTests(unittest.TestCase):
             with self.subTest(encoding=encoding):
                 self.assertIsNone(self.dispatch_over(self.PI, "\ud800", encoding)[1]["window"])
 
-    def test_unprintable_company_in_a_skipped_candidate_still_gets_the_result(self):
-        for company, encoding, shown in (("\ud800", "ascii", None), ("\ud800", "utf-8", None),
-                                         ("月之暗面", "ascii", "月之暗面")):
-            with self.subTest(company=company, encoding=encoding):
-                _, entry = self.dispatch_over({**self.PI, "company": company}, encoding=encoding)
-                self.assertEqual(entry["candidate"]["company"], shown)
+    def test_ascii_stdout_still_gets_the_result_with_a_non_ascii_company_in_a_skipped_candidate(self):
+        _, entry = self.dispatch_over({**self.PI, "company": "月之暗面"}, "每週", encoding="ascii")
+        self.assertEqual((entry["candidate"]["company"], entry["window"]), ("月之暗面", "每週"))
 
-    def test_utf8_mode_stdout_stays_valid_utf8_with_a_surrogate_in_a_skipped_candidate(self):
-        self.env.pop("PYTHONIOENCODING", None)  # it would replace the surrogateescape handler of UTF-8 mode
-        self.env["PYTHONUTF8"] = "1"
+    def test_surrogate_in_a_skipped_candidate_is_shown_escaped(self):
         first = {**self.PI, "company": "\udc80"}
         self.configure_over(first, self.CLAUDE, over=first)
-        result = subprocess.run([str(ROOT / "bin" / "af"), "dispatch", "--repo", str(self.worktree),
-                                 "--flow-id", "dispatch-001", "--role", "writer", "--prompt", "do it"],
-                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        record = json.loads(result.stdout.decode("utf-8"))
-        self.assertEqual(record["skipped"], [self.over({**self.PI, "company": None})])
+        self.env.pop("PYTHONIOENCODING", None)  # it would replace the surrogateescape handler of UTF-8 mode
+        for env in ({"PYTHONIOENCODING": "ascii"}, {"PYTHONIOENCODING": "utf-8"}, {"PYTHONUTF8": "1"}):
+            with self.subTest(env=env):
+                result = subprocess.run([str(ROOT / "bin" / "af"), "dispatch", "--repo", str(self.worktree),
+                                         "--flow-id", "dispatch-001", "--role", "writer", "--prompt", "do it"],
+                                        env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout.decode("utf-8"))["skipped"], [self.over(first)])
 
     def test_ascii_stdout_still_fails_for_an_output_without_skipped(self):
         self.configure_over(self.PI, over=self.PI, window="每週")
@@ -1424,8 +1423,41 @@ class DispatchCommandTests(unittest.TestCase):
         result = self.dispatch()
         self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
 
-    def test_utf8_stdout_prints_a_non_ascii_window_raw(self):
-        self.assertIn('"window": "每週"', self.dispatch_over(self.PI, "每週")[0].stdout)
+    def test_ascii_stdout_still_fails_for_a_non_ascii_field_other_than_skipped(self):
+        self.env["PYTHONIOENCODING"] = "ascii"
+        self.write_config({"writer": [{**self.PI, "company": "月之暗面"}]})
+        result = self.dispatch()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+
+    def test_ascii_stdout_still_fails_for_a_host_handoff_with_a_non_ascii_prompt(self):
+        self.env["PYTHONIOENCODING"] = "ascii"
+        self.write_config({"writer": [self.HOST]})
+        result = self.dispatch("修正測試")
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+
+    def test_skipped_is_the_last_key_in_ascii_and_other_fields_stay_raw(self):
+        self.env["PYTHONIOENCODING"] = "utf-8"
+        self.configure_over(self.PI, {**self.CLAUDE, "company": "月之暗面"}, over=self.PI, window="每週")
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"company": "月之暗面"', result.stdout)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["skipped"], [{**self.over(self.PI), "window": "每週"}])
+        self.assertEqual(list(record)[-2:], ["report_path", "skipped"])
+        self.assertTrue(result.stdout.endswith(f', "skipped": {json.dumps(record["skipped"])}}}\n'), result.stdout)
+
+    def test_skipped_shows_an_infinite_used_as_null(self):
+        big = 10 ** 400
+        for raw, used in (("1e309", None), (str(big), big)):
+            with self.subTest(raw=raw[:5]):
+                self.quota_feed().body = (
+                    '{"data": [{"provider": "alpha", "windows": [{"name": "5 hours", "used": %s}]}]}' % raw).encode()
+                self.write_config({"writer": [{**self.PI, "quota_provider": "alpha"}, self.CLAUDE]},
+                                  quota_ceiling_percent=80)
+                result = self.dispatch()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("Infinity", result.stdout)
+                self.assertEqual(json.loads(result.stdout)["skipped"], [{**self.over(self.PI), "used": used}])
 
     def over(self, candidate):
         """The skipped entry expected for a candidate whose provider the feed shows at 95 of 80 percent."""
@@ -1481,10 +1513,12 @@ class DispatchCommandTests(unittest.TestCase):
         result = self.dispatch()
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertEqual(json.loads(result.stdout)["skipped"], [self.over(self.CODEX)])
+        self.assertEqual(list(json.loads(result.stdout))[-1], "skipped")
 
     def test_skipped_is_in_the_output_of_the_cloud_writer(self):
         _, output, _ = self.cloud_invocation("print('{}')\n")
         self.assertEqual(output["skipped"], [])
+        self.assertEqual(list(output)[-1], "skipped")
 
     def test_select_output_has_no_skipped_key(self):
         self.configure_over(self.PI, self.CODEX, over=self.PI)

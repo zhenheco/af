@@ -14,8 +14,6 @@ REVIEW_ROLES = {"small_review", "medium_review", "big_review"}
 # an allowlist, so that a candidate field added later (account, key command) cannot leak into the dispatch output
 SKIPPED_CANDIDATE_KEYS = ("via", "company", "provider", "model", "profile", "agent", "quota_provider")
 WINDOW_NUMBER = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,2})?%?")
-# "name@host", "name@1host.tld" or a surrogate; "@cf/meta/llama-3.1" and "claude-opus-4@20250514" are model names
-WITHHELD_VALUE = re.compile(r"[^\s@/]@(?:[^\W\d_]|[^\s@/]+\.[^\W\d_]{2,})|[\ud800-\udfff]")
 
 DEFAULT_QUOTA_URL = "http://127.0.0.1:3425/v1/magpie/quotas"
 
@@ -121,13 +119,14 @@ def skipped_before(role, config, selection, writer_company, reached):
         quota = next((q for q in selection.get("quota_skipped", []) if q["candidate"] is item), None)
         if quota:
             window = quota["window"] if is_window_name(quota["window"]) else None
-            detail = {"reason": "quota_ceiling", "window": window, "used": quota["used"],
+            used = None if quota["used"] == float("inf") else quota["used"]  # Infinity is not valid JSON
+            detail = {"reason": "quota_ceiling", "window": window, "used": used,
                       "ceiling": config["quota_ceiling_percent"]}
         elif selection["review"] == "independent" and not is_independent(item, writer_company):
             detail = {"reason": "not_independent"}
         else:
             detail = {"reason": "host_disabled" if item["via"] == "host" else "cli_not_found"}
-        candidate = {key: None if WITHHELD_VALUE.search(item[key]) else item[key]
+        candidate = {key: None if "@" in item[key] else item[key]
                      for key in SKIPPED_CANDIDATE_KEYS if key in item}
         skipped.append({"candidate": candidate, **detail})
     return skipped
