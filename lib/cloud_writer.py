@@ -55,6 +55,8 @@ STATUS_SECONDS = 20
 MAX_FETCH_FAILURES = 5
 QUOTA_WINDOWS = ("5 hours", "7 days")
 QUOTA_MAX_AGE = timedelta(minutes=5)
+READ_AT_RE = re.compile(r"(\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d)(?:\.(\d{1,6})(\d*))?"
+                        r"(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.ASCII)  # RFC 3339
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 MARKER = "af-cloud-upload"
 IDENTITY = {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (
@@ -339,13 +341,16 @@ def is_text_list(value):
 
 class Job:
     def __init__(self, directory):
-        self.path = directory / "job.json"
+        self.path = self.file = directory / "job.json"  # file: where the record is, so that a message names it
+        self.kept = directory / "job.previous.json"  # the finished job, until the next one has a session
         self.record = {}
 
     def load(self):
-        """Read the record; anything unreadable counts as a submission nobody can account for."""
+        """Read the record, without one the kept record; anything unreadable counts as a submission nobody can account
+        for."""
+        self.file = self.path if present(self.path) else self.kept
         try:
-            text = self.path.read_bytes()
+            text = self.file.read_bytes()
         except FileNotFoundError:
             return
         try:
@@ -357,6 +362,7 @@ class Job:
                 and all(isinstance(record[key], str) for key in ("nonce", "head", "base", "request")))
             known = known and all(is_text_list(record.get(key, [])) for key in ("excluded", "files")) and all(
                 isinstance(record.get(key, ""), str) for key in ("source", "checkpoint", "patch_sha256"))
+            known = known and (state == "applied" or self.file == self.path)
         except (ValueError, KeyError, TypeError):
             known = False
         self.record = record if known else {"state": "submitting"}
@@ -367,11 +373,18 @@ class Job:
 
     def save(self, **changes):
         self.record = {**self.record, **changes}
+        self.file = self.path
         write_private(self.path, json.dumps(self.record, indent=1).encode())
 
+    def keep(self):
+        """Keep the record of a finished job while the next submission may still turn out to be none."""
+        if self.state == "applied": write_private(self.kept, json.dumps(self.record, indent=1).encode())
+
     def forget(self):
+        """Drop a submission that did not happen: the finished job before it counts again."""
         self.record = {}
-        self.path.unlink(missing_ok=True)
+        if present(self.kept): os.replace(self.kept, self.path)
+        else: self.path.unlink(missing_ok=True)
         sync_directory(self.path.parent)
 
 
@@ -383,7 +396,7 @@ def valid_segments(segments):
     try:
         return isinstance(segments, list) and bool(segments) and all(
             isinstance(segment, dict) and segment.keys() == {"title", "task"} and all(map(text, segment.values()))
-            and len(segment["title"].splitlines()) == 1 for segment in segments)
+            and segment["title"].splitlines() == [segment["title"]] for segment in segments)
     except UnicodeEncodeError:
         return False
 
@@ -392,8 +405,7 @@ def read_segments(path):
         segments = json.loads(Path(path).read_bytes())
     except (OSError, ValueError, RecursionError):
         segments = None
-    # Not in valid_segments: a plan of an older version may have a title that ends in a line break.
-    if not valid_segments(segments) or any(segment["title"].splitlines() != [segment["title"]] for segment in segments):
+    if not valid_segments(segments):
         raise Stop("invalid_request", '--segments must name a readable JSON file: a list of {"title", "task"}, both '
                                       "non-empty text, the title on one line")
     return segments
@@ -466,10 +478,23 @@ def cloud_work_is_live(directory):
     except Stop:
         return True
 
+def real_job_directory(directory, create=True):
+    """Stop when .af, its cloud folder or the flow's folder in it is a symlink or anything else but a directory: two
+    flows could share one record. Return whether all three are there, which create makes sure of."""
+    for path in (directory.parents[1], directory.parent, directory):
+        if create:
+            with contextlib.suppress(FileExistsError): path.mkdir(mode=0o700 if path == directory else 0o777)
+        mode = directory_mode(path)
+        if mode is None: return False
+        if mode is False:
+            raise Stop("invalid_request", *printable([f"{path} is not a real directory, and af does not follow a "
+                                                       "symlink there: move it away"]))
+    return True
+
 @contextlib.contextmanager
 def no_cloud_work(directory):
     """Keep cloud runs and handovers of the flow out while a local writer works; stop when there is cloud work."""
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    real_job_directory(directory)
     with lock(directory / "lock", BUSY, kind=fcntl.LOCK_SH):  # shared: local writers do not exclude each other
         if cloud_work_is_live(directory): raise Stop("pending_job", "the flow has unfinished cloud work")
         yield
@@ -518,12 +543,14 @@ def check_quota(email, team, ceiling):
     row, = rows
     if any(row.get(key) not in (None, False) for key in ("readError", "error")):
         refuse("the quota of the cloud account could not be read just now")
+    now = datetime.now(timezone.utc)
     try:  # before Python 3.11 fromisoformat knows no Z and only 3 or 6 digits of a second
-        read_at = re.sub(r"\.(\d+)", lambda match: f".{match[1]:0<6.6}", row.get("readAt")).replace("Z", "+00:00")
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(read_at)
-    except (TypeError, ValueError):  # also a time without an offset
+        seconds, digits, beyond, offset = READ_AT_RE.fullmatch(row.get("readAt")).groups(default="")
+        age = now - datetime.fromisoformat(f"{seconds}.{digits:0<6}{offset.replace('Z', '+00:00')}")
+    except (AttributeError, TypeError, ValueError):
         refuse("the quota list does not say when the quota of the cloud account was read")
-    if not timedelta(0) <= age <= QUOTA_MAX_AGE:
+    # Digits beyond microseconds are cut, so the true age is a little less: 0 would be a time in the future.
+    if not timedelta(microseconds=bool(beyond.strip("0"))) <= age <= QUOTA_MAX_AGE:
         refuse("the quota of the cloud account was not read within the last 5 minutes")
     windows = row.get("windows") if isinstance(row.get("windows"), list) else []
     for name in QUOTA_WINDOWS:
@@ -775,7 +802,7 @@ def submit(prompt, model, repo, job, deadline):
 
 def unknown_message(job):
     return ("it is not known whether a cloud session was created, so af will not submit again: check "
-            f"https://claude.ai/code, then move {job.path} away")
+            f"https://claude.ai/code, then move {job.file} away")
 
 def full_prompt(task, entries, excluded, source, base, nonce, name="the prompt"):
     """Return the complete text for one session, or stop when it is over the limit."""
@@ -809,6 +836,7 @@ def prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request
                 if finished: save_plan(directory, finished, PREVIOUS_PLAN)
                 else: (directory / PREVIOUS_PLAN).unlink(missing_ok=True)  # of a plan somebody moved away
             if plan: save_plan(directory, plan)  # first, so no submitted segment is without its plan
+            job.keep()
             job.record = {}
             job.save(state="submitting", session=None, nonce=nonce, head=head, source=source, base=base,
                      request=request, excluded=excluded)
@@ -1048,19 +1076,20 @@ def record_before(root, changes, committed, source):
     for entry in git(root, "ls-files", "-s", "-z").split(b"\0")[:-1]:
         details, _, name = entry.partition(b"\t")
         index.setdefault(os.fsdecode(name), []).append(tuple(details.decode().split(" ")))
-    # A file an earlier segment deleted is still in the index, but it is not in the way.
-    there = {name for name in index if name in source or name not in committed}
+    def as_committed(path):
+        mode, _, blob = committed.get(path, "  ").split(" ")
+        return [(mode, blob, "0")] if mode else []
+    # A file an earlier segment deleted is still in the index; as committed it is not in the way.
+    there = {name for name, staged in index.items() if name in source or staged != as_committed(name)}
     there_parents = {parent for name in there for parent in parents(name)}
     files, folders = {}, {}
     for path, (old_mode, _, old_blob, _) in changes.items():
         for parent in parents(path): folders.setdefault(parent, directory_mode(root / parent))
         new = old_mode == "000000"
-        mode, _, blob = committed.get(path, "  ").split(" ")
-        staged = [(mode, blob, "0")] if mode else []
         in_the_way = new and (path in there_parents or any(parent in there for parent in parents(path)))
         clean = all(folders[parent] is not False for parent in parents(path))
         if clean: files[path] = read_file(root / path)
-        if (not clean or in_the_way or index.get(path, []) != staged
+        if (not clean or in_the_way or index.get(path, []) != as_committed(path)
                 or not matches(root, path, files[path], old_mode, old_blob)):
             raise Stop("worktree_conflict", "a path the result touches is not clean in the worktree; nothing was changed")
     return files, folders
@@ -1180,20 +1209,32 @@ def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
 
     check_head(root, flow_id, head)
     job.save(state="applying", **record)
-    finished = False
-    try:
-        git(root, "apply", str(patch_path))
-        finished = True
-        done = all(matches(root, path, read_file(root / path), new_mode, new_blob)
-                   for path, (_, new_mode, _, new_blob) in changes.items())
-    except Exception:  # no kind of failure may leave half a patch behind
-        done = False
-    if not done:
-        if not restore(root, files, folders, written, finished):
+    def moved():
+        try:
+            check_head(root, flow_id, head)
+        except Stop as stop:
+            return stop
+        except Exception:
+            return Stop("apply_failed", "HEAD could not be checked; what was applied is rolled back. The same "
+                                        "command later tries again")
+    problem = moved()  # again: the save takes time
+    if not problem:
+        finished = done = False
+        try:
+            git(root, "apply", str(patch_path))
+            finished = True
+            done = all(matches(root, path, read_file(root / path), new_mode, new_blob)
+                       for path, (_, new_mode, _, new_blob) in changes.items())
+        except Exception:  # no kind of failure may leave half a patch behind
+            pass
+        problem = moved() or (None if done else Stop(
+            "apply_failed", "the apply failed and was rolled back; the same command later tries again"))
+        if problem and not restore(root, files, folders, written, finished):
             raise Stop("apply_failed", f"the apply failed and so did the rollback: inspect {root}, then move "
                                        f"{job.path} away")
+    if problem:
         job.save(state="submitted")
-        raise Stop("apply_failed", "the apply failed and was rolled back; the same command later tries again")
+        raise problem
     job.save(state="applied")
     return sorted(changes)
 
@@ -1210,6 +1251,9 @@ def find_worktree(args):
         raise Stop("invalid_request", "--worktree is not a git worktree with a commit") from None
     if root != Path(args.worktree).resolve(): raise Stop("invalid_request", "--worktree must be the worktree root")
     return root, head, common / ".af" / "cloud" / args.flow_id
+
+def record_files(job, *others):
+    return " and ".join(str(path) for path in (job.path, job.kept, *others) if present(path))
 
 def applying_message(root, job):
     return f"a former run died while applying: inspect {root}, then move {job.path} away"
@@ -1231,6 +1275,7 @@ def run_step(args, root, prompt, entries, excluded, job, plan, request, head, de
                                deadline)
     finally:
         result["session"] = job.record.get("session")
+    job.kept.unlink(missing_ok=True)  # also what a run left that was killed right after its submission
     lines = wait_for_result(job, directory, deadline, fresh=not resumed)
     patch = read_export(lines, job.record["nonce"], job.record["base"])
     result["patch_sha256"] = sha256(patch)
@@ -1268,9 +1313,10 @@ def run_job(args, result):
         # Only a list that is not empty counts: jobs of the version without it must still resume.
         requests = [sha256(json.dumps([prompt, entries, args.model, head, *([excluded] if excluded else [])]).encode())]
 
+    real_job_directory(directory, create=False)
     job = Job(directory)
     if not present(job.path): upload_directory()  # a refused path must not leave a job directory behind
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    real_job_directory(directory)
     directory.chmod(0o700)
     result["job"] = str(job.path)
     with lock(directory / "lock", BUSY):
@@ -1301,10 +1347,10 @@ def run_job(args, result):
         if plan and not unfinished(plan) and not recorded:
             raise Stop("already_applied", "all segments of this identical plan were already applied to the worktree; "
                                           "nothing was sent or changed. To send them again, move "
-                                          f"{job.path} and plan.json beside it away")
+                                          f"{record_files(job, directory / 'plan.json')} away")
         if not plan and job.state == "applied" and job.record["request"] == requests[0]:
             raise Stop("already_applied", "the result of this identical request was already applied to the worktree; "
-                                          f"nothing was sent or changed. To send it again, move {job.path} away")
+                                          f"nothing was sent or changed. To send it again, move {record_files(job)} away")
         if not plan:
             paths = run_step(args, root, prompt, entries, excluded, job, None, requests[0], head, deadline, result)
             result["files"] = [os.fsencode(path).decode(errors="replace") for path in paths]
@@ -1349,22 +1395,25 @@ def run_handover(args, result):
         raise Stop("invalid_request", "the flow id is invalid") from None
     root, _, directory = find_worktree(args)
     nothing = Stop("invalid_request", "this flow has no unfinished cloud work to hand over")
-    if not directory.is_dir(): raise nothing
+    if not real_job_directory(directory, create=False): raise nothing
     job = Job(directory)
     result["job"] = str(job.path)
     with lock(directory / "lock", BUSY):
         job.load()
         if job.state == "applying": raise Stop("apply_failed", applying_message(root, job))
         if job.state == "submitting" and "request" not in job.record:
-            raise Stop("submission_unknown", f"the job record is damaged: inspect it, then move {job.path} away")
+            raise Stop("submission_unknown", f"the job record is damaged: inspect it, then move {job.file} away")
         plan = binding_plan(directory, job)
         if job.state != "void":
-            plan = record_done(directory, job, plan)
-            if not is_live(job, plan): raise nothing
+            applied = with_applied(job, plan)
+            live = is_live(job, applied or plan)
+            if not (live or applied): raise nothing
             # Not the commit: after one the run cannot continue, and this is the way out.
             if git(root, "rev-parse", "--symbolic-full-name", "HEAD").decode().strip() != f"refs/heads/af/{args.flow_id}":
                 raise Stop("head_moved", f"the worktree is not on af/{args.flow_id}")
-            if unfinished(plan): check_finished(root, plan)
+            if applied or unfinished(plan): check_finished(root, applied or plan)
+            plan = record_done(directory, job, plan)  # only now: a conflict leaves both records as they are
+            if not live: raise nothing
             job.save(state="void")  # before anything is printed: from here on no cloud result is taken
         if not unfinished(plan): plan = None  # an older, finished plan: the job was a single task
         result.update(session=job.record.get("session"), head=plan["head"] if plan else job.record.get("head"),
