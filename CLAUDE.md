@@ -2,7 +2,7 @@
 
 ### 規則
 
-- af 專案的 skills/af/SKILL.md 約定：必須與其唯讀來源（擁有者 vault 的 skill 文字）逐位元組相同；若測試因複製的文字描述了本 repo 不成立的事而失敗，要回報不一致，不可直接改 SKILL.md。2026-11-12 曾在更名時被改動，之後換成擁有者 vault 現行文字外加一句，是否仍逐位元組相同未記錄，屬待查項目。（why：從 Hindsight 知識頁 Conventions and patterns 萃取（2026-11-13）；記錄於 2026-11-13）
+- af 專案的 skills/af/SKILL.md 約定：本 repo 的 skills/af/SKILL.md 是完整版，一律透過本 repo 的 PR 修改。magpie Library 的副本（$HOME/.config/magpie/library/skills/af/SKILL.md）與 CC Cli 的副本（擁有者 vault 的 agents-skills/af/SKILL.md）是另外改寫的精簡版，只有這兩份必須彼此逐位元組相同；不可用本 repo 的版本覆蓋它們。（取代 2026-11-13 的舊規則；記錄於 2026-12-26）
 - af 專案命名決策：擁有者於 2026-11-12 決定專案名稱統一為「af」，移除第二個名稱「af-lite」（文件、程式碼、路徑皆是）。目錄與檔名未更名、行為不變。之後文件與程式碼不得再出現 af-lite。（why：從 Hindsight 知識頁 Key decisions and rationale 萃取（2026-11-13）；記錄於 2026-11-13）
 - af 專案 gate 自動合併規則（2026-11-06 起）：已完成的 flow 由 gate 自動合併，但付款類 diff 一律留給擁有者決定；合併後刪除遠端分支時，刪除以已證明的 SHA 為租約（leased）；推送過的分支絕不視為已合併。gate merge 會用 --match-head-commit 做 squash merge，合併後自動移除 flow 的 worktree 與分支（2026-11-12）。（why：從 Hindsight 知識頁 Key decisions and rationale 萃取（2026-11-13）；記錄於 2026-11-13）
 - af 專案 cleanup 規則（af cleanup --worktrees）：對 active flow，cleanup 本身不刪任何東西，只判斷是否關閉紀錄，移除走既有的 completed-flow 路徑 remove_flow(repo, id)。關閉條件須有 PR 證明：分支存在時，MERGED 的 PR 必須正好在本地分支 tip，且 worktree 乾淨、HEAD 在該 tip；分支已消失時，MERGED PR 的 head 分支須為 af/<id> 且無已註冊的 worktree。所有條件在 edit_flow 鎖內由 closing_blocker 一次判定（gh 查詢在鎖外）。對 active flow，祖先關係（ancestry）絕不算合併證明（剛開始、無 commit 的 flow 是 base 的祖先）；completed flow 仍可用祖先證明。被否決的方案：用 expected_tip 參數搭配 git update-ref -d 再 detach HEAD，因為可能讓 commit 變成不可達，remove_flow 因此還原為 a759587 的形式。文件不得宣稱「commit 永不遺失」，只能說關閉 active flow 不刪除任何東西、移除沿用 completed-flow 路徑與其檢查、已 commit 到 flow 分支的工作由原子 compare-and-delete 保留。（why：從 Hindsight 知識頁 Key decisions and rationale 萃取（2026-11-13）；記錄於 2026-11-13）

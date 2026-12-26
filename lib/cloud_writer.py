@@ -291,6 +291,11 @@ def check_excluded(tree, entries, excluded):
             raise Stop("invalid_request", f"--exclude-files {entry} overlaps an --allow-files entry")
         if tree.get(entry, "").startswith("120000 "):
             raise Stop("invalid_request", f"--exclude-files {entry} is a symlink in HEAD")
+        module = next((path for path in parents(entry) if tree.get(path, "").startswith("160000 ")), None)
+        if module:
+            raise Stop("invalid_request", f"--exclude-files {entry} is not a path of HEAD: a submodule is one entry in "
+                                          "HEAD, its files are not part of this repo and are not uploaded; name it as "
+                                          f"`{module}`, without a trailing /")
         if not any(covered(path, [entry]) for path in tree):
             raise Stop("invalid_request", f"--exclude-files {entry} is not in HEAD; the spelling must be exact and a "
                                           "directory must end in /")
@@ -763,7 +768,7 @@ def checked_patch(root, tree, work):
     env = {"GIT_INDEX_FILE": str(work / "index"), "GIT_OBJECT_DIRECTORY": str(work / "objects")}
     return git(root, "diff-index", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
                "--no-textconv", "--no-color", "--no-relative", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
-               tree, env=env)
+               "--ignore-submodules=none", tree, env=env)
 
 def check_scope(changes, entries, excluded):
     if any(overlaps(path, entry) for path in changes for entry in excluded):
