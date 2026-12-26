@@ -199,6 +199,8 @@ python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(open(d.get("r
 
 Check `via` first. When `via` is `host`, the fresh subagent's reply is the report, and a `report_path` (if present) belongs to an earlier failed CLI attempt (a host handoff after quota failover carries those attempts), not to the review.
 
+When the worker is not the one `af select` showed, read `skipped` in the dispatch JSON: dispatch selects again on its own, and this lists each earlier candidate it dropped and why (`[]` = none skipped, missing = not recorded; for several accounts one account's window is shown although all were over). af keeps no copy, so the redirected file is the only record.
+
 Parallel reviews: in af versions after e62b82f, each attempt gets its own log files (pid plus a random token, created exclusively), so two read-only review dispatches for the same flow may run in parallel:
 
 ```sh
