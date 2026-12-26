@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 from pathlib import Path
@@ -121,10 +122,34 @@ class ChooseQuotaTests(unittest.TestCase):
         self.serve(self.data({"provider": "codex", "windows": [W("5 hours", "99"), W("7 days", None), W("x", True)]}))
         self.assertEqual(self.run_choose(self.pair())["selected"]["model"], "a")
 
-    def test_any_account_over_ceiling_skips(self):
-        self.serve(self.data({"provider": "codex", "windows": [W("5 hours", 5)]},
-                             {"provider": "codex", "windows": [W("5 hours", 90)]}))
-        self.assertEqual(self.run_choose(self.pair())["selected"]["model"], "b")
+    def choose_each_order(self, *accounts):
+        """Return the result for every feed order of the codex accounts, each given as its windows."""
+        results = []
+        for order in itertools.permutations(accounts):
+            self.serve(self.data(*({"provider": "codex", "windows": windows} for windows in order)))
+            results.append(self.run_choose(self.pair()))
+        return results
+
+    def assert_skipped(self, result, window, used):
+        self.assertEqual(result["selected"]["model"], "b")
+        self.assertEqual([(s["window"], s["used"]) for s in result["quota_skipped"]], [(window, used)])
+
+    def test_one_usable_account_keeps_candidate(self):
+        for accounts in (([W("5 hours", 5)], [W("5 hours", 90)]),
+                         ([W("5 hours", 93)], [W("5 hours", 0)], [W("5 hours", 10)])):
+            for result in self.choose_each_order(*accounts):
+                self.assertEqual(result["selected"]["model"], "a")
+                self.assertNotIn("quota_skipped", result)
+
+    def test_all_accounts_over_ceiling_skips_and_reports_lowest_account(self):
+        # 85 is the lowest window, but its account is reported by its first over window (95)
+        for result in self.choose_each_order([W("5 hours", 95), W("7 days", 85)], [W("5 hours", 10), W("7 days", 90)]):
+            self.assert_skipped(result, "7 days", 90)
+
+    def test_accounts_full_on_different_windows_skip(self):
+        # also a tie on used: the window name decides
+        for result in self.choose_each_order([W("5 hours", 100), W("7 days", 0)], [W("5 hours", 0), W("7 days", 100)]):
+            self.assert_skipped(result, "5 hours", 100)
 
     def test_balance_with_positive_amount_keeps_candidate(self):
         for balance in ("5761.98 credits", "$12.40", "1.2K credits", "¥193.45 · $0.00"):
@@ -141,6 +166,11 @@ class ChooseQuotaTests(unittest.TestCase):
 
     def test_balance_is_per_account(self):
         self.serve(self.data({"provider": "codex", "balance": "9 credits", "windows": [W("5 hours", 100)]},
+                             {"provider": "codex", "windows": [W("5 hours", 100)]}))
+        result = self.run_choose(self.pair())
+        self.assertEqual(result["selected"]["model"], "a")
+        self.assertNotIn("quota_skipped", result)
+        self.serve(self.data({"provider": "codex", "balance": "0 credits", "windows": [W("5 hours", 100)]},
                              {"provider": "codex", "windows": [W("5 hours", 100)]}))
         self.assertEqual(self.run_choose(self.pair())["selected"]["model"], "b")
 
