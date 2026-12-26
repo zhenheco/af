@@ -41,6 +41,7 @@ kind = "auth" if argv[:1] == ["auth"] else "cloud" if "--cloud" in argv else "po
 with open(fake / "calls.jsonl", "a") as log:
     log.write(json.dumps({"kind": kind, "argv": argv, "env": names, "cwd": os.getcwd(),
                           "listing": sorted(os.listdir(".")), "tty": os.isatty(0),
+                          "ttys": [os.ttyname(fd) if os.isatty(fd) else None for fd in range(3)],
                           "config": os.environ.get("CLAUDE_CONFIG_DIR")}) + "\n")
 
 def git(cwd, *args):
@@ -1600,6 +1601,7 @@ class CloudWriterTests(unittest.TestCase):
     def run_setup(self, *runner):
         """Run setup on a terminal; return its result and everything the terminal showed."""
         master, slave = pty.openpty()
+        self.terminal = os.ttyname(slave)
         process = subprocess.Popen([sys.executable, *(runner or (str(SCRIPT),)), "setup"], env=self.env, stdin=slave,
                                    stdout=slave, stderr=slave)
         os.close(slave)
@@ -1621,6 +1623,7 @@ class CloudWriterTests(unittest.TestCase):
         call, = self.calls()
         self.assertEqual((call["argv"], call["cwd"], call["tty"]),
                          (["--cloud", "Reply with OK and stop."], str(self.upload), True))
+        self.assertEqual(call["ttys"], [self.terminal] * 3)  # no relay through another terminal
         self.assertEqual(len(call["listing"]), 2)
         self.assertEqual(list(self.upload.iterdir()), [])
         self.assertEqual(self.calls("auth"), [])
@@ -1706,11 +1709,18 @@ class CloudWriterTests(unittest.TestCase):
     # --- place of the upload directory -------------------------------------------------------
 
     def everything(self):
-        """Return every path of the fixture except the job records, which a run opens before it needs an upload."""
-        records = str(self.job.parents[2])
-        return {str(path) for path in self.base.rglob("*") if not str(path).startswith(records)}
+        """Return every path of the fixture, except the cache files macOS /usr/bin/git may make in TMPDIR."""
+        return {str(path) for path in self.base.rglob("*") if not path.name.startswith("xcrun_db")}
 
-    def assert_place_refused(self, *parts):
+    def test_everything_covers_the_job_records_and_ignores_only_the_xcrun_cache(self):
+        before = self.everything()
+        self.job.parent.mkdir(parents=True)
+        for name in ("xcrun_db-AbC", "my_xcrun_db"): (self.tmp / name).touch()
+        records = self.job.parents[2]
+        self.assertEqual(self.everything() - before, {str(path) for path in (
+            records, records / "cloud", self.job.parent, self.tmp / "my_xcrun_db")})
+
+    def assert_place_refused(self, *parts, absent=()):
         """Setup and run both stop before any claude process and create nothing."""
         for name, start in (("setup", lambda: self.run_setup()[0]), ("run", self.run_cloud)):
             with self.subTest(command=name):
@@ -1721,7 +1731,16 @@ class CloudWriterTests(unittest.TestCase):
                 self.assertEqual(self.everything(), before)
                 self.assertIsNone(self.state())
                 for part in parts: self.assertIn(part, result["message"])
+                for part in absent: self.assertNotIn(part, result["message"])
         return result
+
+    def assert_place_used(self, path):
+        """Setup and run both start the client in path."""
+        self.assertEqual(self.run_setup()[0]["status"], "setup_done")
+        self.assertEqual(self.calls()[-1]["cwd"], str(path))
+        self.assertEqual(self.run_cloud(prompt=str(path))["status"], "applied")
+        self.assertEqual(self.calls()[-1]["cwd"], str(path))
+        git(self.worktree, "checkout", "-q", "--", ".")
 
     def test_default_upload_directory_is_private_and_outside_config_directories_and_repositories(self):
         for name, start in (("setup", lambda: self.run_setup()[0]), ("run", self.run_cloud)):
@@ -1741,9 +1760,74 @@ class CloudWriterTests(unittest.TestCase):
         old = self.home / ".claude-cloud/af-upload/repo"
         old.mkdir(parents=True, mode=0o755)
         (old / "mine.txt").write_text("mine")
+        def look():
+            return {str(path): (path.stat().st_mode, path.stat().st_mtime_ns, path.is_file() and path.read_bytes())
+                    for path in (old.parent, *old.parent.rglob("*"))}
+        before = look()
+        self.assertEqual(len(before), 3)
         self.assertEqual(self.run_setup()[0]["status"], "setup_done")
         self.assertEqual(self.run_cloud()["status"], "applied")
-        self.assertEqual([path.name for path in old.parent.rglob("*")], ["repo", "mine.txt"])
+        self.assertEqual(look(), before)
+
+    def test_a_lock_file_that_is_a_symlink_is_refused(self):
+        (self.home / ".claude").mkdir()
+        (self.base / "file").touch()
+        chosen = self.base / "chosen/up"
+        for upload in (self.upload, chosen):
+            upload.parent.mkdir(parents=True)
+            if upload == chosen: self.env["AF_CLOUD_UPLOAD_DIR"] = str(chosen)
+            lock = upload.with_name(f"{upload.name}.lock")
+            for target in (self.home / ".claude/new", self.base / "file", self.base / "nowhere/new", lock):
+                with self.subTest(upload=str(upload), target=str(target)):
+                    lock.symlink_to(target)
+                    self.assert_place_refused(str(lock), "remove the symlink or choose another path")
+                    lock.unlink()
+
+    def test_a_lock_file_that_becomes_a_symlink_after_the_check_is_not_followed(self):
+        (self.home / ".claude").mkdir()
+        target, lock = self.home / ".claude/new", self.upload.parent / "repo.lock"
+        runner = ("-c", f"""if True:
+            import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer
+            real = cloud_writer.lock
+            def lock(path, *rest):
+                if path.name == "repo.lock": os.symlink({str(target)!r}, path)
+                return real(path, *rest)
+            cloud_writer.lock = lock
+            raise SystemExit(cloud_writer.main())""")
+        for name, start in (("setup", lambda: self.run_setup(*runner)[0]),
+                            ("run", lambda: self.run_cloud(runner=runner))):
+            with self.subTest(command=name):
+                result = start()
+                lock.unlink()
+                self.assertEqual(result["status"], "invalid_request", result)
+                self.assertIn(str(lock), result["message"])
+                self.assertIn("remove the symlink or choose another path", result["message"])
+                self.assertFalse(target.exists())
+                self.assertEqual((self.calls(), self.state()), ([], None))
+
+    def test_a_config_directory_that_is_a_symlink_loop_is_refused(self):
+        (self.base / "one").symlink_to(self.base / "two")
+        (self.base / "two").symlink_to(self.base / "one")
+        for name in (".claude", ".claude-cloud"):
+            folder = self.home / name
+            for target in (folder, self.base / "one", self.base / "one/below"):
+                folder.symlink_to(target)
+                for path in (None, self.base / "fine/up", folder / "up"):
+                    with self.subTest(folder=name, target=str(target), path=str(path)):
+                        self.env.pop("AF_CLOUD_UPLOAD_DIR", None)
+                        if path: self.env["AF_CLOUD_UPLOAD_DIR"] = str(path)
+                        self.assert_place_refused(str(folder), "symlink cannot be followed and must be repaired",
+                                                  absent=["AF_CLOUD_UPLOAD_DIR"])
+                folder.unlink()
+
+    def test_a_dangling_config_directory_is_allowed(self):
+        (self.home / ".claude").symlink_to(self.base / "nowhere")
+        self.assert_place_used(self.upload)
+        shutil.rmtree(self.home / ".claude-cloud")
+        (self.home / ".claude-cloud").symlink_to(self.base / "nowhere-either")
+        self.mode(record=False)
+        self.run_cloud(prompt="again")  # the fake client cannot write its transcript there, but it was started
+        self.assertEqual((len(self.calls()), self.state()), (3, "submitted"))
 
     def test_upload_directory_that_touches_a_config_directory_is_refused(self):
         for name in (".claude", ".claude-cloud"):
@@ -1798,6 +1882,50 @@ class CloudWriterTests(unittest.TestCase):
             with self.subTest(path=str(path)):
                 self.env["AF_CLOUD_UPLOAD_DIR"] = str(path)
                 self.assert_place_refused(str(path), str(folder), "could mix the two", "unset AF_CLOUD_UPLOAD_DIR")
+
+    def test_what_counts_as_a_git_directory(self):
+        admin, other = self.base / "admin", self.base / "other"
+        git(self.base / "project", "worktree", "add", "-q", "--detach", str(other))
+        shutil.move(self.base / "project/.git/worktrees/other", admin)
+        (admin / "commondir").write_text(f"{self.base / 'project/.git'}\n")
+        (other / ".git").write_text(f"gitdir: {admin}\n")
+        self.assertEqual(git(other, "rev-parse", "--absolute-git-dir"), str(admin))  # git itself accepts it
+        self.assertFalse((admin / "objects").exists())
+        self.env["AF_CLOUD_UPLOAD_DIR"] = str(admin / "a/up")
+        self.assert_place_refused(str(admin), "could mix the two")
+
+        for number, (files, folders) in enumerate((
+                (("HEAD", "objects", "refs"), ()), (("HEAD", "objects"), ("refs",)), (("HEAD", "refs"), ("objects",)),
+                (("HEAD",), ("commondir",)), (("commondir",), ("objects", "refs")))):
+            with self.subTest(files=files, folders=folders):
+                plain = self.base / f"plain{number}"
+                plain.mkdir()
+                for name in files: (plain / name).write_text("mine\n")
+                for name in folders: (plain / name).mkdir()
+                self.env["AF_CLOUD_UPLOAD_DIR"] = str(plain / "up")
+                self.assert_place_used(plain / "up")
+
+    def test_a_refused_path_leaves_no_job_directory(self):
+        for path in (self.job.parent, self.job.parent / "up"):
+            with self.subTest(path=str(path)):
+                self.env["AF_CLOUD_UPLOAD_DIR"] = str(path)
+                self.assert_place_refused(str(path), "could mix the two")
+                self.assertFalse(self.job.parents[2].exists())
+
+    def test_an_existing_job_record_decides_before_a_refused_path(self):
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        git(self.worktree, "checkout", "-q", "--", ".")
+        self.env["AF_CLOUD_UPLOAD_DIR"] = str(self.home / ".claude/up")
+        logins = len(self.calls("auth"))
+        for state, prompt, status in (
+                ("applied", "do it", "already_applied"), ("submitted", "other", "pending_job"),
+                ("submitting", "do it", "submission_unknown"), ("applying", "do it", "apply_failed"),
+                ("applied", "other", "invalid_request")):  # the check under the lock
+            with self.subTest(state=state, prompt=prompt):
+                self.record(state=state)
+                self.assertEqual(self.run_cloud(prompt=prompt)["status"], status)
+                self.assertEqual((self.state(), len(self.calls()), len(self.calls("auth"))), (state, 1, logins))
+        self.assertFalse((self.home / ".claude").exists())
 
     def test_the_default_place_is_refused_when_home_is_a_repository(self):
         git(self.home, "init", "-q")

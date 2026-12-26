@@ -7,6 +7,7 @@ commit is uploaded, a path outside the allow list or half a patch reaches the wo
 import argparse
 import base64
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
@@ -206,9 +207,17 @@ def sync_directory(path):
     finally:
         os.close(descriptor)
 
+def linked_lock(path, other=""):
+    return Stop("invalid_request", *printable([f"the lock file {path} is a symlink, which af does not follow: "
+                                               f"remove the symlink{other}"]))
+
 @contextlib.contextmanager
-def lock(path, message):
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+def lock(path, message, other=""):
+    try:
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        if error.errno != errno.ELOOP: raise
+        raise linked_lock(path, other) from None
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -381,6 +390,26 @@ def present(path):
         return False
     return True
 
+def check_config_loops():
+    """Stop when a symlink loop hides where a config folder is; realpath does not report it."""
+    for folder in (home() / ".claude", config_dir()):
+        try:
+            os.stat(folder)
+        except OSError as error:  # a missing folder or a dangling symlink is fine
+            if error.errno != errno.ELOOP: continue
+            raise Stop("invalid_request", *printable([f"the config folder {folder} cannot be checked: its symlink "
+                                                      "cannot be followed and must be repaired"])) from None
+
+def is_git_directory(folder):
+    """Also true for the administrative directory of a linked worktree, which has no objects of its own."""
+    return present(folder / "HEAD") and ((folder / "commondir").is_file() or all(
+        (folder / name).is_dir() for name in ("objects", "refs")))
+
+OTHER_PLACE = " or choose another path with AF_CLOUD_UPLOAD_DIR"
+
+def lock_path(upload):
+    return upload.with_name(f"{upload.name}.lock")
+
 def upload_conflict(place):
     """Return (folder, reason) when a resolved path may not hold the upload, else None."""
     for folder in (home() / ".claude", config_dir()):
@@ -388,7 +417,7 @@ def upload_conflict(place):
         if any(overlaps(place, real) for real in (entry, os.path.realpath(folder))):
             return folder, "Claude Code refuses to upload from its own configuration directory or a folder around it"
     for folder in Path(place).parents:
-        if present(folder / ".git") or all(present(folder / name) for name in ("HEAD", "objects", "refs")):
+        if present(folder / ".git") or is_git_directory(folder):
             return folder, "that is another git repository, and a folder in another repository could mix the two"
     return None
 
@@ -397,6 +426,7 @@ def upload_directory():
     configured = os.environ.get("AF_CLOUD_UPLOAD_DIR")
     path = Path(configured) if configured else home() / ".local/share/af/cloud-upload/repo"
     if not path.is_absolute(): raise Stop("invalid_request", "AF_CLOUD_UPLOAD_DIR must be an absolute path")
+    check_config_loops()
     shown, target = configured or str(path), os.path.realpath(path)
     # The lock file is made beside this entry, also when the entry itself is a symlink to somewhere else.
     entry = target if path.name in ("", "..") else os.path.join(os.path.realpath(path.parent), path.name)
@@ -413,6 +443,7 @@ def upload_directory():
         resolved = f" (which is {target})" if target != shown else ""
         raise Stop("invalid_request", *printable([f"the upload directory {shown}{resolved} conflicts with {folder}: "
                                                   f"{reason}; {advice}"]))
+    if lock_path(Path(entry)).is_symlink(): raise linked_lock(lock_path(Path(entry)), OTHER_PLACE)
     return Path(entry)
 
 def clear_upload(path):
@@ -436,7 +467,7 @@ def upload_slot():
     """Hold the one consented upload path, empty at both ends."""
     path = upload_directory()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with lock(path.with_name(f"{path.name}.lock"), "another cloud submission is using the upload directory"):
+    with lock(lock_path(path), "another cloud submission is using the upload directory", OTHER_PLACE):
         if not path.is_symlink(): path.mkdir(mode=0o700, exist_ok=True)
         clear_upload(path)
         path.chmod(0o700)
@@ -973,9 +1004,10 @@ def run_job(args, result):
     request = sha256(json.dumps([prompt, entries, args.model, head, *([excluded] if excluded else [])]).encode())
 
     directory = common / ".af" / "cloud" / args.flow_id
+    job = Job(directory)
+    if not present(job.path): upload_directory()  # a refused path must not leave a job directory behind
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
-    job = Job(directory)
     result["job"] = str(job.path)
     with lock(directory / "lock", "another run of this flow's cloud job is active"):
         job.load()
