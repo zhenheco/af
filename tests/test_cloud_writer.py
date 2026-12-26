@@ -278,7 +278,7 @@ class CloudFixture(unittest.TestCase):
         (self.fake / "cloud").mkdir(parents=True)
         self.bin = self.base / "bin"
         self.bin.mkdir()
-        for name in ("git", "bash", "sh", "python3", "ln", "mv", "rm", "mkdir", "chmod"):
+        for name in ("git", "bash", "sh", "python3", "ln", "mv", "rm", "mkdir", "chmod", "ps"):
             (self.bin / name).symlink_to(shutil.which(name))
         for name, code in (("claude", FAKE_CLAUDE), ("gitleaks", FAKE_GITLEAKS)):
             (self.bin / name).write_text(f"#!{sys.executable}\n{code}")
@@ -396,6 +396,49 @@ class CloudFixture(unittest.TestCase):
         record = json.loads(self.job.read_text())
         if changes: self.job.write_text(json.dumps({**record, **changes}))
         return record
+
+    def handover(self, flow=FLOW):
+        done = subprocess.run([sys.executable, str(SCRIPT), "handover", "--worktree", str(self.worktree),
+                               "--flow-id", flow], env=self.env, capture_output=True, timeout=60)
+        return self.parsed(done.returncode, done.stdout.decode(), done.stderr.decode())
+
+    def patched(self, code):
+        """Return a runner that executes code, which may replace parts of cloud_writer, before main."""
+        return ("-c", f"import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n{code}\n"
+                      "raise SystemExit(cloud_writer.main())")
+
+    def af(self, *args):
+        return [sys.executable, str(ROOT / "lib/af.py"), *map(str, args)]
+
+    def start_flow(self, pi, *writers, **config):
+        """Record a flow with these pi models as local writers and pi (Python code) as the client."""
+        path = self.base / "af.config.json"
+        path.write_text(json.dumps({"roles": {
+            "writer": [{"via": "pi", "provider": "p", "model": name, "company": "Other"} for name in writers or ("m",)],
+            "writer_cloud": [{"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}]},
+            **config}))
+        (self.bin / "pi").write_text(f"#!{sys.executable}\n{pi}")
+        (self.bin / "pi").chmod(0o755)
+        started = subprocess.run(self.af("state", "start", "--repo", self.worktree, "--flow-id", FLOW, "--base-sha",
+                                         git(self.worktree, "rev-parse", "HEAD"), "--config", path, "--chain", "tdd"),
+                                 env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(started.returncode, 0, started.stderr)
+
+    def dispatch(self, role="writer", *extra, prompt="shared"):
+        return subprocess.run(self.dispatch_command(role, *extra, prompt=prompt), env=self.env, capture_output=True,
+                              text=True, timeout=120)
+
+    def dispatch_command(self, role="writer", *extra, prompt="shared"):
+        return self.af("dispatch", "--worktree", self.worktree, "--flow-id", FLOW, "--role", role, "--prompt", prompt, *extra)
+
+    def dispatches(self):
+        return json.loads((self.job.parents[2] / "flows" / f"{FLOW}.json").read_text()).get("dispatches", 0)
+
+    def wait_for(self, path):
+        end = time.monotonic() + 60
+        while not path.exists():
+            self.assertLess(time.monotonic(), end, f"{path.name} did not appear")
+            time.sleep(0.02)
 
 
 
@@ -2093,6 +2136,31 @@ class QuotaTests(CloudFixture):
         self.env["AF_QUOTA_URL"] = "http://127.0.0.1:1/"
         self.assert_stop("quota_unavailable", 0)
 
+    def test_login_and_quota_are_checked_again_after_the_scans(self):
+        login = {"email": "someone@other.invalid"}
+        both = [self.quota_row(), self.quota_row(user=f"someone@other.invalid \u00b7 {TEAM}")]
+        segments = self.base / "segments.json"
+        segments.write_text(json.dumps([ONE]))
+        mode, quota = self.fake / "mode.json", self.base / "quota.json"
+        for name, path, value, status in (
+                ("another login", mode, {"auth": login}, "account_mismatch"),
+                ("another team", mode, {"auth": {"orgName": "Other Crew"}}, "account_mismatch"),
+                ("logged out", mode, {"auth": {"loggedIn": False}}, "login_expired"),
+                ("stale", quota, {"data": [self.quota_row(readAt=ago(301))]}, "quota_unavailable"),
+                ("over the ceiling", quota, {"data": [self.quota_row(five=95)]}, "quota_unavailable")):
+            for extra in ((), (f"--segments={segments}",)):
+                with self.subTest(name=name, extra=extra):
+                    self.mode()
+                    self.quota(*both)
+                    runner = self.patched("real = cloud_writer.scan\n"
+                                          "def scan(repo, work, what, deadline):\n"
+                                          "    real(repo, work, what, deadline)\n"
+                                          f"    if what == 'prompt': open({str(path)!r}, 'w').write({json.dumps(value)!r})\n"
+                                          "cloud_writer.scan = scan")
+                    result = self.run_cloud(runner=runner, extra=extra)
+                    self.assertEqual((result["status"], self.calls()), (status, []), result)
+                    self.assertEqual([path.name for path in self.job.parent.iterdir()], ["lock"])
+
     def test_the_ceiling_is_an_option(self):
         self.quota(self.quota_row(five=50))
         self.assert_stop("quota_unavailable", 0, extra=("--quota-ceiling", "50"))
@@ -2108,7 +2176,88 @@ class QuotaTests(CloudFixture):
         self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
 
 
+WAITING_PI = """
+import os, sys, time
+from pathlib import Path
+fake = Path(os.environ["HOME"]) / "fake"
+if "empty" in sys.argv: sys.exit(75)  # the first account has no quota left
+lock = os.stat(LOCK)
+for number in range(256):
+    try: found = os.fstat(number)
+    except OSError: continue
+    if (found.st_dev, found.st_ino) == (lock.st_dev, lock.st_ino): (fake / "leaked").touch()
+(fake / f"started-{os.getpid()}").touch()
+(fake / "started").touch()
+while not (fake / "go").exists(): time.sleep(0.02)
+sys.exit(int((fake / "go").read_text()))
+"""
+
+
+class OneWriterTests(CloudFixture):
+    """A local writer and a cloud run of one flow never work at the same time."""
+
+    def start(self, command, **options):
+        process = subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, **options)
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_cloud_commands_are_busy_until_a_local_writer_has_ended(self):
+        self.start_flow(WAITING_PI.replace("LOCK", repr(str(self.job.with_name("lock")))), "empty", "full")
+        for code in (0, 9):
+            with self.subTest(code=code):
+                writers = [self.start(self.dispatch_command()) for _ in range(2)]  # two local ones go together
+                self.wait_for(self.fake / "started")
+                while len(list(self.fake.glob("started-*"))) < 2: time.sleep(0.02)
+                for result in (self.run_cloud(), self.handover()):
+                    self.assertEqual(result["status"], "busy", result)
+                    self.assertIn("a cloud run or a local writer", result["message"])
+                self.assertEqual((self.calls("auth"), self.state()), ([], None))
+                (self.fake / "go").write_text(str(code))
+                for writer in writers:
+                    out, err = writer.communicate(timeout=60)
+                    self.assertEqual((writer.returncode, len(json.loads(out)["attempts"])), (code, 2), err)
+                self.assertEqual(self.handover()["status"], "invalid_request")  # not busy
+                for path in (self.fake / "go", *self.fake.glob("started*")): path.unlink()
+        self.assertFalse((self.fake / "leaked").exists())
+        self.assertEqual(stat.S_IMODE(self.job.parent.stat().st_mode), 0o700)
+        self.assertEqual(self.run_cloud()["status"], "applied")
+
+    def test_the_lock_is_released_after_a_local_writer_timed_out(self):
+        self.start_flow(WAITING_PI.replace("LOCK", repr(str(self.job.with_name("lock")))), worker_timeout_minutes=0.05)
+        writer = self.start(self.dispatch_command())
+        self.wait_for(self.fake / "started")
+        self.assertEqual(self.handover()["status"], "busy")
+        writer.communicate(timeout=60)
+        self.assertEqual((writer.returncode, self.handover()["status"]), (124, "invalid_request"))
+
+    def test_a_local_writer_is_refused_until_a_cloud_run_has_ended(self):
+        self.start_flow("from pathlib import Path\nimport os\nPath(os.environ['HOME'], 'fake/pi-ran').touch()\n")
+        waiting, go, ran = (self.fake / name for name in ("waiting", "go", "pi-ran"))
+        runner = self.patched("from pathlib import Path\nimport time\n"
+                              "real = cloud_writer.check_quota\n"
+                              "def quota(*args):\n"
+                              f"    Path({str(waiting)!r}).touch()\n"
+                              f"    while not Path({str(go)!r}).exists(): time.sleep(0.02)\n"
+                              "    real(*args)\n"
+                              "cloud_writer.check_quota = quota")
+        cloud = self.start(self.command(runner=runner))
+        cloud.stdin.write(b"do it")
+        cloud.stdin.close()
+        cloud.stdin = None
+        self.wait_for(waiting)
+        refused = self.dispatch()
+        self.assertEqual((refused.returncode, ran.exists(), self.dispatches(), self.state()), (2, False, 0, None), refused.stderr)
+        go.touch()
+        out, err = cloud.communicate(timeout=60)
+        self.assertEqual(self.parsed(cloud.returncode, out.decode(), err.decode())["status"], "applied")
+        accepted = self.dispatch()
+        self.assertEqual((accepted.returncode, ran.exists(), self.dispatches()), (0, True, 1), accepted.stderr)
+
+
 ONE, TWO = {"title": "First", "task": "make one"}, {"title": "Second", "task": "make two"}
+THREE = {"title": "Third", "task": "make three"}
 WORK = {"First": {"work": "echo 1 >> src/a.txt; echo new > src/new.txt"},
         "Second": {"work": "[[ $(<src/a.txt) == *1* ]]; echo 2 >> src/a.txt; echo more >> src/new.txt"}}
 
@@ -2129,11 +2278,6 @@ class SegmentTests(CloudFixture):
     def second(self, **changes):
         """Let the second segment behave differently; the first one works."""
         self.mode(segments={**WORK, "Second": {**WORK["Second"], **changes}})
-
-    def handover(self, flow=FLOW):
-        done = subprocess.run([sys.executable, str(SCRIPT), "handover", "--worktree", str(self.worktree),
-                               "--flow-id", flow], env=self.env, capture_output=True, timeout=60)
-        return self.parsed(done.returncode, done.stdout.decode(), done.stderr.decode())
 
     def done(self):
         return json.loads(self.plan.read_text())["done"]
@@ -2251,7 +2395,8 @@ class SegmentTests(CloudFixture):
     def test_bad_segment_files_are_refused(self):
         for text in ("", "{}", "[]", "[1]", '[{"title": "a"}]', '[{"title": "a", "task": "b", "x": 1}]',
                      '[{"title": "", "task": "b"}]', '[{"title": "a", "task": " "}]', '[{"title": "a", "task": 1}]',
-                     '[{"title": "a\\nb", "task": "b"}]', '[{"title": "a", "task": "\\u0000"}]',
+                     '[{"title": "a\\nb", "task": "b"}]', '[{"title": "a\\n", "task": "b"}]',
+                     '[{"title": "a\\r\\n", "task": "b"}]', '[{"title": "a\\u2028", "task": "b"}]', '[{"title": "a", "task": "\\u0000"}]',
                      '[{"title": "a", "task": "\\ud800"}]'):
             with self.subTest(text=text):
                 (self.base / "bad.json").write_text(text)
@@ -2285,11 +2430,6 @@ class SegmentTests(CloudFixture):
         done = subprocess.run(self.command(runner=self.crash_before_done(number), extra=(f"--segments={path}",)),
                               input=b"do it", env=self.env, capture_output=True, timeout=60)
         self.assertEqual((done.returncode, self.state(), len(self.done())), (9, "applied", number - 1), done.stderr)
-
-    def patched(self, code):
-        """Return a runner that executes code, which may replace parts of cloud_writer, before main."""
-        return ("-c", f"import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n{code}\n"
-                      "raise SystemExit(cloud_writer.main())")
 
     def kill_before_submitting(self, *segments):
         """SIGKILL the run after its plan is on disk and before the job record says `submitting`."""
@@ -2362,15 +2502,67 @@ class SegmentTests(CloudFixture):
         self.assertIn("make one", first["handover"])
         self.assertEqual(self.handover(), first)
 
+    def third(self, **changes):
+        self.mode(segments={**WORK, "Third": {"work": "echo 3 > src/third.txt", **changes}})
+
+    def test_a_finished_plan_counts_until_the_next_one_was_sent(self):
+        self.third()
+        self.assertEqual(self.run_plan(ONE)["status"], "applied")
+        for segments in ((THREE,), (THREE, TWO)):  # also a second plan that was never sent
+            self.kill_before_submitting(*segments)
+            self.assertEqual((self.run_plan(ONE)["status"], len(self.calls())), ("already_applied", 1))
+            self.assertEqual((self.live(), self.handover()["status"]), (False, "invalid_request"))
+        self.assertEqual((self.run_plan(THREE)["status"], len(self.calls())), ("applied", 2))
+        self.assertEqual([entry["title"] for entry in self.done()], ["Third"])
+        self.assertEqual(sorted(path.name for path in self.job.parent.glob("plan*")), ["plan.json"])
+
+    def test_a_finished_plan_counts_after_the_next_one_needed_a_consent(self):
+        self.third(submit="trust")
+        self.assertEqual(self.run_plan(ONE)["status"], "applied")
+        self.assertEqual(self.run_plan(THREE)["status"], "setup_required")
+        self.assertEqual((self.run_plan(ONE)["status"], len(self.calls())), ("already_applied", 2))
+        self.third()
+        self.assertEqual((self.run_plan(THREE)["status"], len(self.calls())), ("applied", 3))
+        self.assertEqual(sorted(path.name for path in self.job.parent.glob("plan*")), ["plan.json"])
+
+    def test_a_plan_moved_away_does_not_come_back(self):
+        self.third()
+        self.assertEqual(self.run_plan(THREE)["status"], "applied")
+        self.kill_before_submitting(ONE)
+        self.job.unlink()  # what the message of already_applied says
+        self.plan.unlink()
+        (self.worktree / "src/third.txt").unlink()
+        self.kill_before_submitting(THREE)
+        self.assertEqual((self.run_plan(THREE)["status"], len(self.calls())), ("applied", 2))
+
+    def test_a_finished_plan_does_not_hide_another_live_job(self):
+        self.assertEqual(self.run_plan(ONE)["status"], "applied")
+        self.mode(fetch="fail", work="echo b > src/b.txt")
+        self.assertEqual(self.run_cloud(prompt="other")["status"], "fetch_failed")
+        before = self.job.read_bytes()
+        self.assertEqual(self.run_plan(ONE)["status"], "pending_job")
+        self.assertEqual((self.job.read_bytes(), len(self.calls())), (before, 2))
+        self.mode(work="echo b > src/b.txt")
+        self.assertEqual((self.run_cloud(prompt="other")["status"], len(self.calls())), ("applied", 2))
+
+    def test_a_plan_of_an_older_version_with_a_line_break_after_a_title_still_loads(self):
+        old = {**ONE, "title": "First\n"}
+        self.job.parent.mkdir(parents=True)
+        self.plan.write_text(json.dumps({"request": "r", "head": self.head, "segments": [old, TWO], "done": [
+            {"title": "First\n", "checkpoint": self.head, "patch_sha256": "p", "files": []}]}))
+        self.assertEqual(self.handover()["status"], "handed_over")
+
     def test_a_run_counts_as_live_before_its_first_record(self):
         seen = self.base / "seen"
         runner = self.patched("def quota(*args):\n"
-                              f"    live = cloud_writer.cloud_work_is_live(cloud_writer.Path({str(self.job.parent)!r}))\n"
-                              f"    open({str(seen)!r}, 'w').write(str(live))\n"
+                              "    try:\n"
+                              f"        with cloud_writer.no_cloud_work(cloud_writer.Path({str(self.job.parent)!r})): live = 'no'\n"
+                              "    except cloud_writer.Stop as stop: live = stop.status\n"
+                              f"    open({str(seen)!r}, 'w').write(live)\n"
                               "    raise cloud_writer.Stop('quota_unavailable', 'stop')\n"
                               "cloud_writer.check_quota = quota")
         self.assertEqual(self.run_cloud(runner=runner)["status"], "quota_unavailable")
-        self.assertEqual((seen.read_text(), self.state(), self.live()), ("True", None, False))
+        self.assertEqual((seen.read_text(), self.state(), self.live()), ("busy", None, False))
 
     def test_a_segment_applied_but_not_recorded_is_only_recorded(self):
         for number in (1, 2):
@@ -2383,6 +2575,44 @@ class SegmentTests(CloudFixture):
         self.assert_result()
         self.assert_untouched_history()
         self.assertEqual(self.run_plan()["status"], "already_applied")
+
+    def test_a_segment_applied_but_not_recorded_is_compared_with_the_worktree_first(self):
+        self.crash(1)
+        self.crash(2)
+        records = self.job.read_bytes(), self.plan.read_bytes()
+        new = self.worktree / "src/new.txt"
+        def edit(): new.write_text("edited\n")
+        def branch(): git(self.worktree, "checkout", "-q", "-b", "elsewhere")
+        def commit(): git(self.worktree, "commit", "-q", "--allow-empty", "-m", "person")
+        for change, undo, status in (
+                (edit, lambda: new.write_text("new\nmore\n"), "worktree_conflict"),
+                (branch, lambda: git(self.worktree, "checkout", "-q", f"af/{FLOW}"), "head_moved"),
+                (commit, lambda: git(self.worktree, "reset", "-q", "--soft", self.head), "pending_job")):
+            with self.subTest(change=change.__name__):
+                change()
+                self.assertEqual(self.run_plan()["status"], status)
+                self.assertEqual((self.job.read_bytes(), self.plan.read_bytes(), len(self.calls())), (*records, 2))
+                undo()
+        self.assertEqual((self.run_plan()["status"], len(self.calls()), len(self.done())), ("applied", 2, 2))
+
+    def test_a_signal_after_the_checkpoint_commit_leaves_no_commit_without_a_ref(self):
+        runner = CloudWriterTests.around_git(self, "commit-tree", after="'-p' in args and os.kill(os.getpid(), 15)")
+        self.assertEqual(self.run_plan(runner=runner)["status"], "interrupted")
+        self.assert_untouched_history()
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("applied", 2))
+        self.assert_untouched_history()
+
+    def test_a_kill_after_the_checkpoint_commit_is_repaired_by_a_rerun(self):
+        path = self.base / "segments.json"
+        path.write_text(json.dumps([ONE, TWO]))
+        runner = CloudWriterTests.around_git(self, "commit-tree", after="'-p' in args and os.kill(os.getpid(), 9)")
+        killed = subprocess.run(self.command(runner=runner, extra=(f"--segments={path}",)), input=b"do it",
+                                env=self.env, capture_output=True, timeout=60)
+        self.assertEqual((killed.returncode, self.state(), self.refs()), (-9, "submitted", {}), killed.stderr)
+        self.assertEqual((self.worktree / "src/a.txt").read_text(), "one\n")
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("applied", 2))
+        self.assert_result()
+        self.assert_untouched_history()
 
     def test_a_handover_records_a_segment_that_was_only_applied(self):
         self.crash(1)
@@ -2432,6 +2662,55 @@ class SegmentTests(CloudFixture):
         self.assertEqual(self.run_plan()["status"], "applied")
         self.assertEqual((self.worktree / "src/old.txt/x").read_text(), "x\n")
         self.assert_untouched_history()
+
+    def plan_of(self, *work):
+        """Run one segment per command; the last one stays submitted. Every earlier one must have been applied."""
+        names = [f"Step {number}" for number in range(len(work) + 1)]
+        self.mode(segments={**{name: {"work": text} for name, text in zip(names, work)}, names[-1]: {"fetch": "fail"}})
+        result = self.run_plan(*({"title": name, "task": "x"} for name in names))
+        self.assertEqual((result["status"], len(self.done())), ("fetch_failed", len(work)), result)
+
+    def assert_conflict(self, change, undo):
+        change()
+        self.assertEqual((self.handover()["status"], self.state()), ("worktree_conflict", "submitted"))
+        undo()
+
+    def test_a_file_that_became_a_folder_does_not_stop_later_segments_or_a_handover(self):
+        self.plan_of("rm src/old.txt", "mkdir src/old.txt; echo x > src/old.txt/x", "echo 3 > src/third.txt")
+        folder, moved = self.worktree / "src/old.txt", self.base / "moved"
+        def link():
+            folder.rename(moved)
+            folder.symlink_to(moved)
+        def unlink():
+            folder.unlink()
+            moved.rename(folder)
+        self.assert_conflict(link, unlink)
+        self.assertEqual(self.handover()["status"], "handed_over")
+
+    def test_a_folder_that_became_a_file_does_not_stop_later_segments_or_a_handover(self):
+        self.plan_of("echo x >> src/locked/keep.txt", "rm src/locked/keep.txt", "echo f > src/locked", "echo 3 > src/third.txt")
+        path, moved = self.worktree / "src/locked", self.base / "moved"
+        def link():
+            path.rename(moved)
+            path.symlink_to(moved)
+        def back():
+            path.unlink()
+            moved.rename(path)
+        self.assert_conflict(link, back)
+        self.assert_conflict(lambda: path.write_text("edited\n"), lambda: path.write_text("f\n"))
+        def folder():
+            path.unlink()
+            path.mkdir()
+        def file():
+            path.rmdir()
+            path.write_text("f\n")
+        self.assert_conflict(folder, file)
+        self.assertEqual(self.handover()["status"], "handed_over")
+
+    def test_an_unexpected_folder_in_place_of_a_deleted_file_is_a_conflict(self):
+        self.plan_of("rm src/old.txt")
+        self.assert_conflict((self.worktree / "src/old.txt").mkdir, (self.worktree / "src/old.txt").rmdir)
+        self.assertEqual(self.handover()["status"], "handed_over")
 
     def test_a_signal_during_an_apply_stops_before_the_next_segment(self):
         runner = CloudWriterTests.around_git(self, "apply", before="os.kill(os.getpid(), 15)")
@@ -2505,33 +2784,27 @@ class SegmentTests(CloudFixture):
         self.assertEqual((self.handover()["status"], self.job.read_text()), ("submission_unknown", "{"))
 
     def test_a_local_writer_of_another_account_finishes_after_the_cloud_quota_ends(self):
-        def af(*args):
-            return subprocess.run([sys.executable, str(ROOT / "lib/af.py"), *map(str, args)], env=self.env,
-                                  capture_output=True, text=True, timeout=120)
-        def dispatch(role, *extra):
-            return af("dispatch", "--worktree", self.worktree, "--flow-id", FLOW, "--role", role, "--prompt", "shared", *extra)
-        config = self.base / "af.config.json"
-        config.write_text(json.dumps({"roles": {
-            "writer": [{"via": "pi", "provider": "p", "model": "m", "company": "Other"}],
-            "writer_cloud": [{"via": "claude-cloud", "model": "opus", "account": "someone", "company": "Anthropic"}]}}))
-        (self.bin / "pi").write_text("#!/bin/sh\necho second-account >> \"$HOME/fake/pi-calls\"\n"
-                                     "echo 2 >> src/a.txt\necho more >> src/new.txt\n")
-        (self.bin / "pi").chmod(0o755)
-        started = af("state", "start", "--repo", self.worktree, "--flow-id", FLOW, "--base-sha", self.head,
-                     "--config", config, "--chain", "tdd")
-        self.assertEqual(started.returncode, 0, started.stderr)
+        self.start_flow("import sys\nfrom pathlib import Path\n"
+                        "text = sys.stdin.read()\n"
+                        "finished, _, rest = text.partition('Next step:\\n')\n"
+                        "if ('shared\\n' not in finished or '\\n1. First; files: \"src/a.txt\", \"src/new.txt\"\\n' not in finished\n"
+                        "        or not rest.startswith('2. Second\\nmake two\\n')):\n"
+                        "    sys.exit('the prompt does not say what is finished and what is next')\n"
+                        "for name, line in (('src/a.txt', '2'), ('src/new.txt', 'more')):\n"
+                        "    with open(name, 'a') as file: file.write(line + '\\n')\n")
         segments = self.base / "segments.json"
         segments.write_text(json.dumps([ONE, TWO]))
         self.second(api_error="You've hit your usage limit")
-        cloud = dispatch("writer_cloud", "--segments", segments, "--allow-files", "src/")
+        cloud = self.dispatch("writer_cloud", "--segments", segments, "--allow-files", "src/")
         self.assertEqual(json.loads(cloud.stdout)["cloud"]["status"], "quota_exhausted", cloud.stderr)
         self.assert_result("one\n1\n", "new\n")
-        refused = dispatch("writer")
+        refused = self.dispatch()
         self.assertEqual((refused.returncode, "handover" in refused.stderr), (2, True), refused.stderr)
-        self.assertEqual(self.handover()["status"], "handed_over")
-        local = dispatch("writer")
+        handover = self.handover()
+        self.assertEqual(handover["status"], "handed_over")
+        local = self.dispatch(prompt="shared\n\n" + handover["handover"])
         self.assertEqual(local.returncode, 0, local.stderr)
-        self.assertEqual((self.fake / "pi-calls").read_text(), "second-account\n")
+        self.assert_result()  # the first segment is there once: it was not done again
         final = subprocess.run(["bash", "-c", 'test "$(cat src/a.txt)" = "$(printf "one\\n1\\n2")" && '
                                               'test "$(cat src/new.txt)" = "$(printf "new\\nmore")"'], cwd=self.worktree)
         self.assertEqual((final.returncode, len(self.calls())), (0, 2))

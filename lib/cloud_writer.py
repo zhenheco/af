@@ -223,8 +223,10 @@ def linked_lock(path, other=""):
     return Stop("invalid_request", *printable([f"the lock file {path} is a symlink, which af does not follow: "
                                                f"remove the symlink{other}"]))
 
+BUSY = "a cloud run or a local writer of this flow is active: wait for it, or stop it first"
+
 @contextlib.contextmanager
-def lock(path, message, other=""):
+def lock(path, message, other="", kind=fcntl.LOCK_EX):
     try:
         descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     except OSError as error:
@@ -232,7 +234,7 @@ def lock(path, message, other=""):
         raise linked_lock(path, other) from None
     try:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(descriptor, kind | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stop("busy", message) from None
         yield
@@ -390,17 +392,20 @@ def read_segments(path):
         segments = json.loads(Path(path).read_bytes())
     except (OSError, ValueError, RecursionError):
         segments = None
-    if not valid_segments(segments):
+    # Not in valid_segments: a plan of an older version may have a title that ends in a line break.
+    if not valid_segments(segments) or any(segment["title"].splitlines() != [segment["title"]] for segment in segments):
         raise Stop("invalid_request", '--segments must name a readable JSON file: a list of {"title", "task"}, both '
                                       "non-empty text, the title on one line")
     return segments
 
-def save_plan(directory, plan):
-    write_private(directory / "plan.json", json.dumps(plan, indent=1).encode())
+def save_plan(directory, plan, name="plan.json"):
+    write_private(directory / name, json.dumps(plan, indent=1).encode())
 
-def load_plan(directory):
+PREVIOUS_PLAN = "plan.previous.json"
+
+def load_plan(directory, name="plan.json"):
     """Return the plan or None; one that cannot be read may hold finished work, so it stops everything."""
-    path = directory / "plan.json"
+    path = directory / name
     try:
         plan = json.loads(path.read_bytes())
         done, segments = plan["done"], plan["segments"]
@@ -423,20 +428,26 @@ def step_requests(plan):
     return [sha256(json.dumps([plan["request"], number]).encode()) for number in range(len(plan["segments"]))]
 
 def binding_plan(directory, job):
-    """Return the plan, or None when it was never sent: a kill can leave a plan whose first segment has no job record."""
+    """Return the plan. One that was never sent does not count, but the finished one it was to replace still does: a
+    kill can leave a plan whose first segment has no job record."""
     plan = load_plan(directory)
-    if plan and not plan["done"] and job.record.get("request") != step_requests(plan)[0]: return None
+    if plan and not plan["done"] and job.record.get("request") != step_requests(plan)[0]:
+        return load_plan(directory, PREVIOUS_PLAN)
     return plan
 
-def record_done(directory, job, plan):
-    """Count the current segment as done if the job record says it was applied; return whether it did."""
-    if not unfinished(plan) or job.state != "applied": return False
+def with_applied(job, plan):
+    """Return the plan with its current segment done if the job record says it was applied, else None."""
+    if not unfinished(plan) or job.state != "applied": return None
     number = len(plan["done"])
-    if job.record["request"] != step_requests(plan)[number]: return False
-    plan["done"].append({"title": plan["segments"][number]["title"],
-                         **{key: job.record[key] for key in ("checkpoint", "patch_sha256", "files")}})
-    save_plan(directory, plan)
-    return True
+    if job.record["request"] != step_requests(plan)[number]: return None
+    return {**plan, "done": [*plan["done"], {"title": plan["segments"][number]["title"], **{
+        key: job.record[key] for key in ("checkpoint", "patch_sha256", "files")}}]}
+
+def record_done(directory, job, plan):
+    """Save the current segment as done if it was applied; return the plan as it is then."""
+    applied = with_applied(job, plan)
+    if applied: save_plan(directory, applied)
+    return applied or plan
 
 def shown_files(plan):
     names = {path for entry in plan["done"] for path in entry["files"]}
@@ -445,25 +456,8 @@ def shown_files(plan):
 def is_live(job, plan):
     return job.state in ("submitting", "submitted", "applying") or (job.state != "void" and unfinished(plan))
 
-def lock_is_held(path):
-    """Say whether a run holds the lock, without waiting for it or creating it. Unknown counts as held."""
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return False
-    except OSError:  # a symlink, for example
-        return True
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)  # shared: two probes must not see each other
-        return False
-    except OSError:
-        return True
-    finally:
-        os.close(descriptor)
-
 def cloud_work_is_live(directory):
-    """Say whether a local writer has to wait for a running cloud job or a handover."""
-    if lock_is_held(directory / "lock"): return True  # before the records: a run saves them before it lets go
+    """Say whether the records name cloud work that a local writer has to wait for."""
     job = Job(directory)
     job.load()
     if job.state == "void": return False
@@ -471,6 +465,14 @@ def cloud_work_is_live(directory):
         return is_live(job, binding_plan(directory, job))
     except Stop:
         return True
+
+@contextlib.contextmanager
+def no_cloud_work(directory):
+    """Keep cloud runs and handovers of the flow out while a local writer works; stop when there is cloud work."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock(directory / "lock", BUSY, kind=fcntl.LOCK_SH):  # shared: local writers do not exclude each other
+        if cloud_work_is_live(directory): raise Stop("pending_job", "the flow has unfinished cloud work")
+        yield
 
 
 # --- account ---------------------------------------------------------------------------------
@@ -784,7 +786,7 @@ def full_prompt(task, entries, excluded, source, base, nonce, name="the prompt")
     if len(full.encode()) > MAX_PROMPT_BYTES: raise Stop("too_large", f"{name} is over {MAX_PROMPT_BYTES} bytes")
     return full
 
-def prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request, head, source, deadline):
+def prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request, head, source, login, deadline):
     nonce = secrets.token_hex(NONCE_BYTES)
     try:
         with upload_slot() as repo, tempfile.TemporaryDirectory(prefix="af-cloud-") as temporary:
@@ -797,8 +799,16 @@ def prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request
             message.mkdir()
             one_file_repository(message, "prompt.txt", full.encode())
             scan(message, work, "prompt", deadline)
+            if check_account(args.account, deadline) != login:  # the scans take time: look again
+                raise Stop("account_mismatch", "the cloud login changed during the scans; nothing was sent")
+            check_quota(*login, args.quota_ceiling)
             if time.monotonic() >= deadline: raise Stop("timeout", "no time left before the submission; nothing was sent")
-            if plan: save_plan(job.path.parent, plan)  # first, so no submitted segment is without its plan
+            directory, starts = job.path.parent, bool(plan) and not plan["done"]
+            if starts:
+                finished = binding_plan(directory, job)
+                if finished: save_plan(directory, finished, PREVIOUS_PLAN)
+                else: (directory / PREVIOUS_PLAN).unlink(missing_ok=True)  # of a plan somebody moved away
+            if plan: save_plan(directory, plan)  # first, so no submitted segment is without its plan
             job.record = {}
             job.save(state="submitting", session=None, nonce=nonce, head=head, source=source, base=base,
                      request=request, excluded=excluded)
@@ -806,9 +816,11 @@ def prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request
                 submit(full, args.model, repo, job, deadline)
             except Consent:  # raised after the client is dead: nothing was sent
                 job.forget()
-                if plan and not plan["done"]: job.path.with_name("plan.json").unlink()
+                if starts and finished: os.replace(directory / PREVIOUS_PLAN, directory / "plan.json")
+                elif starts: (directory / "plan.json").unlink()
                 raise Stop("setup_required", "the client asked for a consent; run `python3 lib/cloud_writer.py setup` "
                                              "in a terminal once") from None
+            if starts: (directory / PREVIOUS_PLAN).unlink(missing_ok=True)
     except (GitError, OSError) as error:
         if job.state in ("submitting", "submitted"): raise
         raise Stop("snapshot_failed", f"the snapshot could not be built: {type(error).__name__}") from None
@@ -1061,10 +1073,16 @@ def check_finished(root, plan):
         entries = tree_entries(root, checkpoint)
     except GitError:
         raise Stop("integrity_failed", f"the checkpoint {checkpoint} of the finished segments is missing") from None
-    for path in sorted({path for entry in plan["done"] for path in entry["files"]}):
+    folders = {parent for path in entries for parent in parents(path)}
+    def as_applied(path):
         mode, _, blob = entries.get(path, "000000 blob ").split(" ")
-        if (any(directory_mode(root / parent) is False for parent in parents(path))
-                or not matches(root, path, read_file(root / path), mode, blob)):
+        for parent in parents(path):  # a later segment may have made a file of the folder of a deleted path
+            if directory_mode(root / parent) is False: return parent in entries and bool(read_file(root / parent))
+        found = read_file(root / path)
+        if path in folders and directory_mode(root / path) is not False: return True  # or a folder of a deleted file
+        return matches(root, path, found, mode, blob)
+    for path in sorted({path for entry in plan["done"] for path in entry["files"]}):
+        if not as_applied(path):
             raise Stop("worktree_conflict", "a file of a finished segment is no longer as it was applied; compare the "
                                             f"worktree with the checkpoint {checkpoint}. Nothing was changed")
 
@@ -1155,10 +1173,11 @@ def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
             git(root, "apply", "--check", str(patch_path))
         except GitError:
             raise Stop("apply_failed", "the patch does not apply to the worktree; nothing was changed") from None
+        # From before the checkpoint commit, so that it gets its ref: a signal waits until this segment is recorded.
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         record = {"files": sorted(changes), "patch_sha256": received, "checkpoint": make_checkpoint(
             root, flow_id, head, source, source_entries, changes, patch_path, Path(work))} if plan else {}
 
-    signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)  # a signal waits until this segment is recorded
     check_head(root, flow_id, head)
     job.save(state="applying", **record)
     finished = False
@@ -1203,12 +1222,13 @@ def run_step(args, root, prompt, entries, excluded, job, plan, request, head, de
     check_head(root, args.flow_id, head)
     if excluded: check_excluded(tree_entries(root, head), entries, excluded)
     if not resumed: upload_directory()  # a resumed job needs no upload
-    email, team = check_account(args.account, deadline)
+    login = check_account(args.account, deadline)
     try:
         if not resumed:
-            check_quota(email, team, args.quota_ceiling)
+            check_quota(*login, args.quota_ceiling)  # before the slow steps; repeated after them
             source = plan["done"][-1]["checkpoint"] if plan and plan["done"] else head
-            prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request, head, source, deadline)
+            prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request, head, source, login,
+                               deadline)
     finally:
         result["session"] = job.record.get("session")
     lines = wait_for_result(job, directory, deadline, fresh=not resumed)
@@ -1253,7 +1273,7 @@ def run_job(args, result):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
     result["job"] = str(job.path)
-    with lock(directory / "lock", "another run of this flow's cloud job is active"):
+    with lock(directory / "lock", BUSY):
         job.load()
         result["session"] = job.record.get("session")
         if "head" in job.record and not (job.state == "applied" and job.record["request"] not in requests):
@@ -1268,7 +1288,15 @@ def run_job(args, result):
             raise Stop("pending_job", "an unfinished segment plan has another prompt, segment file, allow list, exclude "
                                       "list, model or HEAD; repeat that command, or hand it over. Nothing was sent")
         if not (wanted and plan and plan["request"] == wanted["request"]): plan = wanted
-        recorded = record_done(directory, job, plan)
+        # Before "already applied": a finished plan must not hide another job that is still running.
+        if job.state == "submitted" and requests[len(plan["done"]) if plan else 0:][:1] != [job.record["request"]]:
+            raise Stop("pending_job", "an unfinished cloud job has another prompt, allow list, exclude list, model or "
+                                      f"HEAD; repeat that command, or move {job.path} away to drop it. Nothing was sent")
+        recorded = with_applied(job, plan)
+        if recorded:  # the record is from an earlier run: the files may have changed since
+            check_head(root, args.flow_id, plan["head"])
+            check_finished(root, recorded)
+            plan = record_done(directory, job, plan)
         if plan: result["files"] = shown_files(plan)
         if plan and not unfinished(plan) and not recorded:
             raise Stop("already_applied", "all segments of this identical plan were already applied to the worktree; "
@@ -1277,9 +1305,6 @@ def run_job(args, result):
         if not plan and job.state == "applied" and job.record["request"] == requests[0]:
             raise Stop("already_applied", "the result of this identical request was already applied to the worktree; "
                                           f"nothing was sent or changed. To send it again, move {job.path} away")
-        if job.state == "submitted" and job.record["request"] != requests[len(plan["done"]) if plan else 0]:
-            raise Stop("pending_job", "an unfinished cloud job has another prompt, allow list, exclude list, model or "
-                                      f"HEAD; repeat that command, or move {job.path} away to drop it. Nothing was sent")
         if not plan:
             paths = run_step(args, root, prompt, entries, excluded, job, None, requests[0], head, deadline, result)
             result["files"] = [os.fsencode(path).decode(errors="replace") for path in paths]
@@ -1292,7 +1317,7 @@ def run_job(args, result):
         while unfinished(plan):
             number = len(plan["done"])
             run_step(args, root, tasks[number], entries, excluded, job, plan, requests[number], head, deadline, result)
-            record_done(directory, job, plan)
+            plan = record_done(directory, job, plan)
             result["files"] = shown_files(plan)
             if unfinished(plan): signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)  # one that waited stops here
     return "applied", "the result is in the worktree, uncommitted"
@@ -1327,14 +1352,14 @@ def run_handover(args, result):
     if not directory.is_dir(): raise nothing
     job = Job(directory)
     result["job"] = str(job.path)
-    with lock(directory / "lock", "a run of this flow's cloud job is active: stop it first"):
+    with lock(directory / "lock", BUSY):
         job.load()
         if job.state == "applying": raise Stop("apply_failed", applying_message(root, job))
         if job.state == "submitting" and "request" not in job.record:
             raise Stop("submission_unknown", f"the job record is damaged: inspect it, then move {job.path} away")
         plan = binding_plan(directory, job)
         if job.state != "void":
-            record_done(directory, job, plan)
+            plan = record_done(directory, job, plan)
             if not is_live(job, plan): raise nothing
             # Not the commit: after one the run cannot continue, and this is the way out.
             if git(root, "rev-parse", "--symbolic-full-name", "HEAD").decode().strip() != f"refs/heads/af/{args.flow_id}":

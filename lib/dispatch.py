@@ -1,6 +1,7 @@
 """Run workers with logged output and quota-only safe failover."""
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -14,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-from cloud_writer import Stop, cloud_work_is_live, read_segments
+from cloud_writer import Stop, no_cloud_work, read_segments
 from config import load_recorded_config
 from selection import REVIEW_ROLES, choose
 from state import locked, now, read_record, state_path, write_record
@@ -263,13 +264,15 @@ def refund_dispatch(worktree, flow_id):
         record.update({"dispatches": max(record.get("dispatches", 0) - 1, 0), "updated_at": now()})
         write_record(path, record)
 
-def refuse_beside_cloud_work(worktree, flow_id):
-    """A local writer must not edit files that a cloud result may still change."""
-    if cloud_work_is_live(common_dir(worktree) / ".af" / "cloud" / flow_id):
+def refuse_beside_cloud_work(worktree, flow_id, held):
+    """A local writer must not edit files that a cloud result may still change. Keep cloud runs out until held ends."""
+    try:
+        held.enter_context(no_cloud_work(common_dir(worktree) / ".af" / "cloud" / flow_id))
+    except (Stop, OSError):  # a lock that cannot be opened counts as held
         command = shlex.join(["python3", str(CLOUD_WRITER), "handover", "--worktree", str(worktree), "--flow-id", flow_id])
         raise RuntimeError("this flow has unfinished cloud work or an active cloud run; continue it with role "
                            "writer_cloud, or hand it over to a local writer first. If a run is still active, the "
-                           f"handover answers `busy`: stop that run first. Command: {command}")
+                           f"handover answers `busy`: stop that run first. Command: {command}") from None
 
 def run_dispatch(args):
     if args.config is not None:
@@ -306,9 +309,12 @@ def run_dispatch(args):
 
     if "quota_ceiling_percent" in config:
         cloud_options[:0] = ["--quota-ceiling", str(config["quota_ceiling_percent"])]
-    if args.role != "writer_cloud" and args.role not in REVIEW_ROLES:
-        refuse_beside_cloud_work(worktree, args.flow_id)
+    with contextlib.ExitStack() as held:
+        if args.role != "writer_cloud" and args.role not in REVIEW_ROLES:
+            refuse_beside_cloud_work(worktree, args.flow_id, held)
+        return run_candidates(args, worktree, config, cloud_options)
 
+def run_candidates(args, worktree, config, cloud_options):
     selection = choose(args.role, config, args.writer_company)
     if selection.get("quota_ceiling_reached"):
         return emit({"status": "waiting_for_quota", "role": args.role,

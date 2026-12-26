@@ -359,6 +359,8 @@ class DispatchCommandTests(unittest.TestCase):
             return {"request": "r", "head": "h", "segments": [{"title": "One", "task": "first"}] * segments,
                     "done": list(done)}
         first = step_requests(plan())[0]
+        self.write_config({"writer": [{"via": "pi", "provider": "openai", "model": "writer", "company": "OpenAI"}],
+                           "small_review": [{"via": "claude", "model": "reviewer", "company": "Anthropic"}]})
         cases = (("submitting", {"state": "submitting"}, None, True), ("submitted", submitted, None, True),
                  ("applying", {"state": "applying"}, None, True), ("damaged job", "{", None, True),
                  ("unfinished plan", {**applied, "request": first}, plan(segments=2), True),
@@ -385,8 +387,9 @@ class DispatchCommandTests(unittest.TestCase):
                                   result.stderr)
                 if name == "submitted":
                     review = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
-                                         "--role", "small_review", "--prompt", "x")
-                    self.assertNotIn("handover", review.stderr)
+                                         "--role", "small_review", "--prompt", "x", "--writer-company", "OpenAI")
+                    self.assertEqual((review.returncode, self.claude_args_file.exists(), self.dispatches()),
+                                     (0, True, before), review.stderr)
 
     def test_a_local_writer_waits_for_a_cloud_run_that_has_not_written_its_record(self):
         directory = self.repo / ".git/.af/cloud/dispatch-001"
@@ -406,14 +409,12 @@ class DispatchCommandTests(unittest.TestCase):
                 accepted = self.dispatch()
                 self.assertEqual((accepted.returncode, self.dispatches()), (0, before + 1), accepted.stderr)
 
-    def test_the_cloud_guard_creates_nothing_and_follows_no_symlink(self):
-        cloud = self.repo / ".git/.af/cloud"
+    def test_the_cloud_guard_creates_only_its_lock_and_follows_no_symlink(self):
+        directory = self.repo / ".git/.af/cloud/dispatch-001"
         self.assertEqual(self.dispatch().returncode, 0)
-        self.assertFalse(cloud.exists())
-        directory = cloud / "dispatch-001"
-        directory.mkdir(parents=True)
-        self.assertEqual(self.dispatch().returncode, 0)
-        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(([path.name for path in directory.iterdir()], directory.stat().st_mode & 0o777),
+                         (["lock"], 0o700))
+        (directory / "lock").unlink()
         target = self.base / "target"
         (directory / "lock").symlink_to(target)
         for exists in (False, True):
