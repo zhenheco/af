@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timedelta, timezone
 import fcntl
 import gzip
 import hashlib
@@ -27,6 +28,12 @@ from dispatch import RESERVED_EXIT_STATUSES
 
 FLOW = "cloud-1"
 SECRET = "SECRET-TOKEN"
+TEAM = "Sample Crew"
+USER = f"someone@example.invalid \u00b7 {TEAM}"
+
+def ago(seconds):
+    """A readAt as magpie writes it."""
+    return (datetime.now(timezone(timedelta(hours=8))) - timedelta(seconds=seconds)).isoformat()
 
 FAKE_CLAUDE = r'''
 import base64, glob, gzip, hashlib, json, os, re, signal, subprocess, sys, time, uuid
@@ -57,7 +64,8 @@ def auth():
         time.sleep(60)
     if "auth_text" in mode:
         print(mode["auth_text"]); return 0
-    status = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.invalid"}
+    status = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.invalid",
+              "orgName": "Sample Crew"}
     status.update(mode.get("auth", {}))
     print(json.dumps(status))
     return 0 if status["loggedIn"] else 1
@@ -309,7 +317,7 @@ class CloudFixture(unittest.TestCase):
         (self.fake / "mode.json").write_text(json.dumps(settings))
 
     def quota_row(self, five=10, seven=20, **changes):
-        return {"provider": "claude", "user": "someone@example.invalid", "windows": [
+        return {"provider": "claude", "user": USER, "readAt": ago(0), "windows": [
             {"name": "5 hours", "used": five}, {"name": "7 days", "used": seven},
             {"name": "7 days · Fable", "used": 100}], **changes}
 
@@ -332,6 +340,7 @@ class CloudFixture(unittest.TestCase):
         result = json.loads(stdout.strip().splitlines()[-1])
         self.assertEqual(code, cloud_writer.EXIT_CODES[result["status"]], result)
         self.assertNotIn("example.invalid", stdout + stderr)
+        self.assertNotIn(TEAM, stdout + stderr)
         self.assertNotIn(SECRET, stdout + stderr)
         self.assertNotIn("Traceback", stderr)
         return result
@@ -1996,20 +2005,85 @@ class QuotaTests(CloudFixture):
         five, seven = window("5 hours", 1), window("7 days", 1)
         for name, rows in (
                 ("5 hours at the ceiling", [row(five=90)]), ("7 days over the ceiling", [row(seven=95.5)]),
-                ("no row", []), ("another login", [row(user="other@example.invalid")]),
-                ("same name, other domain", [row(user="someone@other.invalid")]),
+                ("no row", []), ("another login", [row(user=f"other@example.invalid · {TEAM}")]),
+                ("same name, other domain", [row(user=f"someone@other.invalid · {TEAM}")]),
+                ("another team", [row(user="someone@example.invalid · Other Crew")]),
+                ("longer team", [row(user=f"{USER} · Other Crew")]), ("team in other case", [row(user=USER.lower())]),
+                ("no team", [row(user="someone@example.invalid")]),
+                ("empty team", [row(user="someone@example.invalid · ")]), ("user is not text", [row(user=[USER])]),
                 ("another provider", [row(provider="codex")]), ("two rows", [row(), row()]),
                 ("no 5 hours", [row(windows=[seven])]), ("no 7 days", [row(windows=[five])]),
                 ("a window twice", [row(windows=[five, five, seven])]), ("no windows", [row(windows=None)]),
                 ("used as text", [row(five="10")]), ("used as bool", [row(seven=True)]), ("used null", [row(five=None)]),
                 ("used NaN", [row(five=float("nan"))]), ("used negative", [row(five=-1)]),
                 ("no used", [row(windows=[{"name": "5 hours"}, seven])]),
-                ("readError", [row(readError="failed")]), ("readDeferred", [row(readDeferred=True)]),
+                ("readError", [row(readError="failed")]), ("error", [row(error="failed")]),
                 ("balance", [row(five=100, balance=50, holds=False)])):
             with self.subTest(name=name):
                 self.quota(*rows)
                 result = self.assert_stop("quota_unavailable", 0)
                 self.assertIn("nothing was sent", result["message"])
+
+    def test_nothing_is_sent_when_the_login_names_no_team(self):
+        for team, user in ((None, "someone@example.invalid"), ("", "someone@example.invalid"),
+                           ("", "someone@example.invalid · "), (5, "someone@example.invalid · 5")):
+            with self.subTest(team=team, user=user):
+                self.mode(auth={"orgName": team})
+                self.quota(self.quota_row(user=user))
+                self.assert_stop("quota_unavailable", 0)
+        with self.subTest("missing"):
+            self.mode(auth_text=json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                                            "email": "someone@example.invalid"}))
+            self.quota(self.quota_row(user="someone@example.invalid"))
+            self.assert_stop("quota_unavailable", 0)
+
+    def test_nothing_is_sent_on_a_quota_without_a_recent_time(self):
+        no_time = self.quota_row()
+        del no_time["readAt"]
+        rows = {"missing": no_time}
+        for name, value in (("null", None), ("number", time.time()), ("garbage", "just now"), ("empty", ""),
+                            ("no offset", ago(0)[:-6]), ("future", ago(-60)), ("old", ago(301))):
+            rows[name] = self.quota_row(readAt=value)
+        for name, row in rows.items():
+            for deferred in ({}, {"readDeferred": True}):
+                with self.subTest(name=name, **deferred):
+                    self.quota({**row, **deferred})
+                    self.assert_stop("quota_unavailable", 0)
+
+    def test_the_task_is_sent_with_one_recent_row_of_the_login_and_its_team(self):
+        row = self.quota_row
+        utc = datetime.now(timezone.utc).isoformat()
+        for name, rows in (
+                ("beside other accounts", [row(provider="codex"), row(user="someone@example.invalid · Other Crew"), row()]),
+                ("deferred", [row(readDeferred=True)]), ("almost 5 minutes", [row(readAt=ago(270))]),
+                ("Z", [row(readAt=utc.replace("+00:00", "Z"))])):
+            with self.subTest(name=name):
+                self.quota(*rows)
+                sent = len(self.calls())
+                self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", sent + 1))
+                for path in (*self.job.parent.rglob("*"), *self.upload.parent.rglob("*")):
+                    if path.is_file():
+                        self.assertNotIn(TEAM.encode(), path.read_bytes(), path)
+                        self.assertNotIn(b"someone@example.invalid", path.read_bytes(), path)
+                git(self.worktree, "checkout", "-q", "--", ".")
+                self.job.unlink()
+
+    def test_the_age_limit_is_exact_and_the_clock_is_read_once(self):
+        now = datetime(2026, 12, 26, 13, 35, tzinfo=timezone.utc)
+        for read_at, accepted in (
+                ("2026-12-26T21:35:00+08:00", True), ("2026-12-26T21:33:33.478313+08:00", True),
+                ("2026-12-26T21:30:00+08:00", True), ("2026-12-26T21:29:59.999999+08:00", False),
+                ("2026-12-26T21:35:00.000001+08:00", False), ("2026-12-26T13:33:33Z", True),
+                ("2026-12-26T13:33:33.47831Z", True), ("2026-12-26T13:33:33.478313123Z", True)):
+            with self.subTest(read_at=read_at), \
+                    mock.patch.object(cloud_writer, "fetch_quotas", return_value=[self.quota_row(readAt=read_at)]), \
+                    mock.patch.object(cloud_writer, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = now
+                if accepted: cloud_writer.check_quota("someone@example.invalid", TEAM, 90)
+                else:
+                    with self.assertRaises(cloud_writer.Stop):
+                        cloud_writer.check_quota("someone@example.invalid", TEAM, 90)
+                self.assertEqual(clock.now.call_count, 1)
 
     def test_nothing_is_sent_when_the_quota_source_cannot_be_read(self):
         for text in ("{", "[]", '{"data": {}}'):
@@ -2030,7 +2104,7 @@ class QuotaTests(CloudFixture):
         self.mode(fetch="fail")
         self.assertEqual(self.run_cloud()["status"], "fetch_failed")
         self.quota()
-        self.mode()
+        self.mode(auth={"orgName": None})
         self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
 
 

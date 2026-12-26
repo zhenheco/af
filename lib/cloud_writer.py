@@ -7,6 +7,7 @@ commit is uploaded, a path outside the allow list or half a patch reaches the wo
 import argparse
 import base64
 import contextlib
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import functools
@@ -53,6 +54,7 @@ CALL_SECONDS = 300
 STATUS_SECONDS = 20
 MAX_FETCH_FAILURES = 5
 QUOTA_WINDOWS = ("5 hours", "7 days")
+QUOTA_MAX_AGE = timedelta(minutes=5)
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 MARKER = "af-cloud-upload"
 IDENTITY = {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (
@@ -474,7 +476,8 @@ def cloud_work_is_live(directory):
 # --- account ---------------------------------------------------------------------------------
 
 def check_account(account, deadline):
-    """Return the email of the login. It stays in memory: never print or store it."""
+    """Return the email and the team name of the login, the name unchecked. Both stay in memory: never print or
+    store them."""
     with tempfile.TemporaryDirectory(prefix="af-cloud-") as empty:
         try:
             _, stdout, _ = run(["claude", "auth", "status", "--json"], empty, client_environment(),
@@ -493,16 +496,17 @@ def check_account(account, deadline):
     if (status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty"
             or not isinstance(email, str) or email.rpartition("@")[0] != account):
         raise Stop("account_mismatch", "the cloud login is not the configured account on a claude.ai subscription")
-    return email
+    return email, status.get("orgName")
 
-def check_quota(email, ceiling):
-    """Stop unless magpie shows exactly this login below the ceiling in both windows. Unlike the selection of
-    local candidates, unknown means no here, and purchased credits do not count."""
+def check_quota(email, team, ceiling):
+    """Stop unless magpie recently saw exactly this login and team below the ceiling in both windows. Unlike the
+    selection of local candidates, unknown means no here, and purchased credits do not count."""
     def refuse(reason):
         raise Stop("quota_unavailable", f"{reason}; nothing was sent")
+    if not isinstance(team, str) or not team: refuse("claude auth status names no team for the cloud login")
     try:
         rows = [row for row in fetch_quotas() if isinstance(row, dict) and row.get("provider") == "claude"
-                and row.get("user") == email]
+                and isinstance(row.get("user"), str) and row["user"].partition(" \u00b7 ")[::2] == (email, team)]
     except Stop:  # a signal
         raise
     except Exception:
@@ -510,8 +514,15 @@ def check_quota(email, ceiling):
     if len(rows) != 1:
         refuse(f"the quota list has {len(rows)} rows for the cloud account instead of one; the account must be in magpie")
     row, = rows
-    if any(row.get(key) not in (None, False) for key in ("readError", "readDeferred")):
+    if any(row.get(key) not in (None, False) for key in ("readError", "error")):
         refuse("the quota of the cloud account could not be read just now")
+    try:  # before Python 3.11 fromisoformat knows no Z and only 3 or 6 digits of a second
+        read_at = re.sub(r"\.(\d+)", lambda match: f".{match[1]:0<6.6}", row.get("readAt")).replace("Z", "+00:00")
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(read_at)
+    except (TypeError, ValueError):  # also a time without an offset
+        refuse("the quota list does not say when the quota of the cloud account was read")
+    if not timedelta(0) <= age <= QUOTA_MAX_AGE:
+        refuse("the quota of the cloud account was not read within the last 5 minutes")
     windows = row.get("windows") if isinstance(row.get("windows"), list) else []
     for name in QUOTA_WINDOWS:
         used = [window.get("used") for window in windows if isinstance(window, dict) and window.get("name") == name]
@@ -1192,10 +1203,10 @@ def run_step(args, root, prompt, entries, excluded, job, plan, request, head, de
     check_head(root, args.flow_id, head)
     if excluded: check_excluded(tree_entries(root, head), entries, excluded)
     if not resumed: upload_directory()  # a resumed job needs no upload
-    email = check_account(args.account, deadline)
+    email, team = check_account(args.account, deadline)
     try:
         if not resumed:
-            check_quota(email, args.quota_ceiling)
+            check_quota(email, team, args.quota_ceiling)
             source = plan["done"][-1]["checkpoint"] if plan and plan["done"] else head
             prepare_and_submit(args, root, prompt, entries, excluded, job, plan, request, head, source, deadline)
     finally:

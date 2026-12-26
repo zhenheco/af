@@ -86,7 +86,7 @@ When the upload stops because of files the task does not need (many screenshots,
 
 For a large task add `--segments "$S/segments.json"`, a JSON list of `{"title", "task"}`; `--prompt` is then the shared instruction. The segments run in order and each builds on the one before. Do not commit or edit in `W` until the plan has ended. The identical command continues it.
 
-Before every submission af checks the cloud login in magpie's quota list. An account missing from that list is never used. `quota_unavailable`: nothing was sent for the current segment or task; report `cloud.message`. Hand over as below, or run the identical command again after the quota has reset or the owner has fixed the list.
+Before every submission af checks the cloud login in magpie's quota list. An account missing from that list, or whose quota magpie last read more than 5 minutes ago, is never used. `quota_unavailable`: nothing was sent for the current segment or task; report `cloud.message`. Hand over as below, or run the identical command again after the quota has reset, magpie has read it again or the owner has fixed the list.
 
 While a cloud run of the flow is active or its cloud work is unfinished, a local writer dispatch exits 2 and names the handover command. af does not switch by itself. When a `writer_cloud` run stops with `quota_exhausted` or `quota_unavailable`, you may hand over without asking the owner and let the local writer finish. Handover voids this flow's cloud work for good, and cloud changes that were not fetched are lost:
 
