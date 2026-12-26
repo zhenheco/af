@@ -736,13 +736,22 @@ def record_before(root, changes):
             raise Stop("worktree_conflict", "a path the result touches is not clean in the worktree; nothing was changed")
     return files, folders
 
-def restore(root, files, folders):
-    """Put every touched path back; return whether the worktree is verified to be as before."""
+def added_files(root, changes, work):
+    """Return {path: (bytes, executable)} of the added files, exactly as git apply will write them."""
+    env = {"GIT_OBJECT_DIRECTORY": str(work / "objects")}
+    return {path: (git(root, "cat-file", "--filters", f"--path={path}", new_blob, env=env), new_mode == "100755")
+            for path, (old_mode, new_mode, _, new_blob) in changes.items() if old_mode == "000000"}
+
+def restore(root, files, folders, added):
+    """Put every touched path back, except a new file that is not the one the patch adds: somebody else made it.
+    Return whether the worktree is verified to be as before."""
     try:
-        for path, before in files.items():
-            if before is None: (root / path).unlink(missing_ok=True)
+        for path, expected in added.items():
+            found = read_file(root / path)
+            if found and (found[0], bool(found[1] & 0o100)) == expected: (root / path).unlink()
         for folder in sorted(folders, key=len, reverse=True):
-            if folders[folder] is None and directory_mode(root / folder) is not None: (root / folder).rmdir()
+            if folders[folder] is None and directory_mode(root / folder) is not None:
+                with contextlib.suppress(OSError): (root / folder).rmdir()  # not empty: the check below reports it
         for folder in sorted(folders, key=len):  # git removes directories it empties
             if folders[folder] is not None and directory_mode(root / folder) is None:
                 (root / folder).mkdir()
@@ -762,12 +771,13 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
     check_head(root, flow_id, head)
     with tempfile.TemporaryDirectory(prefix="af-cloud-") as work:
         changes = planned_changes(root, head, patch_path, Path(work))
-    check_scope(changes, entries)
-    files, folders = record_before(root, changes)
-    try:
-        git(root, "apply", "--check", str(patch_path))
-    except GitError:
-        raise Stop("apply_failed", "the patch does not apply to the worktree; nothing was changed") from None
+        check_scope(changes, entries)
+        files, folders = record_before(root, changes)
+        try:
+            added = added_files(root, changes, Path(work))
+            git(root, "apply", "--check", str(patch_path))
+        except GitError:
+            raise Stop("apply_failed", "the patch does not apply to the worktree; nothing was changed") from None
 
     for number in SIGNALS: signal.signal(number, signal.SIG_IGN)
     check_head(root, flow_id, head)
@@ -779,7 +789,7 @@ def verify_and_apply(root, flow_id, job, entries, patch_path):
     except Exception:  # no kind of failure may leave half a patch behind
         done = False
     if not done:
-        if not restore(root, files, folders):
+        if not restore(root, files, folders, added):
             raise Stop("apply_failed", f"the apply failed and so did the rollback: inspect {root}, then move "
                                        f"{job.path} away")
         job.save(state="submitted")

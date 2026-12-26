@@ -1,3 +1,6 @@
+import base64
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +13,8 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -546,6 +551,25 @@ class CloudWriterTests(unittest.TestCase):
         self.assert_stop("secrets_found", 0, prompt=f"use {SECRET}")
         self.assert_stop("secrets_found", 0, f"src/{SECRET}")
 
+    @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks is not installed")
+    def test_the_real_gitleaks_finds_a_token_the_repository_marks_as_not_diffable(self):
+        (self.bin / "gitleaks").unlink()
+        (self.bin / "gitleaks").symlink_to(shutil.which("gitleaks"))
+        token = "gh" + "p_" + hashlib.sha256(b"not a real token").hexdigest()[:36]  # no scanner may flag this file
+        (self.worktree / "src/key.txt").write_text(f"token = {token}\n")
+        (self.worktree / ".gitattributes").write_text("* -diff\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "hidden")
+        self.assertNotIn(token, json.dumps(self.assert_stop("secrets_found", 0)))
+
+    def test_a_snapshot_with_a_remote_or_an_unexpected_object_is_not_sent(self):
+        for name, extra in (("remote", "'remote', 'add', 'origin', '/nowhere'"),
+                            ("object", "'hash-object', '-w', '--stdin', stdin=b'stray'")):
+            with self.subTest(name=name):
+                result = self.assert_stop("snapshot_failed", 0, runner=self.around_git(
+                    "reset", after=f"real(args[0], {extra})"))
+                self.assertIn("not one clean commit", result["message"])
+
     def test_scan_that_cannot_be_trusted_stops(self):
         for how in ("zero", "crash", "bad_report", "disagree", "no_report", "no_count"):
             with self.subTest(how=how):
@@ -728,7 +752,126 @@ class CloudWriterTests(unittest.TestCase):
                 self.mode(**{"work": big, **settings})
                 self.assert_stop(status, 1)
 
+    def test_a_patch_over_the_size_limit_is_refused_without_being_unpacked(self):
+        def digest(value): return hashlib.sha256(value).hexdigest()
+        patch = b"x" * 5000
+        data = base64.b64encode(gzip.compress(patch))
+        rows = (f"AF-EXPORT-META n base {digest(patch)} {len(patch)} {digest(data)} {len(data)} 1\n"
+                f"AF-EXPORT-CHUNK n 0 {digest(data)} {data.decode()}")
+        lines = [("user", {}, {"content": [{"type": "tool_result", "content": rows}]})]
+        sizes, real = [], zlib.decompressobj
+
+        class Inflater:
+            def __init__(self, **options): self.inner = real(**options)
+            def __getattr__(self, name): return getattr(self.inner, name)
+            def decompress(self, *args):
+                sizes.append(len(output := self.inner.decompress(*args)))
+                return output
+
+        with mock.patch.object(cloud_writer.zlib, "decompressobj", Inflater):
+            with mock.patch.object(cloud_writer, "MAX_PATCH_BYTES", len(patch)):
+                self.assertEqual(cloud_writer.read_export(lines, "n", "base"), patch)
+            for limit in (len(patch) - 1, 100):
+                with self.subTest(limit=limit), mock.patch.object(cloud_writer, "MAX_PATCH_BYTES", limit):
+                    with self.assertRaises(cloud_writer.Stop) as stop:
+                        cloud_writer.read_export(lines, "n", "base")
+                    self.assertEqual(stop.exception.status, "integrity_failed")
+                    self.assertLessEqual(sizes[-1], limit + 1)
+
     # --- verification and apply --------------------------------------------------------------
+
+    def around_git(self, *command, before="pass", after="pass"):
+        """Return a runner that executes a statement before and after the git command with exactly these words
+        ("apply" stands for the real apply, which has the patch as its only argument)."""
+        return ("-c", f"import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n"
+                      "from pathlib import Path\n"
+                      "real = cloud_writer.git\n"
+                      "def git(*args, **kwargs):\n"
+                      f"    hit = args[1:{len(command) + 1}] == {command!r} and (args[1] != 'apply' or len(args) == "
+                      f"{len(command) + 2})\n"
+                      "    root = Path(args[0])\n"
+                      f"    if hit: {before}\n"
+                      "    value = real(*args, **kwargs)\n"
+                      f"    if hit: {after}\n"
+                      "    return value\n"
+                      "cloud_writer.git = git\n"
+                      "raise SystemExit(cloud_writer.main())")
+
+    def fresh_job(self):
+        self.job.unlink(missing_ok=True)
+        (self.fake / "calls.jsonl").unlink(missing_ok=True)
+        git(self.worktree, "reset", "-q", "--hard")
+        git(self.worktree, "clean", "-qfdx")
+
+    def test_a_file_somebody_creates_just_before_the_apply_survives_the_rollback(self):
+        self.mode(work="echo two >> src/a.txt; mkdir -p src/deep; echo x > src/deep/new.txt")
+        new = self.worktree / "src/deep/new.txt"
+        folder = "(root / 'src/deep').mkdir(); "
+        for name, create in (("content", "(root / 'src/deep/new.txt').write_text('mine\\n')"),
+                             ("mode", "(root / 'src/deep/new.txt').write_text('x\\n'); "
+                                      "(root / 'src/deep/new.txt').chmod(0o755)"),
+                             ("symlink", "(root / 'src/deep/new.txt').symlink_to('mine')")):
+            with self.subTest(name=name):
+                self.fresh_job()
+                before = self.files()
+                result = self.run_cloud(runner=self.around_git("apply", before=folder + create))
+                self.assertTrue(os.path.lexists(new), f"the file of the user is gone: {result}")
+                self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+                self.assertIn("so did the rollback: inspect", result["message"])
+                if name == "symlink": self.assertEqual(os.readlink(new), "mine")
+                else: self.assertEqual((new.read_text(), os.access(new, os.X_OK)),
+                                       ("mine\n", False) if name == "content" else ("x\n", True))
+                after = self.files()
+                self.assertEqual({path: after[path] for path in before}, before)
+
+    def test_a_rollback_removes_what_was_applied_and_keeps_what_was_replaced(self):
+        self.mode(work="echo two >> src/a.txt; mkdir -p src/deep; echo x > src/deep/new.txt; echo x > src/more.txt")
+        before = self.files()
+        result = self.run_cloud(runner=self.around_git(
+            "apply", after="(root / 'src/deep/new.txt').write_text('mine\\n'); raise RuntimeError"))
+        self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+        after = self.files()
+        self.assertEqual(after.pop("src/deep/new.txt", (0, "gone"))[1], b"mine\n")
+        after.pop("src/deep")
+        self.assertEqual(after, before)
+
+    def test_a_rollback_knows_an_added_file_with_converted_line_ends(self):
+        (self.worktree / ".gitattributes").write_text("*.txt text eol=crlf\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "attributes")
+        self.fresh_job()
+        self.mode(work="echo x > src/new.txt; echo x > src/new.sh; chmod +x src/new.sh")
+        before = self.fingerprint()
+        seen = self.fake / "seen"
+        result = self.run_cloud(runner=self.around_git(
+            "apply", after=f"Path({str(seen)!r}).write_bytes((root / 'src/new.txt').read_bytes()); raise RuntimeError"))
+        self.assertEqual((result["status"], self.state()), ("apply_failed", "submitted"), result)
+        self.assertEqual(seen.read_bytes(), b"x\r\n")
+        self.assertEqual(self.fingerprint(), before)
+
+    def test_a_patch_that_fits_head_but_not_the_worktree_stops_before_the_apply(self):
+        # A test double: record_before already stops every real state found so far that would fail this check.
+        result = self.assert_stop("apply_failed", 1, runner=self.around_git(
+            "apply", "--check", before="raise cloud_writer.GitError('apply', b'')"))
+        self.assertIn("does not apply to the worktree; nothing was changed", result["message"])
+
+    def test_head_moved_between_the_check_and_the_apply(self):
+        files = self.files()
+        result = self.run_cloud(runner=self.around_git(
+            "apply", "--check", after="real(root, '-c', 'user.name=p', '-c', 'user.email=p@localhost', "
+                                      "'commit', '-q', '--allow-empty', '-m', 'person')"))
+        self.assertEqual((result["status"], self.state()), ("head_moved", "submitted"), result)
+        self.assertEqual((self.files(), git(self.worktree, "log", "-1", "--format=%s")), (files, "person"))
+
+    def test_signals_during_the_apply_are_ignored(self):
+        for number in cloud_writer.SIGNALS:
+            for when in ("before", "after"):
+                with self.subTest(signal=number.name, when=when):
+                    self.fresh_job()
+                    result = self.run_cloud(runner=self.around_git(
+                        "apply", **{when: f"os.kill(os.getpid(), {int(number)})"}))
+                    self.assertEqual((result["status"], self.state()), ("applied", "applied"), result)
+                    self.assertEqual((self.worktree / "src/a.txt").read_text(), "one\ntwo\n")
 
     def each_job(self, cases, status, *allow):
         for name, settings in cases.items():
