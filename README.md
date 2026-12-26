@@ -132,6 +132,10 @@ CLAUDE_CONFIG_DIR="$HOME/.claude-cloud" claude auth login
 python3 lib/cloud_writer.py setup
 ```
 
+Setup worked when its last line starts with `{"status": "setup_done", "message": "the upload directory is trusted for this login"`. That needs exit status 0 from the client and both answers in the client's own record. Any other end is `setup_required`, and the message says what to do.
+
+If you already ran `setup` when the upload directory was `~/.claude-cloud/af-upload/repo`, run it once again: the client refuses to upload from below its own configuration directory, so the path has changed. The old `~/.claude-cloud/af-upload` is unused, and af leaves it alone.
+
 Dispatch needs the paths the result may touch, as exact files or directories ending in `/`. Other roles refuse the flag, because only this role enforces it:
 
 ```sh
@@ -151,7 +155,7 @@ bin/af dispatch --worktree "$W" --flow-id <id> --role writer_cloud --allow-files
 - **Limits:** 100 MB compressed repository, a 100,000-byte prompt, 10 export chunks of 20,000 base64 characters (about 150 KB of compressed patch). A cloud change to a Git LFS file stops as `worktree_conflict` when the LFS filter is only in the global git config, which the script does not read. `af cleanup` does not remove `.af/cloud/`.
 - **Keep out of the cloud:** password vaults, production hosts, logged-in browsers or desktop apps, iOS packaging, Codex review, merging and releasing.
 
-`$AF_CLOUD_UPLOAD_DIR` (absolute) replaces the upload directory `~/.claude-cloud/af-upload/repo`; consent is per path, so run `setup` again after changing it. The script's status is in `cloud` in the dispatch output, with the commit (`head`) and the `excluded` paths, and each stop has its own exit status.
+`$AF_CLOUD_UPLOAD_DIR` (absolute) replaces the upload directory `~/.local/share/af/cloud-upload/repo`; consent is per path, so run `setup` again after changing it. The directory must not be, contain or lie inside `~/.claude` or `~/.claude-cloud`, and must not lie inside another git repository. Otherwise `setup` and `run` stop with `invalid_request` before they start the client. A job that is already submitted is still fetched. The script's status is in `cloud` in the dispatch output, with the commit (`head`) and the `excluded` paths, and each stop has its own exit status.
 
 ## Orca coordinator handoff
 

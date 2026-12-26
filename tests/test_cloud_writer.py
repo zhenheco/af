@@ -47,6 +47,10 @@ def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 def auth():
+    if mode.get("auth_hang"):
+        time.sleep(60)
+    if "auth_text" in mode:
+        print(mode["auth_text"]); return 0
     status = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "someone@example.invalid"}
     status.update(mode.get("auth", {}))
     print(json.dumps(status))
@@ -56,6 +60,17 @@ def say(text):
     sys.stdout.write(text + "\r\n")
     sys.stdout.flush()
 
+def record_consent():
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+    path.parent.mkdir(exist_ok=True)
+    if "config_text" in mode:
+        path.write_text(mode["config_text"]); return
+    config = json.loads(path.read_text()) if path.exists() else {
+        "oauthAccount": {"emailAddress": "someone@example.invalid"}}
+    config.setdefault("projects", {}).setdefault(os.getcwd(), {}).update(
+        mode.get("consent", {"hasTrustDialogAccepted": True, "hasAgreedToCloudUpload": True}))
+    path.write_text(json.dumps(config))
+
 def cloud():
     if not os.isatty(0):
         return 1
@@ -64,6 +79,10 @@ def cloud():
         say("\x1b[1mTrust\x1b[1Cthis\x1b[1Cfolder?\x1b[0m"); time.sleep(60)
     if submit == "upload":
         say("Upload\x1b[1Cthis repository\x1b[3Cto Anthropic?"); time.sleep(60)
+    if mode.get("record", True):
+        record_consent()
+    if "exit" in mode:
+        say(mode.get("text", "bye")); return mode["exit"]
     if submit == "hang":
         time.sleep(60)
     if submit == "quota":
@@ -273,7 +292,7 @@ class CloudWriterTests(unittest.TestCase):
         self.worktree = self.base / "tree"
         git(repo, "worktree", "add", "-q", "-b", f"af/{FLOW}", str(self.worktree))
         self.job = repo / ".git/.af/cloud" / FLOW / "job.json"
-        self.upload = self.home / ".claude-cloud/af-upload/repo"
+        self.upload = self.home / ".local/share/af/cloud-upload/repo"
         self.mode()
 
     def mode(self, **settings):
@@ -1578,14 +1597,11 @@ class CloudWriterTests(unittest.TestCase):
 
     # --- setup -------------------------------------------------------------------------------
 
-    def test_setup_needs_a_terminal_and_uploads_one_harmless_file(self):
-        command = [sys.executable, str(SCRIPT), "setup"]
-        refused = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        self.assertEqual(self.parsed(refused.returncode, refused.stdout)["status"], "setup_required")
-        self.assertEqual(self.calls(), [])
+    def run_setup(self, *runner):
+        """Run setup on a terminal; return its result and everything the terminal showed."""
         master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
-        process = subprocess.Popen(command, env=self.env, stdin=slave, stdout=slave, stderr=slave)
+        process = subprocess.Popen([sys.executable, *(runner or (str(SCRIPT),)), "setup"], env=self.env, stdin=slave,
+                                   stdout=slave, stderr=slave)
         os.close(slave)
         output = b""
         while True:
@@ -1593,12 +1609,236 @@ class CloudWriterTests(unittest.TestCase):
             except OSError: break
             if not data: break
             output += data
-        self.assertEqual(self.parsed(process.wait(), output.decode())["status"], "setup_done")
+        os.close(master)
+        return self.parsed(process.wait(), output.decode()), output.decode()
+
+    def test_setup_needs_a_terminal_and_uploads_one_harmless_file(self):
+        command = [sys.executable, str(SCRIPT), "setup"]
+        refused = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(self.parsed(refused.returncode, refused.stdout)["status"], "setup_required")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.run_setup()[0]["status"], "setup_done")
         call, = self.calls()
         self.assertEqual((call["argv"], call["cwd"], call["tty"]),
                          (["--cloud", "Reply with OK and stop."], str(self.upload), True))
         self.assertEqual(len(call["listing"]), 2)
         self.assertEqual(list(self.upload.iterdir()), [])
+        self.assertEqual(self.calls("auth"), [])
+
+    TRUST, UPLOAD = "hasTrustDialogAccepted", "hasAgreedToCloudUpload"
+
+    def test_setup_tells_every_outcome_apart(self):
+        yes = {self.TRUST: True, self.UPLOAD: True}
+        no_trust, no_upload = {self.TRUST: False}, {self.TRUST: True, self.UPLOAD: False}
+        logged_out, unknown = {"auth": {"loggedIn": False}}, {"auth_text": "someone@example.invalid"}
+        login = "claude auth login"
+        cases = {
+            "logged out": ({"exit": 1, "consent": {}, **logged_out}, [f'CLAUDE_CONFIG_DIR="$HOME/.claude-cloud" {login}']),
+            "trust": ({"exit": 1, "consent": no_trust}, ["trust this folder", "Login is not the problem"]),
+            "trust, login unknown": ({"exit": 1, "consent": no_trust, **unknown}, ["trust this folder"]),
+            "upload": ({"exit": 1, "consent": no_upload}, ["no consent to the upload is recorded", "Error line"]),
+            "client": ({"exit": 1, "consent": yes, "text": "Error: Not uploading"}, [str(self.upload), "does not help"]),
+            "unknown": ({"exit": 1, "config_text": "{someone@example.invalid"}, ["does not know why"]),
+            "unknown, exit 0": ({"exit": 0, "config_text": "{someone@example.invalid"}, ["could not confirm the consent"]),
+        }
+        messages = {}
+        for name, (mode, parts) in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.home / ".claude-cloud", ignore_errors=True)
+                self.mode(**mode)
+                result, _ = self.run_setup()
+                self.assertEqual(result["status"], "setup_required", result)
+                for part in parts: self.assertIn(part, result["message"])
+                self.assertEqual(login in result["message"], name == "logged out")
+                self.assertEqual("ogin is not the problem" in result["message"], name == "trust")
+                messages[name] = result["message"]
+                status = self.calls("auth")[-1]
+                self.assertEqual((status["argv"], status["tty"]), (["auth", "status", "--json"], False))
+        self.assertEqual(len(set(messages.values())), len(cases))
+
+        same = {  # further ways into the outcomes above
+            "trust": [{"exit": 0, "consent": no_trust}, {"exit": 0, "consent": {}},
+                      {"exit": 0, "config_text": "{}"}, {"exit": 1, "consent": {self.UPLOAD: True}}],
+            "upload": [{"exit": 0, "consent": no_upload}, {"exit": 7, "consent": {self.TRUST: True}},
+                       {"exit": 1, "consent": no_upload, **unknown}],
+            "logged out": [{"exit": 1, "consent": yes, **logged_out}, {"exit": 0, "config_text": "[", **logged_out},
+                           {"exit": 0, "consent": no_trust, **logged_out}],
+            "client": [{"exit": 7, "consent": yes}],
+            "unknown": [{"exit": 1, "record": False}, {"exit": 1, "consent": yes, **unknown},
+                        {"exit": 1, "consent": yes, "auth": {"loggedIn": "no"}},
+                        {"exit": 1, "consent": yes, "auth_text": "[]"}],
+            "unknown, exit 0": [{"exit": 0, "record": False}, {"exit": 0, "consent": {**yes, self.UPLOAD: 1}},
+                                {"exit": 0, "consent": {**yes, self.TRUST: "true"}},
+                                *({"exit": 0, "config_text": text} for text in (
+                                    "", "[]", "null", '{"projects": []}', '{"projects": null}',
+                                    json.dumps({"projects": {str(self.upload): "x"}})))],
+        }
+        for name, modes in same.items():
+            for mode in modes:
+                with self.subTest(name, mode=mode):
+                    shutil.rmtree(self.home / ".claude-cloud", ignore_errors=True)
+                    self.mode(**mode)
+                    result, _ = self.run_setup()
+                    self.assertEqual((result["status"], result["message"]), ("setup_required", messages[name]))
+
+    def test_setup_does_not_wait_long_for_the_login_state_and_never_writes_the_config_file(self):
+        self.mode(exit=1, consent={self.TRUST: True, self.UPLOAD: True}, auth_hang=True)
+        runner = ("-c", f"import sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer; "
+                        "cloud_writer.STATUS_SECONDS = 1; raise SystemExit(cloud_writer.main())")
+        started = time.monotonic()
+        result, _ = self.run_setup(*runner)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(result["status"], "setup_required")
+        self.assertIn("does not know why", result["message"])
+        config = self.home / ".claude-cloud/.claude.json"
+        config.chmod(0o400)
+        before = config.read_bytes(), config.stat().st_mtime_ns
+        self.mode(exit=0, record=False)
+        self.assertEqual(self.run_setup()[0]["status"], "setup_done")
+        self.assertEqual((config.read_bytes(), config.stat().st_mtime_ns), before)
+
+    def test_setup_without_the_client_on_path_stops(self):
+        (self.bin / "claude").unlink()
+        result, _ = self.run_setup()
+        self.assertEqual((result["status"], result["message"]),
+                         ("setup_required", "the claude executable is not on PATH"))
+
+    # --- place of the upload directory -------------------------------------------------------
+
+    def everything(self):
+        """Return every path of the fixture except the job records, which a run opens before it needs an upload."""
+        records = str(self.job.parents[2])
+        return {str(path) for path in self.base.rglob("*") if not str(path).startswith(records)}
+
+    def assert_place_refused(self, *parts):
+        """Setup and run both stop before any claude process and create nothing."""
+        for name, start in (("setup", lambda: self.run_setup()[0]), ("run", self.run_cloud)):
+            with self.subTest(command=name):
+                before = self.everything()
+                result = start()
+                self.assertEqual(result["status"], "invalid_request", result)
+                self.assertFalse((self.fake / "calls.jsonl").exists())
+                self.assertEqual(self.everything(), before)
+                self.assertIsNone(self.state())
+                for part in parts: self.assertIn(part, result["message"])
+        return result
+
+    def test_default_upload_directory_is_private_and_outside_config_directories_and_repositories(self):
+        for name, start in (("setup", lambda: self.run_setup()[0]), ("run", self.run_cloud)):
+            with self.subTest(command=name):
+                self.assertIn(start()["status"], ("setup_done", "applied"))
+                self.assertEqual(self.calls()[-1]["cwd"], str(self.upload))
+                for path in (self.upload, self.upload.parent):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+                self.assertEqual(sorted(path.name for path in self.upload.parent.iterdir()), ["repo", "repo.lock"])
+                self.assertFalse((self.home / ".claude-cloud/af-upload").exists())
+                shutil.rmtree(self.home / ".local")
+        for folder in (".claude", ".claude-cloud"):
+            self.assertNotIn(self.home / folder, self.upload.parents)
+        self.assertFalse(any((parent / ".git").exists() for parent in self.upload.parents))
+
+    def test_the_old_upload_directory_is_left_alone(self):
+        old = self.home / ".claude-cloud/af-upload/repo"
+        old.mkdir(parents=True, mode=0o755)
+        (old / "mine.txt").write_text("mine")
+        self.assertEqual(self.run_setup()[0]["status"], "setup_done")
+        self.assertEqual(self.run_cloud()["status"], "applied")
+        self.assertEqual([path.name for path in old.parent.rglob("*")], ["repo", "mine.txt"])
+
+    def test_upload_directory_that_touches_a_config_directory_is_refused(self):
+        for name in (".claude", ".claude-cloud"):
+            folder = self.home / name
+            for exists in (False, True):
+                if exists: folder.mkdir(exist_ok=True)
+                for path in (folder, folder / "a/up", self.home, Path("/"), self.home / name.upper() / "up",
+                             f"/{folder}/up", f"{self.home}/missing/../{name}/up"):
+                    with self.subTest(path=str(path), exists=exists):
+                        self.env["AF_CLOUD_UPLOAD_DIR"] = str(path)
+                        self.assert_place_refused(str(Path(path)), "Claude Code refuses to upload from its own "
+                                                  "configuration directory", "unset AF_CLOUD_UPLOAD_DIR")
+
+    def test_symlinks_around_a_config_directory_are_followed(self):
+        real = self.base / "dotfiles"
+        real.mkdir()
+        cloud = self.home / ".claude-cloud"
+        (self.base / "through").symlink_to(cloud)  # what it names does not exist yet
+        (self.base / "final").symlink_to(cloud / "new")
+        for path in ("through/a/up", "final"):
+            with self.subTest(path=path):
+                self.env["AF_CLOUD_UPLOAD_DIR"] = str(self.base / path)
+                resolved = cloud / ("a/up" if path != "final" else "new")
+                self.assert_place_refused(str(self.base / path), str(resolved), str(cloud))
+        for target in (real, self.base / "not-there-yet"):
+            cloud.symlink_to(target)
+            for path in (target, target / "up", self.home, cloud):
+                with self.subTest(target=target.name, path=str(path)):
+                    self.env["AF_CLOUD_UPLOAD_DIR"] = str(path)
+                    folder = self.home / ".claude" if path == self.home else cloud  # HOME holds both
+                    self.assert_place_refused(str(path), f"conflicts with {folder}:")
+            cloud.unlink()
+        cloud.mkdir()
+        (cloud / "out").symlink_to(real)  # the lock file would be made beside this entry
+        self.env["AF_CLOUD_UPLOAD_DIR"] = str(cloud / "out")
+        self.assert_place_refused(str(cloud))
+
+    def test_another_unicode_form_of_a_config_directory_is_refused(self):
+        home = self.base / unicodedata.normalize("NFC", "hömé")
+        home.mkdir()
+        self.env.update(HOME=str(home), AF_CLOUD_UPLOAD_DIR=unicodedata.normalize("NFD", str(home / ".claude/up")))
+        self.assert_place_refused()
+
+    def test_upload_directory_in_another_repository_is_refused(self):
+        project, bare = self.base / "project", self.base / "bare.git"
+        git(self.base, "init", "-q", "--bare", str(bare))
+        (self.base / "link").symlink_to(project / "src")
+        (project / "out").symlink_to(self.base / "no-hooks")
+        for path, folder in ((project / "up", project), (project / "a/b/up", project), (self.worktree / "up", self.worktree),
+                             (project / ".git/up", project), (bare / "up", bare), (bare / "refs/a/up", bare),
+                             (self.base / "link/up", project), (project / "out", project)):
+            with self.subTest(path=str(path)):
+                self.env["AF_CLOUD_UPLOAD_DIR"] = str(path)
+                self.assert_place_refused(str(path), str(folder), "could mix the two", "unset AF_CLOUD_UPLOAD_DIR")
+
+    def test_the_default_place_is_refused_when_home_is_a_repository(self):
+        git(self.home, "init", "-q")
+        result = self.assert_place_refused(str(self.upload), str(self.home), "set AF_CLOUD_UPLOAD_DIR to")
+        self.assertNotIn("unset", result["message"])
+
+    def test_a_symlink_loop_or_an_unreadable_parent_is_a_clean_stop(self):
+        (self.base / "one").symlink_to(self.base / "two")
+        (self.base / "two").symlink_to(self.base / "one")
+        locked = self.base / "locked"
+        locked.mkdir(mode=0)
+        self.addCleanup(locked.chmod, 0o700)
+        for path in ("one", "one/up", "locked/up", "locked/a/up"):
+            if path.startswith("locked") and os.geteuid() == 0: continue
+            with self.subTest(path=path):
+                self.env["AF_CLOUD_UPLOAD_DIR"] = str(self.base / path)
+                self.assert_place_refused(str(self.base / path))
+
+    def test_an_allowed_upload_directory_is_used_as_the_system_spells_it(self):
+        (self.home / "Real").mkdir()
+        (self.base / "link").symlink_to(self.home / "Real")
+        paths = [self.base / "link/up", f"{self.home}/.claude/missing/../../Real/up"]
+        if (self.home / "REAL").exists(): paths.append(self.home / "REAL/up")  # the file system ignores case
+        for path in paths:
+            with self.subTest(path=str(path)):
+                self.env["AF_CLOUD_UPLOAD_DIR"] = str(path)
+                self.assertEqual(self.run_setup()[0]["status"], "setup_done")
+                self.assertEqual(self.calls()[-1]["cwd"], str(self.home / "Real/up"))
+                self.assertFalse((self.home / ".claude").exists())
+
+    def test_a_submitted_job_resumes_with_a_refused_upload_directory(self):
+        self.mode(fetch="running")
+        self.assertEqual(self.run_cloud(timeout=3)["status"], "timeout")
+        self.mode()
+        for path in ("relative", str(self.home / ".claude-cloud/up")):
+            with self.subTest(path=path):
+                self.env["AF_CLOUD_UPLOAD_DIR"] = path
+                result = self.run_cloud()
+                self.assertEqual((result["status"], len(self.calls())), ("applied", 1), result)
+                git(self.worktree, "checkout", "-q", "--", ".")
+                self.record(state="submitted")
 
 
 if __name__ == "__main__":

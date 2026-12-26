@@ -47,6 +47,7 @@ MAX_CHUNKS = 10
 CHUNK_CHARS = 20_000  # cloud command output over 30,000 characters is truncated
 SUBMIT_SECONDS = 300
 CALL_SECONDS = 300
+STATUS_SECONDS = 20
 MAX_FETCH_FAILURES = 5
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 MARKER = "af-cloud-upload"
@@ -373,11 +374,46 @@ def check_account(account, deadline):
 
 # --- snapshot --------------------------------------------------------------------------------
 
+def present(path):
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+def upload_conflict(place):
+    """Return (folder, reason) when a resolved path may not hold the upload, else None."""
+    for folder in (home() / ".claude", config_dir()):
+        entry = os.path.join(os.path.realpath(home()), folder.name)
+        if any(overlaps(place, real) for real in (entry, os.path.realpath(folder))):
+            return folder, "Claude Code refuses to upload from its own configuration directory or a folder around it"
+    for folder in Path(place).parents:
+        if present(folder / ".git") or all(present(folder / name) for name in ("HEAD", "objects", "refs")):
+            return folder, "that is another git repository, and a folder in another repository could mix the two"
+    return None
+
 def upload_directory():
+    """Return the upload path with its parents resolved; stop when the client or git would not keep it apart."""
     configured = os.environ.get("AF_CLOUD_UPLOAD_DIR")
-    path = Path(configured) if configured else config_dir() / "af-upload" / "repo"
+    path = Path(configured) if configured else home() / ".local/share/af/cloud-upload/repo"
     if not path.is_absolute(): raise Stop("invalid_request", "AF_CLOUD_UPLOAD_DIR must be an absolute path")
-    return path
+    shown, target = configured or str(path), os.path.realpath(path)
+    # The lock file is made beside this entry, also when the entry itself is a symlink to somewhere else.
+    entry = target if path.name in ("", "..") else os.path.join(os.path.realpath(path.parent), path.name)
+    advice = ("unset AF_CLOUD_UPLOAD_DIR or set it" if configured else "set AF_CLOUD_UPLOAD_DIR") + (
+        " to an absolute path outside ~/.claude, ~/.claude-cloud and every git repository")
+    try:
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError): os.stat(path)  # finds symlink loops
+        conflict = upload_conflict(target) or upload_conflict(entry)
+    except OSError:
+        raise Stop("invalid_request", *printable([f"the upload directory {shown} cannot be checked: a folder in it is "
+                                                  f"not readable or a symlink points to itself; {advice}"])) from None
+    if conflict:
+        folder, reason = conflict
+        resolved = f" (which is {target})" if target != shown else ""
+        raise Stop("invalid_request", *printable([f"the upload directory {shown}{resolved} conflicts with {folder}: "
+                                                  f"{reason}; {advice}"]))
+    return Path(entry)
 
 def clear_upload(path):
     """Empty the directory if this script filled it. The marker goes last, so a crash here can be cleaned later."""
@@ -958,6 +994,7 @@ def run_job(args, result):
                                       f"HEAD; repeat that command, or move {job.path} away to drop it. Nothing was sent")
         check_head(root, args.flow_id, head)
         if excluded: check_excluded(tree_entries(root, head), entries, excluded)
+        if not resumed: upload_directory()  # a resumed job needs no upload
         check_account(args.account, deadline)
         try:
             if not resumed: prepare_and_submit(args, root, prompt, entries, excluded, job, request, head, deadline)
@@ -972,18 +1009,64 @@ def run_job(args, result):
         result["files"] = [os.fsencode(path).decode(errors="replace") for path in paths]
     return "applied", "the result is in the worktree, uncommitted"
 
+def recorded_consent(path):
+    """Return the client's own record of the two answers for path, None when it cannot be read as expected."""
+    try:
+        project = json.loads((config_dir() / ".claude.json").read_bytes()).get("projects", {}).get(path, {})
+        answers = [project.get(name, False) for name in ("hasTrustDialogAccepted", "hasAgreedToCloudUpload")]
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+    return answers if all(isinstance(answer, bool) for answer in answers) else None
+
+def logged_in():
+    """Return the client's login state, None when it is unknown. The answer holds the email, so it stays in memory."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="af-cloud-") as empty:
+            answer = subprocess.run(["claude", "auth", "status", "--json"], cwd=empty, env=client_environment(),
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=STATUS_SECONDS,
+                                    start_new_session=True).stdout
+        state = json.loads(answer)["loggedIn"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return state if isinstance(state, bool) else None
+
+def setup_problem(code, answers, login, path):
+    """Say in plain words why setup did not succeed, and no more than af knows."""
+    if login is False:
+        return ("the cloud account is not logged in. Run `CLAUDE_CONFIG_DIR=\"$HOME/.claude-cloud\" claude auth login`, "
+                "then run setup again")
+    if answers and not answers[0]:
+        return ("the first question (trust this folder) was not answered with yes. Run setup again and answer yes."
+                + (" Login is not the problem" if login else ""))
+    if answers and not answers[1]:
+        return ("no consent to the upload is recorded. Either the second question was not answered with yes, or the "
+                "client stopped before asking it. If an Error line is shown above, that is the reason. Otherwise run "
+                "setup again and answer yes")
+    if answers and login:
+        return ("the login and both answers are fine, so doing them again does not help. The client itself stopped, for "
+                f"example because it refuses the upload directory {path}. af does not read the screen and does not know "
+                "the reason: read the Error line above")
+    if code == 0:
+        return ("the client ended normally, but af could not confirm the consent and does not know why. Read the "
+                "client's last lines above")
+    return "the client did not finish and af does not know why. Read the client's last lines above"
+
 def run_setup(args, result):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise Stop("setup_required", "setup asks a person two questions: run it in a terminal")
     with upload_slot() as repo:
         one_file_repository(repo, "README.md", b"af cloud writer setup\n")
         git(repo, "reset", "-q", "--hard", env=IDENTITY)
+        os.chdir(repo)
+        path = os.getcwd()  # as the system spells it, which is how the client records it
         try:
             code = subprocess.run(["claude", "--cloud", "Reply with OK and stop."], cwd=repo,
                                   env=client_environment()).returncode
         except FileNotFoundError:
             raise Stop("setup_required", "the claude executable is not on PATH") from None
-    if code: raise Stop("setup_required", "the client did not finish; log in and answer both questions with yes")
+    answers = recorded_consent(path)
+    if code or answers != [True, True]:
+        raise Stop("setup_required", *printable([setup_problem(code, answers, logged_in(), path)]))
     return "setup_done", "the upload directory is trusted for this login"
 
 def build_parser():
