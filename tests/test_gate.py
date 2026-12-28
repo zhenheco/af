@@ -201,6 +201,7 @@ class GateCommandTests(unittest.TestCase):
         committed = self.run_af("gate", "commit", "--repo", billing, "--flow-id", "gate-global-billing",
                                 "--message", "add billing change", "--paths", "billing/charge.py")
         self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.run_full(billing, "gate-global-billing")
         decision = self.run_af("gate", "decide", "--repo", billing, "--flow-id", "gate-global-billing",
                                "--tests", "pass", "--reviews", "pass")
         self.assertEqual(decision.returncode, 0, decision.stderr)
@@ -213,6 +214,7 @@ class GateCommandTests(unittest.TestCase):
         committed = self.run_af("gate", "commit", "--repo", readme, "--flow-id", "gate-global-readme",
                                 "--message", "update readme", "--paths", "README.md")
         self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.run_full(readme, "gate-global-readme")
         decision = self.run_af("gate", "decide", "--repo", readme, "--flow-id", "gate-global-readme",
                                "--tests", "pass", "--reviews", "pass")
         self.assertEqual(decision.returncode, 0, decision.stderr)
@@ -230,7 +232,8 @@ class GateCommandTests(unittest.TestCase):
         for suffix, baseline, local, expected_decision, expected_paths in cases:
             with self.subTest(suffix=suffix):
                 global_config.write_text(json.dumps({"high_risk_paths": baseline}))
-                self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": local}))
+                self.config.write_text(json.dumps({"tests": {"focused": "fake-test focused", "full": "fake-test full"},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": local}))
                 flow_id = f"gate-global-negation-{suffix}"
                 worktree = self.create_flow(flow_id)
                 path = worktree / "scripts" / "ci-local.sh"
@@ -239,6 +242,7 @@ class GateCommandTests(unittest.TestCase):
                 committed = self.run_af("gate", "commit", "--repo", worktree, "--flow-id", flow_id,
                                         "--message", "add CI file", "--paths", "scripts/ci-local.sh")
                 self.assertEqual(committed.returncode, 0, committed.stderr)
+                self.run_full(worktree, flow_id)
                 decision = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", flow_id,
                                        "--tests", "pass", "--reviews", "pass")
                 self.assertEqual(decision.returncode, 0, decision.stderr)
@@ -260,6 +264,7 @@ class GateCommandTests(unittest.TestCase):
                                 "--message", "reincluded secrets path", "--paths", "secrets/x")
         self.assertEqual(committed.returncode, 0, committed.stderr)
 
+        self.run_full(worktree, "gate-reinclude")
         decision = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "gate-reinclude",
                                "--tests", "pass", "--reviews", "pass")
 
@@ -272,7 +277,8 @@ class GateCommandTests(unittest.TestCase):
         template = self.base / "git-template"
         template.mkdir()
         (self.home / ".gitconfig").write_text(f"[init]\n\ttemplateDir = {template}\n")
-        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": ["config/secrets"]}))
+        self.config.write_text(json.dumps({"tests": {"focused": "fake-test focused", "full": "fake-test full"},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": ["config/secrets"]}))
         worktree = self.create_flow("gate-template")
         (worktree / "config" / "secrets").mkdir(parents=True)
         (worktree / "config" / "secrets" / "token.json").write_text("fixture\n")
@@ -280,6 +286,7 @@ class GateCommandTests(unittest.TestCase):
         committed = self.run_af("gate", "commit", "--repo", worktree, "--flow-id", "gate-template",
                                 "--message", "commit high-risk fixture", "--paths", "config/secrets/token.json")
         self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.run_full(worktree, "gate-template")
         result = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "gate-template",
                              "--tests", "pass", "--reviews", "pass")
 
@@ -289,13 +296,15 @@ class GateCommandTests(unittest.TestCase):
         self.assertEqual(decision["high_risk_paths"], ["config/secrets/token.json"])
 
     def test_high_risk_paths_remain_visible_after_host_commit(self):
-        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": ["payments/**"]}))
+        self.config.write_text(json.dumps({"tests": {"focused": "fake-test focused", "full": "fake-test full"},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": ["payments/**"]}))
         worktree = self.create_flow("gate-risk")
         (worktree / "payments").mkdir()
         (worktree / "payments" / "api.py").write_text("value = 1\n")
         committed = self.run_af("gate", "commit", "--repo", str(worktree), "--flow-id", "gate-risk",
                                 "--message", "commit high-risk fixture", "--paths", "payments/api.py")
         self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.run_full(worktree, "gate-risk")
         decision = self.run_af("gate", "decide", "--repo", str(worktree), "--flow-id", "gate-risk",
                                "--tests", "pass", "--reviews", "pass")
         self.assertEqual(decision.returncode, 0, decision.stderr)
@@ -330,9 +339,14 @@ class GateCommandTests(unittest.TestCase):
                                 "--message", f"add {relative}", "--paths", relative)
         self.assertEqual(committed.returncode, 0, committed.stderr)
 
-    def decide(self, worktree, flow_id, tests="pass", reviews="pass"):
+    def run_full(self, worktree, flow_id):
+        """Record the passing full suite that `--tests pass` needs at the current tip."""
+        tested = self.run_af("gate", "test", "--repo", worktree, "--flow-id", flow_id, "--suite", "full")
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+
+    def decide(self, worktree, flow_id, *extra, tests="pass", reviews="pass"):
         result = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", flow_id,
-                             "--tests", tests, "--reviews", reviews)
+                             "--tests", tests, "--reviews", reviews, *extra)
         return result, json.loads(result.stdout)
 
     def write_gate_config(self, **extra):
@@ -345,6 +359,7 @@ class GateCommandTests(unittest.TestCase):
         self.commit_file(worktree, "gate-owner", "src/stripe_client.py")
         self.commit_file(worktree, "gate-owner", "docs/notes.md")
 
+        self.run_full(worktree, "gate-owner")
         result, report = self.decide(worktree, "gate-owner")
 
         self.assertEqual(result.returncode, 3, result.stderr)
@@ -359,13 +374,14 @@ class GateCommandTests(unittest.TestCase):
         worktree = self.create_flow("gate-owner-rank")
         self.commit_file(worktree, "gate-owner-rank", "payments/api.py")
 
+        self.run_full(worktree, "gate-owner-rank")
         result, report = self.decide(worktree, "gate-owner-rank")
         self.assertEqual((result.returncode, report["decision"]), (3, "owner"))
         self.assertEqual(report["high_risk_paths"], ["payments/api.py"])
         self.assertEqual(report["owner_approval_paths"], ["payments/api.py"])
 
         for tests, reviews in (("fail", "pass"), ("pass", "pending")):
-            result, report = self.decide(worktree, "gate-owner-rank", tests, reviews)
+            result, report = self.decide(worktree, "gate-owner-rank", tests=tests, reviews=reviews)
             self.assertEqual((result.returncode, report["decision"]), (2, "blocked"))
             self.assertEqual(report["owner_approval_paths"], ["payments/api.py"])
 
@@ -374,6 +390,7 @@ class GateCommandTests(unittest.TestCase):
         worktree = self.create_flow("gate-owner-none")
         self.commit_file(worktree, "gate-owner-none", "docs/notes.md")
 
+        self.run_full(worktree, "gate-owner-none")
         result, report = self.decide(worktree, "gate-owner-none")
 
         self.assertEqual((result.returncode, report["decision"]), (0, "merge"))
@@ -405,6 +422,7 @@ class GateCommandTests(unittest.TestCase):
         git(self.repo, "commit", "-qm", "unpushed local commit")
         worktree = self.create_flow("gate-base-off-origin")
 
+        self.run_full(worktree, "gate-base-off-origin")
         result, report = self.decide(worktree, "gate-base-off-origin")
 
         self.assertEqual((result.returncode, report["decision"]), (2, "blocked"))
@@ -416,6 +434,7 @@ class GateCommandTests(unittest.TestCase):
         self.add_origin()
         worktree = self.create_flow("gate-base-on-origin")
         self.commit_file(worktree, "gate-base-on-origin", "docs/notes.md")
+        self.run_full(worktree, "gate-base-on-origin")
         result, report = self.decide(worktree, "gate-base-on-origin")
         self.assertEqual((result.returncode, report["decision"]), (0, "merge"))
 
@@ -424,6 +443,7 @@ class GateCommandTests(unittest.TestCase):
         git(self.repo, "add", "local.txt")
         git(self.repo, "commit", "-qm", "unpushed local commit")
         unchecked = self.create_flow("gate-no-origin-head")
+        self.run_full(unchecked, "gate-no-origin-head")
         result, report = self.decide(unchecked, "gate-no-origin-head")
         self.assertEqual((result.returncode, report["decision"]), (0, "merge"))
 
@@ -474,9 +494,11 @@ class GateCommandTests(unittest.TestCase):
                 "headRefOid": tip, "baseRefName": "main", "statusCheckRollup": [] if rollup is None else rollup, **extra}
         self.env["FAKE_GH_VIEW_OUT"] = json.dumps(view)
 
-    def merge_flow(self, flow_id, path="docs/notes.md"):
+    def merge_flow(self, flow_id, path="docs/notes.md", full=True):
         worktree = self.create_flow(flow_id)
         self.commit_file(worktree, flow_id, path)
+        if full:
+            self.run_full(worktree, flow_id)
         self.install_gh()
         tip = git(worktree, "rev-parse", f"refs/heads/af/{flow_id}")
         self.gh_pr(tip)
@@ -647,13 +669,40 @@ class GateCommandTests(unittest.TestCase):
         commands = ("files-test {files} {files}", "sh -c 'files-test {files}'", 'files-test "{files}"',
                     'sh -c "files-test {files} x"', "files-test --only={files}", "files-test {files}.bak",
                     "echo `files-test {files} x`", "files-test all # {files}", "sh <<EOF\nfiles-test {files} \nEOF",
-                    "{files}", " {files}")
+                    "{files}", " {files}",
+                    "check && {files}", "check || {files}", "check; {files}", "check | {files}", "check & {files}",
+                    "check\n{files}", "( {files} )", "check > {files}", "check >> {files}", "check 2> {files}",
+                    "check &> {files}", "check >| {files}", "check < {files}", "check <> {files}", "check >& {files}",
+                    "FOO=1 {files}", "> log {files}", "env {files}", "env -u X A=1 {files}", "exec {files}",
+                    "timeout -s KILL 5 {files}", "xargs -n 1 {files}", "! {files}", "if {files} ; then x; fi",
+                    "eval files-test {files}", "sh -c {files}", "bash -ec {files}", "files-test\\ {files}",
+                    "echo $(files-test {files} )", "cat <(files-test {files} )", "echo ';' && {files}",
+                    "env -P /usr/bin {files}", "env -P /usr/bin files-test {files}", "env -S files-test {files}",
+                    "env -iu X files-test {files}", "command -v {files}", "sudo -Z files-test {files}",
+                    "timeout --unknown 5 files-test {files}")
         for index, command in enumerate(commands):
             with self.subTest(command=command):
                 flow = self.files_flow(f"gate-files-bad-{index}", focused=command)
                 self.assert_files_refused(flow, f"gate-files-bad-{index}",
                                           "{files} must appear once in tests.focused, as its own unquoted word after the command",
                                           "--files", "tests/a.py")
+
+    def test_a_placeholder_in_an_argument_position_is_accepted(self):
+        commands = ("cd tests/.. && files-test {files}", "FOO=1 files-test {files}", "env -u X A=1 files-test {files}",
+                    "( files-test {files} )", "files-test > /dev/null {files}", "files-test {files} 2>&1 | cat",
+                    "true; files-test {files} ; true", "files-test $(true) {files}", "timeout 20 files-test {files}",
+                    "true '>' && files-test {files}", "files-test \\\n {files}", "true\nfiles-test {files}",
+                    "if files-test {files} ; then true; fi", "files-test 2>&1 {files}")
+        for index, command in enumerate(commands):
+            with self.subTest(command=command):
+                if command.startswith("timeout"):
+                    (self.bin / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+                    (self.bin / "timeout").chmod(0o755)
+                flow = self.files_flow(f"gate-files-good-{index}", focused=command)
+                self.test_log.unlink(missing_ok=True)
+                result = self.gate_files(flow, f"gate-files-good-{index}", "--files", "tests/a.py")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.test_log.read_text().splitlines(), ["1", "tests/a.py"])
 
     def test_unsafe_or_missing_files_are_refused(self):
         flow = self.files_flow("gate-files-unsafe")
@@ -714,6 +763,24 @@ class GateCommandTests(unittest.TestCase):
         self.assertNotEqual(git(worktree, "rev-parse", "HEAD"), start)
         evidence = sorted((self.repo / ".git" / ".af").rglob("gate-test-*.json"))
         self.assertEqual(json.loads(evidence[-1].read_text())["head"], start)
+
+    def test_gate_test_fails_when_the_checkout_leaves_the_flow_branch_during_the_run(self):
+        bodies = {"switched": "git switch -q -c elsewhere", "detached": "git checkout -q --detach",
+                  "other-commit": "git switch -q -c other && git commit -q --allow-empty -m other"}
+        for name, body in bodies.items():
+            with self.subTest(name=name):
+                mover = self.bin / f"{name}-test"
+                mover.write_text(f"#!/bin/sh\n{body}\n")  # runs in the flow checkout; the flow branch ref never moves
+                mover.chmod(0o755)
+                self.write_gate_config(tests={"focused": mover.name, "full": mover.name})
+                tree, flow_id = self.create_flow(f"gate-{name}"), f"gate-{name}"
+                self.commit_file(tree, flow_id, "docs/notes.md")
+                tested = self.run_af("gate", "test", "--repo", tree, "--flow-id", flow_id, "--suite", "full")
+                self.assertNotEqual(tested.returncode, 0, tested.stdout)
+                self.assertTrue(json.loads(tested.stdout)["head_moved"], tested.stdout)
+                self.assertIs(self.files_evidence(flow_id)[-1]["passed"], False)
+                git(tree, "switch", "-q", f"af/{flow_id}")
+                self.assertEqual(self.decide(tree, flow_id)[1]["decision"], "blocked")
 
     def test_merge_without_a_remote_blocks_when_the_base_checkout_is_on_another_branch(self):
         worktree, _ = self.local_flow("gate-local-other")
@@ -985,6 +1052,7 @@ class GateCommandTests(unittest.TestCase):
                               "--config", self.config, "--chain", "tdd")
         self.assertEqual(started.returncode, 0, started.stderr)
         self.commit_file(worktree, flow_id, "docs/notes.md")
+        self.run_full(worktree, flow_id)
         self.install_gh()
         tip = git(worktree, "rev-parse", f"refs/heads/af/{flow_id}")
         self.gh_pr(tip)
@@ -1291,6 +1359,7 @@ class GateCommandTests(unittest.TestCase):
                               "--chain", "tdd")
         self.assertEqual(started.returncode, 0, started.stderr)
         self.commit_file(app, "gate-merge-reuse", "docs/notes.md")
+        self.run_full(app, "gate-merge-reuse")
         self.install_gh()
         tip = git(app, "rev-parse", "refs/heads/af/gate-merge-reuse")
         self.gh_pr(tip)
@@ -1357,6 +1426,7 @@ class GateCommandTests(unittest.TestCase):
         landed = self.push_main({"payments/api.py": "fixed\n", "auth/login.py": "new\n"})
         self.merge_main(flow)
 
+        self.run_full(flow, "gate-merged-main")
         result, report = self.decide(flow, "gate-merged-main")
 
         self.assertEqual((result.returncode, report["decision"]), (0, "merge"), result.stdout)
@@ -1370,6 +1440,7 @@ class GateCommandTests(unittest.TestCase):
         self.merge_main(flow, "--no-commit", "--no-ff")
         git(flow, "checkout", "-q", base_sha, "--", "payments/api.py")
         git(flow, "commit", "-qm", "merge main, keep the old payment code")
+        self.run_full(flow, "gate-undone-fix")
         self.install_gh()
 
         for run in (self.decide, self.gate_merge):
@@ -1384,6 +1455,7 @@ class GateCommandTests(unittest.TestCase):
         self.push_main({"auth/login.py": "new\n"})
         self.merge_main(flow)
         self.commit_file(flow, "gate-own-payment", "payments/api.py", "mine\n")
+        self.run_full(flow, "gate-own-payment")
         result, report = self.decide(flow, "gate-own-payment")
         self.assertEqual((result.returncode, report["decision"]), (3, "owner"), result.stdout)
         self.assertEqual((report["high_risk_paths"], report["owner_approval_paths"]), ([], ["payments/api.py"]))
@@ -1392,6 +1464,7 @@ class GateCommandTests(unittest.TestCase):
         flow, base_sha = self.origin_flow("gate-unmerged-main")
         self.commit_file(flow, "gate-unmerged-main", "auth/session.py")
         self.push_main({"payments/api.py": "fixed\n"})
+        self.run_full(flow, "gate-unmerged-main")
         result, report = self.decide(flow, "gate-unmerged-main")
         self.assertEqual((result.returncode, report["decision"]), (0, "ask"), result.stdout)
         self.assertEqual((report["high_risk_paths"], report["owner_approval_paths"]), (["auth/session.py"], []))
@@ -1403,6 +1476,7 @@ class GateCommandTests(unittest.TestCase):
         landed = self.push_main({"payments/api.py": "fixed\n"})
         self.merge_main(flow)
         self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), base_sha)
+        self.run_full(flow, "gate-stale-refs")
         result, report = self.decide(flow, "gate-stale-refs")
         self.assertEqual((result.returncode, report["decision"], report["base"]), (0, "merge", landed), result.stdout)
         self.assertEqual(git(flow, "rev-parse", "refs/remotes/origin/main"), landed)
@@ -1501,7 +1575,7 @@ class GateCommandTests(unittest.TestCase):
     def ci_flow(self, flow_id, path="docs/notes.md", **settings):
         """A flow whose config trusts CI, with an open PR at the tip and a green gate check."""
         self.write_gate_config(ci_evidence={**self.CI, **settings})
-        worktree, tip = self.merge_flow(flow_id, path)
+        worktree, tip = self.merge_flow(flow_id, path, full=False)
         self.ci_pr(tip)
         return worktree, tip
 
@@ -1518,6 +1592,292 @@ class GateCommandTests(unittest.TestCase):
             self.assertIn(reason, report["reasons"][0])
             self.assertNotIn("ci_evidence", report)
         self.assertFalse([call for call in self.gh_calls() if call.startswith(("pr merge", "api graphql"))])
+
+    def repaired(self, worktree, flow_id, suite="full"):
+        """Fail a suite at the current tip, then commit a repair; returns (failed head, new head)."""
+        self.test_bin.write_text("#!/bin/sh\nexit 1\n")
+        failed = self.run_af("gate", "test", "--repo", worktree, "--flow-id", flow_id, "--suite", suite)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.test_bin.write_text("#!/bin/sh\nexit 0\n")
+        old = git(worktree, "rev-parse", "HEAD")
+        self.commit_file(worktree, flow_id, "docs/repair.md")
+        return old, git(worktree, "rev-parse", "HEAD")
+
+    def assert_needs_review(self, answer):
+        result, report = answer
+        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+        self.assertIn("--reviewed-head", " ".join(report["reasons"]))
+        return report
+
+    def test_a_repaired_head_needs_its_own_review_before_a_remote_merge(self):
+        worktree, _ = self.merge_flow("review-remote", full=False)
+        old, new = self.repaired(worktree, "review-remote")
+        self.run_full(worktree, "review-remote")
+        self.gh_pr(new)
+        for run in (self.decide, self.gate_merge):
+            report = self.assert_needs_review(run(worktree, "review-remote"))
+            self.assertIn("review", report["reasons"][0])
+            self.assertIn(new[:12], report["reasons"][0])
+            for stale in (old, "HEAD", "af/review-remote", new[:7], new[:12], new.upper(), new + "0", ""):
+                with self.subTest(run=run.__name__, stale=stale):
+                    self.assert_needs_review(run(worktree, "review-remote", "--reviewed-head", stale))
+        self.assertFalse([call for call in self.gh_calls() if call.startswith("pr merge")])
+
+        result, report = self.decide(worktree, "review-remote", "--reviewed-head", new)
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"), result.stdout)
+        self.assertEqual(report["reviewed_head"], new)
+        log = next((self.repo / ".git").glob("**/review-remote/decisions.tsv")).read_text().splitlines()
+        self.assertEqual(log[0], "ts\tkind\tresult\treason\thead")
+        self.assertIn(f"reviewed head (host statement) {new}", log[-1].split("\t")[3])
+        self.gate_merge(worktree, "review-remote", "--reviewed-head", new)
+        self.assertTrue([call for call in self.gh_calls() if call.startswith("pr merge")])
+
+    def test_a_repaired_head_needs_its_own_review_before_a_local_merge(self):
+        worktree, _ = self.local_flow("review-local")
+        old, new = self.repaired(worktree, "review-local")
+        self.run_full(worktree, "review-local")
+        self.assert_needs_review(self.gate_merge(worktree, "review-local"))
+        self.assert_needs_review(self.gate_merge(worktree, "review-local", "--reviewed-head", old))
+        result, report = self.gate_merge(worktree, "review-local", "--reviewed-head", new)
+        self.assertEqual((result.returncode, report.get("merge")), (0, "merged"), result.stdout)
+
+    def test_no_earlier_failure_needs_no_reviewed_head_but_a_given_one_is_checked(self):
+        worktree, first = self.merge_flow("review-clean")
+        # A dirty run that passed, and a failure at the current head that a rerun cleared, are not repairs.
+        (worktree / "draft.md").write_text("draft\n")
+        self.run_full(worktree, "review-clean")
+        (worktree / "draft.md").unlink()
+        self.commit_file(worktree, "review-clean", "docs/more.md")
+        self.test_bin.write_text("#!/bin/sh\nexit 1\n")
+        self.run_af("gate", "test", "--repo", worktree, "--flow-id", "review-clean", "--suite", "full")
+        self.test_bin.write_text("#!/bin/sh\nexit 0\n")
+        self.run_full(worktree, "review-clean")
+        result, report = self.decide(worktree, "review-clean")
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"), result.stdout)
+        self.assertNotIn("reviewed_head", report)
+        self.assert_needs_review(self.decide(worktree, "review-clean", "--reviewed-head", first))
+
+    def test_failures_that_leave_a_record_require_a_review_with_ci_evidence_too(self):
+        for name, suite in (("focused", "focused"), ("full", "full")):
+            with self.subTest(name=name):
+                flow = f"review-ci-{name}"
+                worktree, _ = self.ci_flow(flow)
+                _, new = self.repaired(worktree, flow, suite)
+                self.ci_pr(new)
+                self.assert_needs_review(self.decide(worktree, flow, tests="ci"))
+                self.assert_needs_review(self.gate_merge(worktree, flow, tests="ci"))
+                result, report = self.decide(worktree, flow, "--reviewed-head", new, tests="ci")
+                self.assertEqual((result.returncode, report["decision"]), (0, "merge"), result.stdout)
+
+    def test_a_ci_failure_the_gate_saw_requires_a_review_of_the_repaired_head(self):
+        cases = {"failed": ("FAILURE", True), "missing": ("SKIPPED", False)}
+        for name, (conclusion, needed) in cases.items():
+            with self.subTest(name=name):
+                flow = f"review-saw-{name}"
+                worktree, tip = self.ci_flow(flow)
+                self.ci_pr(tip, [self.check_run(conclusion=conclusion)])
+                self.assertEqual(self.decide(worktree, flow, tests="ci")[1]["decision"], "blocked")
+                self.commit_file(worktree, flow, "docs/repair.md")
+                self.ci_pr(git(worktree, "rev-parse", "HEAD"))
+                answer = self.decide(worktree, flow, tests="ci")
+                if needed: self.assert_needs_review(answer)
+                else: self.assertEqual(answer[1]["decision"], "merge", answer[1])
+
+        worktree, tip = self.merge_flow("review-saw-merge")
+        self.gh_pr(tip, [self.check_run(conclusion="FAILURE")])
+        self.assertIn("CI is failing", self.gate_merge(worktree, "review-saw-merge")[1]["reasons"][0])
+        self.commit_file(worktree, "review-saw-merge", "docs/repair.md")
+        self.run_full(worktree, "review-saw-merge")
+        self.assert_needs_review(self.decide(worktree, "review-saw-merge"))
+
+    # --- every way a merge could miss valid evidence for the final head ---
+
+    def records(self, flow_id):
+        return sorted((self.repo / ".git/.af/evidence" / flow_id).glob("gate-test-*.json"))
+
+    def test_a_full_run_that_ends_abnormally_clears_an_earlier_pass(self):
+        cases = {"bytes": ("printf '\\377\\376'; exit 1", 1), "exception": ("printf '\\377'; kill -9 $$", None),
+                 "timeout": ("sleep 30", 124), "interrupted": ("kill -9 $PPID; sleep 1; exit 1", None)}
+        for name, (body, code) in cases.items():
+            with self.subTest(name=name):
+                flow = f"end-{name}"
+                self.write_gate_config(test_timeout_minutes=0.02 if name == "timeout" else 1)
+                tree, _ = self.merge_flow(flow)
+                self.assertEqual(self.decide(tree, flow)[1]["decision"], "merge")
+                self.test_bin.write_text(f"#!/bin/sh\n{body}\n")
+                failed = self.run_af("gate", "test", "--repo", tree, "--flow-id", flow, "--suite", "full")
+                self.assertNotEqual(failed.returncode, 0, failed.stdout)
+                if code is not None:
+                    self.assertEqual(json.loads(failed.stdout)["exit_status"], code)
+                self.test_bin.write_text("#!/bin/sh\nexit 0\n")
+                self.assertEqual(len(self.records(flow)), 2)
+                self.assertIs(json.loads(self.records(flow)[-1].read_text())["passed"], False)
+                for run in (self.decide, self.gate_merge):
+                    result, report = run(tree, flow)
+                    self.assertEqual((result.returncode, report["decision"]), (2, "blocked"))
+                    self.assertIn("no passing full-suite test run", report["reasons"][0])
+                self.run_full(tree, flow)
+                self.assertEqual(self.decide(tree, flow)[1]["decision"], "merge")
+
+    def test_a_result_that_cannot_be_saved_leaves_an_unfinished_record(self):
+        tree, _ = self.merge_flow("end-unsaved")
+        directory = self.records("end-unsaved")[0].parent
+        self.addCleanup(directory.chmod, 0o755)
+        for code in (0, 1):
+            with self.subTest(code=code):
+                self.test_bin.write_text(f"#!/bin/sh\nchmod 555 '{directory}'\nexit {code}\n")
+                tested = self.run_af("gate", "test", "--repo", tree, "--flow-id", "end-unsaved", "--suite", "full")
+                directory.chmod(0o755)
+                self.assertEqual(tested.returncode, code, tested.stderr)
+                self.assertIn("warning", tested.stderr)
+                last = json.loads(self.records("end-unsaved")[-1].read_text())
+                self.assertEqual((last["passed"], last["exit_status"]), (False, None))
+                self.assertEqual(self.decide(tree, "end-unsaved")[1]["decision"], "blocked")
+
+    def test_the_logged_head_is_the_head_that_was_evaluated(self):
+        """The branch moves while CI is read (decide) or while merge starts: the row keeps the evaluated head."""
+        tree, tip = self.ci_flow("row-decide")
+        self.ci_pr(tip, [self.check_run(conclusion="FAILURE")])
+        self.on_gh_view(f"git -C '{tree}' commit -q --allow-empty -m later")
+        result, report = self.decide(tree, "row-decide", tests="ci")
+        self.assertEqual((report["decision"], report["head"]), ("blocked", tip), result.stderr)
+        self.assertNotEqual(git(tree, "rev-parse", "HEAD"), tip)
+        self.assertEqual(self.last_row("row-decide")[1:3] + self.last_row("row-decide")[4:],
+                         ["gate-decide", "blocked", tip])
+
+    def test_the_logged_head_of_a_merge_is_the_head_that_was_evaluated(self):
+        real = shutil.which("git")
+        for nth in (1, 2, 3):
+            if nth > 1: self.doCleanups(); self.setUp()
+            with self.subTest(nth=nth):
+                flow = f"row-merge-{nth}"
+                tree, _ = self.merge_flow(flow)
+                count = self.base / f"count-{nth}"
+                self.script_in_bin("git", f"""#!/bin/sh
+{real} "$@"; code=$?
+case "$*" in *"--verify --quiet refs/heads/af/{flow}"*) echo x >> '{count}'
+  [ "$(wc -l < '{count}')" -ne {nth} ] || {real} -C '{tree}' commit -q --allow-empty -m later >/dev/null;; esac
+exit $code
+""")
+                result, report = self.gate_merge(tree, flow)
+                (self.bin / "git").unlink()
+                # The third read is the last check itself: af still merges the commit it evaluated, not the later one.
+                self.assertEqual(report["decision"], "merge" if nth == 3 else "blocked", report)
+                self.assertEqual(self.last_row(flow)[4], report["head"], result.stderr)
+
+    def script_in_bin(self, name, text):
+        path = self.bin / name
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def last_row(self, flow_id):
+        return (self.repo / ".git/.af/evidence" / flow_id / "decisions.tsv").read_text().splitlines()[-1].split("\t")
+
+    def on_gh_view(self, command, nth=1):
+        """Run a shell command after the nth `gh pr view` was answered."""
+        if not (self.bin / "gh.real").exists():
+            (self.bin / "gh").rename(self.bin / "gh.real")
+        self.script_in_bin("gh", f"""#!/bin/sh
+'{self.bin}/gh.real' "$@"; code=$?
+if [ "$1 $2" = "pr view" ] && [ "$(grep -c '^pr view' "$GH_LOG")" -eq {nth} ]; then {command}; fi >/dev/null
+exit $code
+""")
+
+    def changes(self, tree, flow_id):
+        """Shell commands for what can change after the evaluation: evidence, the branch, the remotes."""
+        head = git(tree, "rev-parse", "HEAD")
+        evidence = self.repo / ".git/.af/evidence" / flow_id
+        saved = {}
+        for name, record in {
+                "failed run": {"scope": "full", "command": "fake-test full", "head": head, "exit_status": 1, "passed": False},
+                "failed earlier head": {"scope": "full", "head": "0" * 40, "exit_status": 1, "passed": False}}.items():
+            saved[name] = self.base / f"{flow_id}-{name.replace(' ', '-')}.json"
+            saved[name].write_text(json.dumps(record))
+        return {**{name: f"cp '{path}' '{evidence}/gate-test-99999999T000000000000Z.json'" for name, path in saved.items()},
+                "branch moved": f"git -C '{tree}' commit -q --allow-empty -m later",
+                "remote gone": f"git -C '{self.repo}' remote remove gh-fixture"}
+
+    def assert_change_blocks(self, tree, flow_id, tests):
+        head = git(self.repo, "rev-parse", "HEAD")
+        result, report = self.gate_merge(tree, flow_id, tests=tests)
+        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stdout + result.stderr)
+        self.assertNotIn("merge", report)
+        self.assertNotIn("ci_evidence", report)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertFalse([call for call in self.gh_calls() if call.startswith(("pr merge", "api graphql"))])
+
+    def test_a_change_after_the_evaluation_stops_a_remote_merge(self):
+        names = ("failed run", "failed earlier head", "branch moved", "remote gone")
+        for number, (tests, pending, name) in enumerate(
+                (tests, pending, name) for tests, pending in (("pass", False), ("pass", True), ("ci", False)) for name in names):
+            with self.subTest(tests=tests, pending=pending, name=name):
+                self.doCleanups()
+                self.setUp()
+                flow = f"late-{number}"
+                # A required check that still runs makes af ask for auto-merge; `--tests ci` already refuses it.
+                rollup = [self.check_run()] + ([self.check_run("optional", "IN_PROGRESS", None)] if pending else [])
+                if tests == "ci":
+                    tree, tip = self.ci_flow(flow, local_test="fake-test full")
+                    tested = self.run_af("gate", "test", "--repo", tree, "--flow-id", flow, "--suite", "local")
+                    self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+                else:
+                    tree, tip = self.merge_flow(flow)
+                self.ci_pr(tip, rollup)
+                if pending: self.required_checks(contexts=["optional"])
+                self.on_gh_view(self.changes(tree, flow)[name], 1 if tests == "pass" else 2)
+                self.assert_change_blocks(tree, flow, tests)
+
+    def test_a_change_after_the_evaluation_stops_a_local_merge(self):
+        real = shutil.which("git")
+        for name in ("failed run", "failed earlier head", "branch moved", "remote added"):
+            with self.subTest(name=name):
+                flow = "late-local-" + name.replace(" ", "-")
+                tree, _ = self.local_flow(flow)
+                changes = {**self.changes(tree, flow),
+                           "remote added": f"{real} -C '{self.repo}' remote add late https://example.invalid/x.git"}
+                self.script_in_bin("git", f"""#!/bin/sh
+{real} "$@"; code=$?
+case " $* " in *" commit-tree "*) PATH="{os.path.dirname(real)}:$PATH"; {{ {changes[name]}; }} >/dev/null;; esac
+exit $code
+""")
+                self.assert_change_blocks(tree, flow, "pass")
+                (self.bin / "git").unlink()
+
+    def test_only_a_clean_checkout_proves_a_local_test(self):
+        tree, _ = self.ci_flow("clean-local", local_test="fake-test full")
+        test = lambda: self.run_af("gate", "test", "--repo", tree, "--flow-id", "clean-local", "--suite", "local")
+        self.assertEqual(test().returncode, 0)
+        record = self.records("clean-local")[0]
+        good = json.loads(record.read_text())
+        for name, change in {"old format": None, "dirty": False, "not a boolean": "yes"}.items():
+            with self.subTest(name=name):
+                bad = {**good, "clean_checkout": change}
+                if change is None: del bad["clean_checkout"]
+                record.write_text(json.dumps(bad))
+                self.assert_ci_blocked(tree, "clean-local", "no passing local_test run at the flow head")
+        self.assertEqual(test().returncode, 0)
+        self.assertEqual(self.decide(tree, "clean-local", tests="ci")[1]["decision"], "merge")
+
+    def test_a_failure_of_any_suite_at_the_head_clears_the_full_pass_until_a_rerun(self):
+        tree, _ = self.merge_flow("any-suite")
+        self.test_bin.write_text("#!/bin/sh\nexit 1\n")
+        self.run_af("gate", "test", "--repo", tree, "--flow-id", "any-suite", "--suite", "focused")
+        self.test_bin.write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.decide(tree, "any-suite")[1]["decision"], "blocked")
+        self.run_full(tree, "any-suite")
+        (tree / "draft.md").write_text("draft\n")  # a dirty run proves nothing, but it is not a failure
+        self.run_full(tree, "any-suite")
+        (tree / "draft.md").unlink()
+        self.assertEqual(self.decide(tree, "any-suite")[1]["decision"], "merge")
+
+    def test_an_unreadable_test_record_counts_as_an_earlier_failure(self):
+        worktree, tip = self.merge_flow("review-corrupt")
+        record = next((self.repo / ".git").glob("**/review-corrupt/gate-test-*.json"))
+        for text in ("{", "[]", "null"):
+            with self.subTest(text=text):
+                (record.parent / "gate-test-00000000T000000.json").write_text(text)
+                self.assert_needs_review(self.decide(worktree, "review-corrupt"))
+                self.assertEqual(self.decide(worktree, "review-corrupt", "--reviewed-head", tip)[1]["decision"], "merge")
 
     def test_ci_tests_are_refused_when_the_repository_did_not_enable_them(self):
         worktree, tip = self.merge_flow("ci-off")
@@ -1698,7 +2058,7 @@ class GateCommandTests(unittest.TestCase):
         for flow_id, path, decision, status in (("ci-owner", "payments/a.py", "owner", 3),
                                                 ("ci-ask", "auth/a.py", "ask", 0)):
             with self.subTest(decision):
-                worktree, tip = self.merge_flow(flow_id, path)
+                worktree, tip = self.merge_flow(flow_id, path, full=False)
                 self.ci_pr(tip)
                 result, report = self.decide(worktree, flow_id, tests="ci")
                 self.assertEqual((result.returncode, report["decision"]), (status, decision))
@@ -1725,13 +2085,15 @@ class GateCommandTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertEqual(json.loads(result.stdout)["decision"], "blocked")
 
+        self.run_full(worktree, "gate-exit-status")
         merged = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "gate-exit-status",
                              "--tests", "pass", "--reviews", "pass")
         self.assertEqual(merged.returncode, 0, merged.stderr)
         self.assertEqual(json.loads(merged.stdout)["decision"], "merge")
 
     def test_decide_with_flow_id_reads_committed_changes_from_flow_branch(self):
-        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": ["src/auth"]}))
+        self.config.write_text(json.dumps({"tests": {"focused": "fake-test focused", "full": "fake-test full"},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": ["src/auth"]}))
         worktree = self.create_flow("gate-flow-head")
         status = self.run_af("state", "status", "--repo", str(self.repo), "--flow-id", "gate-flow-head")
         self.assertEqual(json.loads(status.stdout)["worktree_path"], str(worktree))
@@ -1741,6 +2103,7 @@ class GateCommandTests(unittest.TestCase):
         committed = self.run_af("gate", "commit", "--repo", str(worktree), "--flow-id", "gate-flow-head",
                                 "--message", "commit flow risk", "--paths", "src/auth/token.py")
         self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.run_full(worktree, "gate-flow-head")
         decision = self.run_af("gate", "decide", "--repo", str(self.repo), "--flow-id", "gate-flow-head",
                                "--tests", "pass", "--reviews", "pass")
         self.assertEqual(decision.returncode, 0, decision.stderr)
@@ -1751,7 +2114,8 @@ class GateCommandTests(unittest.TestCase):
     def test_high_risk_paths_follow_git_check_ignore_for_slash_patterns(self):
         patterns = ["src/auth", "src/auth/", "db/*", "config/secrets", "a/**/b",
                     "**/secrets", "/db/*.sql", "ignored/"]
-        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": True, "high_risk_paths": patterns}))
+        self.config.write_text(json.dumps({"tests": {"focused": "fake-test focused", "full": "fake-test full"},
+                                           "require_reflection": False, "auto_merge": True, "high_risk_paths": patterns}))
         worktree = self.create_flow("gate-patterns")
         paths = ["src/auth/token.py", "db/migrations/1.sql", "config/secrets/client.json",
                  "a/x/b/file.txt", "nested/secrets/key.txt", "db/direct.sql", "nested/db/direct.sql",
@@ -1771,6 +2135,7 @@ class GateCommandTests(unittest.TestCase):
             input=("\0".join(tracked_paths) + "\0").encode(), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, check=True).stdout.decode().split("\0")
         expected = sorted(path for path in expected if path)
+        self.run_full(worktree, "gate-patterns")
         decision = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "gate-patterns",
                                "--tests", "pass", "--reviews", "pass")
         self.assertEqual(decision.returncode, 0, decision.stderr)
@@ -1954,8 +2319,10 @@ class GateCommandTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(git(worktree, "status", "--porcelain"), "?? review.txt")
 
-        self.config.write_text(json.dumps({"require_reflection": False, "auto_merge": False, "high_risk_paths": []}))
+        self.config.write_text(json.dumps({"tests": {"focused": "fake-test focused", "full": "fake-test full"},
+                                           "require_reflection": False, "auto_merge": False, "high_risk_paths": []}))
         worktree = self.create_flow("gate-auto-merge")
+        self.run_full(worktree, "gate-auto-merge")
         decision = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "gate-auto-merge",
                                "--tests", "pass", "--reviews", "pass")
         self.assertEqual(json.loads(decision.stdout)["decision"], "ask")

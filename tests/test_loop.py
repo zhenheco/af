@@ -90,6 +90,11 @@ class AutonomousLoopTests(unittest.TestCase):
         git(worktree, "add", "feature.txt")
         git(worktree, "commit", "-qm", "feature")
 
+    def run_full(self, worktree):
+        """Record the passing full suite that `--tests pass` needs at the current tip."""
+        tested = self.run_af("gate", "test", "--repo", worktree, "--flow-id", "loop-001", "--suite", "full")
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+
     # Feature 1: per-issue repair cap
 
     def test_repair_counts_attempts_then_demands_escalation(self):
@@ -243,6 +248,7 @@ class AutonomousLoopTests(unittest.TestCase):
     def test_decide_blocks_until_reflection_is_recorded(self):
         worktree = self.create_flow()
         self.commit_change(worktree)
+        self.run_full(worktree)
         blocked = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "loop-001",
                               "--tests", "pass", "--reviews", "pass")
         self.assertEqual(blocked.returncode, 2)
@@ -272,6 +278,7 @@ class AutonomousLoopTests(unittest.TestCase):
     def test_reflection_requirement_can_be_disabled(self):
         worktree = self.create_flow(require_reflection=False)
         self.commit_change(worktree)
+        self.run_full(worktree)
         decided = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "loop-001",
                               "--tests", "pass", "--reviews", "pass")
         self.assertEqual(json.loads(decided.stdout)["decision"], "merge")
@@ -343,6 +350,7 @@ class AutonomousLoopTests(unittest.TestCase):
     def test_reflection_requires_a_nonempty_lesson(self):
         worktree = self.create_flow()
         self.commit_change(worktree)
+        self.run_full(worktree)
         blank = self.run_af("reflect", "--worktree", worktree, "--flow-id", "loop-001", "--lesson", "  \n")
         self.assertNotEqual(blank.returncode, 0)
         self.evidence().mkdir(parents=True, exist_ok=True)
@@ -386,11 +394,12 @@ class AutonomousLoopTests(unittest.TestCase):
         (self.evidence() / "decisions.tsv").write_text("ts\tkind\tresult\treason\thead\nold\thost\tx\ty\tz\n")
         worktree = self.create_flow()
         self.commit_change(worktree)
+        self.run_full(worktree)
         self.assertFalse((self.evidence() / "lessons.md").exists())
         decided = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "loop-001",
                               "--tests", "pass", "--reviews", "pass")
         self.assertEqual(json.loads(decided.stdout)["reasons"], ["no reflection recorded: run af reflect"])
-        self.assertEqual([row[1] for row in self.rows()], ["gate-decide"])
+        self.assertEqual([row[1] for row in self.rows()], ["gate-test", "gate-decide"])
 
     def test_dispatch_waiting_on_quota_does_not_spend_the_budget(self):
         self.write_exe("pi", "#!/bin/sh\necho call >> \"$WORKER_CALLS\"\nexit 75\n")
@@ -403,6 +412,7 @@ class AutonomousLoopTests(unittest.TestCase):
     def test_flows_started_before_the_reflection_gate_are_not_blocked(self):
         worktree = self.create_flow()
         self.commit_change(worktree)
+        self.run_full(worktree)
         old = self.record()
         old.pop("require_reflection", None)
         self.write_record(old)
@@ -486,21 +496,26 @@ class AutonomousLoopTests(unittest.TestCase):
         attempt = json.loads(review.stdout)["attempts"][0]
         self.assertEqual((attempt["exit_status"], attempt["timed_out"]), (124, False))
 
-    def test_gate_test_keeps_its_result_when_evidence_cannot_be_written(self):
+    def test_gate_test_runs_nothing_when_evidence_cannot_be_written(self):
         worktree = self.create_flow()
         self.evidence().mkdir(parents=True)
         (self.evidence() / "decisions.tsv").write_text("ts\tkind\tresult\treason\thead\n")
+        started = self.base / "suite-started"
+        self.write_exe("fake-test", f"#!/bin/sh\ntouch '{started}'\n")
         self.evidence().chmod(0o555)
         self.addCleanup(self.evidence().chmod, 0o755)
         result = self.run_af("gate", "test", "--repo", worktree, "--flow-id", "loop-001", "--suite", "focused")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(json.loads(result.stdout)["passed"])
-        self.assertIn("warning", result.stderr)
-        self.assertEqual(self.rows()[0][1:3], ["gate-test", "pass"])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["passed"])
+        self.assertIn("nothing ran", report["error"])
+        self.assertFalse(started.exists())
+        self.assertEqual(self.rows()[0][1:3], ["gate-test", "fail"])
 
     def test_decide_reads_lessons_that_are_not_utf8(self):
         worktree = self.create_flow()
         self.commit_change(worktree)
+        self.run_full(worktree)
         self.evidence().mkdir(parents=True, exist_ok=True)
         (self.evidence() / "lessons.md").write_bytes(b"\n## loop-001 \xff\xfe\n\nLesson: real lesson\n")
         decided = self.run_af("gate", "decide", "--repo", worktree, "--flow-id", "loop-001",
@@ -541,6 +556,7 @@ class AutonomousLoopTests(unittest.TestCase):
     def test_gate_merge_is_blocked_while_reflection_is_missing(self):
         worktree = self.create_flow()
         self.commit_change(worktree)
+        self.run_full(worktree)
         merged = self.run_af("gate", "merge", "--repo", worktree, "--flow-id", "loop-001",
                              "--tests", "pass", "--reviews", "pass")
         self.assertEqual(merged.returncode, 2, merged.stdout)
@@ -548,7 +564,7 @@ class AutonomousLoopTests(unittest.TestCase):
         self.assertEqual((output["decision"], output["reasons"]),
                          ("blocked", ["no reflection recorded: run af reflect"]))
         self.assertTrue(worktree.is_dir())
-        self.assertEqual(self.rows()[0][1:3], ["gate-merge", "blocked"])
+        self.assertEqual(self.rows()[-1][1:3], ["gate-merge", "blocked"])
 
 
 if __name__ == "__main__":

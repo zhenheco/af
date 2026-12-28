@@ -297,8 +297,8 @@ def validate_config(config):
         except re.error as exc:
             raise ValueError(f"invalid quota pattern {pattern!r}: {exc}") from exc
 
-    tests = require_object(config.get("tests", {}), "tests", {"focused", "full"})
-    if any(not isinstance(command, str) or not command for command in tests.values()):
+    tests = require_object(config.get("tests", {}), "tests", {"focused", "related", "full"})
+    if any(not isinstance(command, str) or not command.strip() for command in tests.values()):
         raise ValueError("test commands must be nonempty strings")
     if "ci_evidence" in config:
         fields = {"repo", "checks", "local_test"}

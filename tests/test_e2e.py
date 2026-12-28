@@ -125,16 +125,22 @@ class FlowEndToEndTests(unittest.TestCase):
         review_record = json.loads(review.stdout)
         self.assertEqual(review_record["selected"]["company"], "Anthropic")
 
-        for suite in ("focused", "full"):
+        def passes(suite):
             tested = self.run_af("gate", "test", "--repo", str(worktree), "--flow-id", "e2e-feature",
                                  "--suite", suite)
             self.assertEqual(tested.returncode, 0, tested.stderr)
+
+        passes("focused")
+        passes("full")
         committed = self.run_af("gate", "commit", "--repo", str(worktree), "--flow-id", "e2e-feature",
                                 "--message", "commit high-risk implementation", "--paths", "payments/api.py")
         self.assertEqual(committed.returncode, 0, committed.stderr)
-        decision = self.run_af("gate", "decide", "--repo", str(worktree), "--flow-id", "e2e-feature",
-                               "--tests", "pass", "--reviews", "pass")
-        self.assertEqual(json.loads(decision.stdout)["decision"], "ask")
+        decide = ("gate", "decide", "--repo", str(worktree), "--flow-id", "e2e-feature",
+                  "--tests", "pass", "--reviews", "pass")
+        # The commit moved HEAD, so the full pass before it proves nothing about the final HEAD.
+        self.assertEqual(json.loads(self.run_af(*decide).stdout)["decision"], "blocked")
+        passes("full")
+        self.assertEqual(json.loads(self.run_af(*decide).stdout)["decision"], "ask")
         self.assertEqual(json.loads(state_path.read_text())["status"], "complete")
 
     def test_bug_flow_resumes_interrupted_step_and_refuses_resend_after_edit(self):

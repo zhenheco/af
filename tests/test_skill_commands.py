@@ -79,10 +79,21 @@ class SkillCommandContractTests(unittest.TestCase):
         skill = (ROOT / "skills" / "af" / "SKILL.md").read_text()
         high = next(line for line in skill.splitlines() if line.startswith("- **HIGH**"))
         medium = next(line for line in skill.splitlines() if line.startswith("- **MEDIUM**"))
-        self.assertIn("Parallel reviews", high)
+        self.assertIn("ONE `big_review` or `small_review` dispatch", high)
+        self.assertNotIn("two parallel", high)
         self.assertNotIn("as below", high)
         self.assertIn("small_review", medium)
         self.assertIn("role not configured: medium_review", medium)
+
+    def test_repair_after_a_failed_full_suite_is_reviewed_before_the_rerun(self):
+        skill = (ROOT / "skills" / "af" / "SKILL.md").read_text()
+        self.assertIn("## 5. Repair rounds", skill)
+        decide = skill.split("## 6. Decide", 1)[1].split("## 7. Retro", 1)[0]
+        paragraph = next(line for line in decide.splitlines() if line.startswith("Run the full suite once"))
+        self.assertIn("If it fails, repair with related tests, review that repair as section 5 requires for the tier "
+                      "(HIGH: one review; MEDIUM: one `medium_review` of the repair diff; LOW: the host reads it), "
+                      "then run it again on the new final HEAD.", paragraph)
+        self.assertIn("repair a CI failure the same way, review included", paragraph)
 
     def test_cleanup_documentation_matches_supported_command(self):
         skill = (ROOT / "skills" / "af" / "SKILL.md").read_text()
@@ -97,7 +108,7 @@ class SkillCommandContractTests(unittest.TestCase):
             "roles", "quota_stop.exit_statuses", "quota_stop.patterns",
             "quota_retry_minutes", "quota_ceiling_percent", "worker_timeout_minutes", "test_timeout_minutes",
             "stale_after_minutes", "skill_dirs", "auto_merge", "high_risk_paths", "owner_approval_paths",
-            "tests.focused", "tests.full", "record_retention.archive_after_days",
+            "tests.focused", "tests.full", "tests.related", "record_retention.archive_after_days",
             "record_retention.archive_dir", "record_retention.delete_after_days",
             "max_repair_attempts", "max_escalations", "max_dispatches", "require_reflection", "lessons_path",
             "ci_evidence",
