@@ -18,7 +18,7 @@ import tempfile
 
 from cloud_writer import Stop, no_cloud_work, read_segments
 from config import load_recorded_config
-from selection import REVIEW_ROLES, choose
+from selection import REVIEW_ROLES, choose, skipped_before
 from state import locked, now, read_record, state_path, write_record
 from worktree import common_dir, git, validate_flow_id
 
@@ -235,7 +235,10 @@ def head_and_status(worktree):
 def emit(output, status):
     if output.get("attempts"):
         output["report_path"] = output["attempts"][-1]["log_paths"]["stdout"]
-    print(json.dumps(output, ensure_ascii=False))
+    line = json.dumps({key: value for key, value in output.items() if key != "skipped"}, ensure_ascii=False)
+    if "skipped" in output:  # ASCII only and last, so it can never break a stdout that can print the other fields
+        line = f'{line[:-1]}, "skipped": {json.dumps(output["skipped"])}}}'
+    print(line)
     return status
 
 def normalize_worker_commits(worktree, start, current):
@@ -368,13 +371,14 @@ def run_candidates(args, worktree, config, cloud_options, lock):
 
     while candidates:
         candidate = candidates.pop(0)
+        skipped = skipped_before(args.role, config, selection, args.writer_company, candidate)
         if candidate["via"] == "host":
             return emit({"via": "host", "role": args.role, "model": candidate["model"],
                          "company": candidate["company"], "agent": candidate.get("agent"),
                          "worktree": str(worktree),
                          "prompt": prompt,
                          "instructions": "start a fresh subagent with this model in this worktree and give it the prompt",
-                         "attempts": attempts}, 0)
+                         "attempts": attempts, "skipped": skipped}, 0)
         start, before = head_and_status(worktree)
         paths = create_log_paths(worktree, args.flow_id, args.role, len(attempts) + 1)
         cloud = candidate["via"] == "claude-cloud"
@@ -392,7 +396,7 @@ def run_candidates(args, worktree, config, cloud_options, lock):
         attempts.append(attempt)
 
         output = {"role": args.role, "attempts": attempts, "review": selection["review"],
-                  "worker_commits_normalized": normalized}
+                  "worker_commits_normalized": normalized, "skipped": skipped}
         if cloud: output["cloud"] = cloud_result(paths["stdout"])
         if timed_out:
             output.update({"timed_out": True, "worktree_changed": changed})
@@ -411,4 +415,4 @@ def run_candidates(args, worktree, config, cloud_options, lock):
     return emit({"status": "waiting_for_quota", "role": args.role,
                  "retry_after_minutes": config.get("quota_retry_minutes", 15),
                  "attempts": attempts, "review": selection["review"],
-                 "worker_commits_normalized": normalized}, 75)
+                 "worker_commits_normalized": normalized, "skipped": skipped}, 75)
