@@ -145,9 +145,9 @@ class Stop(Exception):
 
 
 class GitError(Exception):
-    def __init__(self, command, stderr):
+    def __init__(self, command, stderr, code=None):
         super().__init__(f"git {command} failed")
-        self.stderr = stderr
+        self.stderr, self.code = stderr, code
 
 
 class Consent(Exception):
@@ -171,7 +171,7 @@ def git_environment(extra=None):
 def git(cwd, *args, stdin=b"", env=None):
     result = subprocess.run(["git", *GIT_OPTIONS, "-C", str(cwd), *args], input=stdin, capture_output=True,
                             env=git_environment(env))
-    if result.returncode: raise GitError(args[0], result.stderr)
+    if result.returncode: raise GitError(args[0], result.stderr, result.returncode)
     return result.stdout
 
 def git_text(cwd, *args, **options):
@@ -1160,10 +1160,13 @@ def make_checkpoint(root, flow_id, head, source, entries, changes, patch_path, w
     return commit
 
 def written_files(root, changes, work):
-    """Return {path: (bytes, executable)} exactly as git apply will write it, None for a path it deletes."""
+    """Return {path: (bytes, mode)} exactly as git apply will write it, None for a path it deletes."""
     env = {"GIT_OBJECT_DIRECTORY": str(work / "objects")}
+    # A child tells the umask it inherits: os.umask could only read ours by changing it for a moment.
+    umask = int(subprocess.run(["/bin/sh", "-c", "umask"], env={}, capture_output=True, check=True).stdout, 8)
     return {path: None if new_mode == "000000" else (
-                git(root, "cat-file", "--filters", f"--path={path}", new_blob, env=env), new_mode == "100755")
+                git(root, "cat-file", "--filters", f"--path={path}", new_blob, env=env),
+                (0o777 if new_mode == "100755" else 0o666) & ~umask)
             for path, (_, new_mode, _, new_blob) in changes.items()}
 
 def still_uncommitted(root, committed, staged, paths):
@@ -1180,6 +1183,50 @@ def still_uncommitted(root, committed, staged, paths):
         return index.get(name, []) in before and as_committed(now, name) in before
     return all(as_before(name) for name in {*paths, *index, *now} if folded(name) in touched)
 
+def listings(root, folders):
+    """Return {folder: names as the disk spells them} of the root, "", and the folders; None for one that is not there,
+    False for one that cannot be read."""
+    names = {}
+    for folder in ("", *folders):
+        try:
+            names[folder] = set(os.listdir(root / folder))
+        except FileNotFoundError:
+            names[folder] = None
+        except OSError:
+            names[folder] = False
+    return names
+
+def holds(found, before, new, finished):
+    """Say whether a file has the content the patch wrote, or the beginning of it if git stopped half way."""
+    return bool(found and new) and (found[0] == new[0] or (
+        finished is False and found[0] != (before and before[0]) and new[0].startswith(found[0])))
+
+def undisturbed(root, files, folders, names, written, finished):
+    """Say whether no touched path or parent has a spelling that is neither in names, the listings from before the
+    apply, nor written by it, and no file with the content of the patch another mode than git gave it."""
+    spelled = {folder: {} for folder in names}  # {folder: {name: whether the patch writes (True) or deletes there}}
+    for path in files:
+        for place in (*parents(path), path):
+            folder, _, name = place.rpartition("/")
+            spelled[folder].setdefault(name, set()).add(written[path] is not None)
+    def as_expected(folder, now):
+        before, here = names[folder], spelled[folder]
+        if before is False or now is False: return False
+        touched = set(map(folded, here))
+        if now is None:  # not yet made by git, or removed by it because it became empty
+            kinds = set().union(*here.values())
+            return not (finished and True in kinds) and (
+                before is None or False in kinds and all(folded(name) in touched for name in before))
+        return all(name in (before or ()) or True in here.get(name, ()) or folded(name) not in touched for name in now)
+    def mode_kept(path, before):
+        found = read_file(root / path)
+        return found == before or not holds(found, before, written[path], finished) or found[1] == written[path][1]
+    try:
+        return (all(as_expected(folder, now) for folder, now in listings(root, folders).items())
+                and all(mode_kept(path, before) for path, before in files.items()))
+    except Exception:
+        return False
+
 def restore(root, files, folders, written, finished):
     """Put back every touched path that holds what the patch wrote, or that git removed. Anything else was made by
     somebody else and stays. Return whether the worktree is verified to be as before."""
@@ -1190,9 +1237,9 @@ def restore(root, files, folders, written, finished):
         for path, before in files.items():
             found = read_file(root / path)
             if found == before or not in_place(path): continue
-            now = found and (found[0], bool(found[1] & 0o100))
             # git removes all old files before it writes the new ones; once it finished, only deleted paths are missing
-            if now != written[path] and (now is not None or finished): continue
+            if not (holds(found, before, written[path], finished) and found[1] == written[path][1]
+                    or found is None and not (finished and written[path])): continue
             with contextlib.suppress(OSError):
                 if found: (root / path).unlink()
                 if before is not None: missing.append(path)
@@ -1227,10 +1274,11 @@ def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
         source_entries = tree_entries(root, source)
         committed = tree_entries(root, head)
         files, folders, staged = record_before(root, changes, committed, source_entries)
+        names = listings(root, folders)
         try:
             written = written_files(root, changes, Path(work))
             patch = checked_patch(root, tree, Path(work))
-        except GitError:
+        except (GitError, OSError, ValueError, subprocess.SubprocessError):
             raise Stop("apply_failed", "the files of the result could not be prepared; nothing was changed") from None
         patch_path = patch_path.with_name("checked.patch")  # the received patch never reaches the worktree
         write_private(patch_path, patch)
@@ -1261,6 +1309,8 @@ def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
             finished = True
             done = all(matches(root, path, read_file(root / path), new_mode, new_blob)
                        for path, (_, new_mode, _, new_blob) in changes.items())
+        except GitError as error:
+            if error.code == 1 and not finished: finished = None  # git refused the patch and wrote nothing
         except Exception:  # no kind of failure may leave half a patch behind
             pass
         problem = moved() or (None if done else Stop(
@@ -1284,6 +1334,7 @@ def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
                                                f"{job.path}, which may still say applied") from None
             with contextlib.suppress(OSError): job.spare.unlink(missing_ok=True)
         if problem and not (still_uncommitted(root, committed, staged, files)
+                            and undisturbed(root, files, folders, names, written, finished)
                             and restore(root, files, folders, written, finished)):
             raise Stop("apply_failed", f"the apply failed and so did the rollback: inspect {root}, then move "
                                        f"{job.path} away")

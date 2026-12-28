@@ -961,7 +961,6 @@ class CloudWriterTests(CloudFixture):
         for name, when, change, path, mode, content in (
                 ("edited", "before", f"{a}.write_text('mine\\n')", "src/a.txt", file, b"mine\n"),
                 ("symlink", "before", f"{a}.unlink(); {a}.symlink_to('mine')", "src/a.txt", link, "mine"),
-                ("mode", "before", f"{a}.chmod(0o755)", "src/a.txt", script, b"one\ntwo\n"),
                 ("mode, nothing applied", "before", f"{a}.chmod(0o755); raise RuntimeError", "src/a.txt", script,
                  b"one\n"),
                 ("deleted by the patch, edited", "before", f"{old}.write_text('mine\\n')", "src/old.txt", file,
@@ -1216,6 +1215,203 @@ class CloudWriterTests(CloudFixture):
                 self.assertEqual(self.files(), before)
                 git(self.worktree, "checkout", "-q", "-B", f"af/{FLOW}", head)
                 self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
+
+    def before_rollback(self, statement, *, limit=False):
+        """Return a runner that executes a statement right before the checks of a rollback. With limit, git is killed
+        while it writes a file of more than 100,000 bytes, so that the apply itself stops half way."""
+        return self.patched("import resource\n"
+                            "from pathlib import Path\n"
+                            "check, real = cloud_writer.still_uncommitted, cloud_writer.git\n"
+                            "def before(root, *args):\n"
+                            f"    {statement}\n"
+                            "    return check(root, *args)\n"
+                            "def git(*args, **options):\n"
+                            f"    if {limit} and args[1] == 'apply' and len(args) == 3:\n"
+                            "        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+                            "        resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, resource.RLIM_INFINITY))\n"
+                            "    return real(*args, **options)\n"
+                            "cloud_writer.still_uncommitted, cloud_writer.git = before, git")
+
+    BIG = "python3 -c \"open('src/{}', 'w').write('one\\n' + 'y\\n' * 200_000)\"; "
+
+    def moved_and_half_way(self, work, statement):
+        """Yield the result of a rollback after HEAD moved and of one after git was killed in the middle of its work."""
+        for name, more, runner in (
+                ("HEAD moved", "", self.before_applied(f"import pathlib; root = pathlib.Path(root); "
+                                                       f"{self.PERSON_COMMITS}; {statement}")),
+                ("half way", self.BIG.format("z.txt"), self.before_rollback(statement, limit=True))):
+            git(self.worktree, "checkout", "-q", "-f", "-B", f"af/{FLOW}", self.start)
+            self.fresh_job()
+            self.mode(work=more + work)
+            yield name, self.run_cloud(runner=runner)
+
+    def assert_nothing_rolled_back(self, name, result, expected):
+        """The stop asks for an inspection and every file of the patch is still as the apply, or somebody, left it."""
+        after = self.files()
+        self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+        self.assertIn("so did the rollback: inspect", result["message"])
+        self.assertEqual({path: after.get(path) for path in expected}, expected)
+        self.assertNotIn("src/old.txt", after)
+        if name == "half way": self.assertEqual(len(after["src/z.txt"][1]), 100_000)
+
+    PLAIN, SCRIPT = stat.S_IFREG | 0o644, stat.S_IFREG | 0o755
+
+    def test_the_rollback_leaves_everything_when_somebody_renamed_a_path_without_staging_it(self):
+        self.start = git(self.worktree, "rev-parse", "HEAD")
+        work = ("echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.txt; "
+                "echo x > src/a\u00e9.txt")
+        kept = {"src/a.txt": (self.PLAIN, b"one\ntwo\n"), "src/deep/new.txt": (self.PLAIN, b"x\n"),
+                "src/a\u00e9.txt": (self.PLAIN, b"x\n")}
+        for old, new in (("src/deep/new.txt", "src/deep/New.txt"), ("src/a.txt", "src/A.txt"),
+                         ("src/deep", "src/Deep"), ("src", "Src"), ("src/a\u00e9.txt", "src/ae\u0301.txt")):
+            # by a third name: a case-sensitive APFS ignores a rename to another Unicode form of the same name
+            for name, result in self.moved_and_half_way(work, f"os.rename(root / {old!r}, root / 'src-'); "
+                                                              f"os.rename(root / 'src-', root / {new!r})"):
+                with self.subTest(name=name, old=old, new=new):
+                    if old == "src":  # as the disk spells it; back again for the comparison and the next case
+                        self.assertIn("Src", os.listdir(self.worktree))
+                        os.rename(self.worktree / "Src", self.worktree / "src")
+                        self.assert_nothing_rolled_back(name, result, kept)
+                    else:
+                        self.assert_nothing_rolled_back(name, result, {
+                            new + path.removeprefix(old) if path == old or path.startswith(old + "/") else path: value
+                            for path, value in kept.items()})
+
+    def test_the_rollback_leaves_everything_when_somebody_changed_the_mode_of_an_applied_file(self):
+        self.start = git(self.worktree, "rev-parse", "HEAD")
+        work = "echo two >> src/a.txt; rm src/old.txt; echo x > src/new.txt; chmod +x src/tool.sh"
+        kept = {"src/a.txt": (self.PLAIN, b"one\ntwo\n"), "src/new.txt": (self.PLAIN, b"x\n"),
+                "src/tool.sh": (self.SCRIPT, b"echo\n")}
+        for path, mode in (("src/a.txt", 0o600), ("src/new.txt", 0o600), ("src/tool.sh", 0o700), ("src/a.txt", 0o755)):
+            for name, result in self.moved_and_half_way(work, f"(root / {path!r}).chmod({mode})"):
+                with self.subTest(name=name, path=path, mode=oct(mode)):
+                    self.assert_nothing_rolled_back(name, result, {**kept, path: (stat.S_IFREG | mode, kept[path][1])})
+
+    def test_the_rollback_leaves_everything_when_a_folder_is_gone_or_cannot_be_read(self):
+        self.start = git(self.worktree, "rev-parse", "HEAD")
+        locked = self.worktree / "src/locked"
+        self.addCleanup(lambda: locked.exists() and locked.chmod(0o755))
+        work = "echo two >> src/a.txt; rm src/old.txt; echo two >> src/locked/keep.txt"
+        kept = {"src/a.txt": (self.PLAIN, b"one\ntwo\n")}
+        for statement in ("(root / 'src/locked').rename(root / 'elsewhere')", "(root / 'src/locked').chmod(0o300)"):
+            if "chmod" in statement and os.geteuid() == 0: continue  # root reads every directory
+            for name, result in self.moved_and_half_way(work, statement):
+                with self.subTest(name=name, statement=statement):
+                    if locked.exists(): locked.chmod(0o755)
+                    self.assert_nothing_rolled_back(name, result, kept)
+                    self.assertEqual(locked.exists(), "chmod" in statement)
+
+    def test_a_spelling_from_before_the_apply_does_not_stop_the_rollback(self):
+        work = ("echo two >> src/a.txt; rm src/old.txt; rm src/locked/keep.txt; mkdir -p src/deep; "
+                "echo x > src/deep/new.txt; echo x > src/more/new.txt")
+        (self.worktree / "src/more").mkdir()
+        (self.worktree / "src/more/one.txt").write_text("one\n")
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "more")
+        self.start = git(self.worktree, "rev-parse", "HEAD")
+        def spell():
+            for old, new in (("a.txt", "A.txt"), ("locked", "Locked"), ("more", "More")):
+                old, new = self.worktree / "src" / old, self.worktree / "src" / new
+                if (self.worktree / "SRC").exists(): old.rename(new)
+                elif old.is_dir(): shutil.copytree(old, new)  # this disk holds both side by side
+                else: new.write_text("mine\n")
+        def spelled(): return sorted((path.casefold(), value) for path, value in self.files().items())
+        for name, runner in (("HEAD moved", self.before_applied(self.PERSON_COMMITS)),
+                             ("half way", self.before_rollback("pass", limit=True))):
+            with self.subTest(name=name):
+                git(self.worktree, "checkout", "-q", "-f", "-B", f"af/{FLOW}", self.start)
+                self.fresh_job()
+                self.mode(work=work + ("; " + self.BIG.format("z.txt") if name == "half way" else ""))
+                spell()
+                before = spelled()
+                result = self.run_cloud(runner=runner)
+                self.assertEqual((result["status"], self.state()), (
+                    "head_moved" if name == "HEAD moved" else "apply_failed", "submitted"), result)
+                self.assertEqual(spelled(), before)
+                self.assertIn("More", os.listdir(self.worktree / "src"))
+
+    def test_an_apply_killed_half_way_is_rolled_back_with_the_file_git_had_only_begun(self):
+        for name, big in (("new", "big.txt"), ("changed", "a.txt")):
+            with self.subTest(name=name):
+                self.fresh_job()
+                self.mode(work="rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.txt; chmod +x src/tool.sh; "
+                               "rm src/locked/keep.txt; " + self.BIG.format(big))
+                before, seen = self.fingerprint(), self.fake / "seen"
+                result = self.run_cloud(runner=self.before_rollback(
+                    f"Path({str(seen)!r}).write_text(str((root / 'src/{big}').stat().st_size))", limit=True))
+                self.assertEqual((result["status"], self.state()), ("apply_failed", "submitted"), result)
+                self.assertEqual((seen.read_text(), self.fingerprint()), ("100000", before))
+
+    def test_a_file_that_made_git_refuse_the_patch_is_not_taken_for_one_git_had_only_begun(self):
+        self.mode(work="echo two >> src/a.txt; echo x > src/new.txt")
+        for path in ("src/new.txt", "src/a.txt"):
+            with self.subTest(path=path):
+                self.fresh_job()
+                before = self.files()
+                result = self.run_cloud(runner=self.around_git("apply", before=f"(root / {path!r}).write_text('')"))
+                self.assert_kept(result, before, path, (self.PLAIN, b""))
+
+    def with_umask(self, umask, runner):
+        return "-c", f"import os; os.umask({umask})\n{runner[1]}"
+
+    def test_the_rollback_works_with_every_umask(self):
+        self.start = git(self.worktree, "rev-parse", "HEAD")
+        work = ("echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.sh; "
+                "chmod +x src/deep/new.sh src/tool.sh; rm src/locked/keep.txt; ")
+        for umask in (0o000, 0o002, 0o027, 0o077):
+            for name, more, runner, status in (
+                    ("HEAD moved", "", self.before_applied(self.PERSON_COMMITS), "head_moved"),
+                    ("half way", self.BIG.format("z.txt"), self.before_rollback("pass", limit=True), "apply_failed")):
+                with self.subTest(umask=oct(umask), name=name):
+                    git(self.worktree, "checkout", "-q", "-f", "-B", f"af/{FLOW}", self.start)
+                    self.fresh_job()
+                    self.mode(work=work + more)
+                    before = self.files()
+                    result = self.run_cloud(runner=self.with_umask(umask, runner))
+                    self.assertEqual((result["status"], self.state()), (status, "submitted"), result)
+                    self.assertEqual(self.files(), before)
+
+    def test_the_computed_mode_is_the_one_git_writes(self):
+        self.mode(work="echo two >> src/a.txt; echo two >> src/run.sh; chmod +x src/tool.sh; chmod -x src/plain.sh; "
+                       "echo x > src/new.txt; echo x > src/new.sh; chmod +x src/new.sh")
+        for name in ("run.sh", "plain.sh"):
+            (self.worktree / "src" / name).write_text("echo\n")
+            (self.worktree / "src" / name).chmod(0o755)
+        git(self.worktree, "add", "-A")
+        git(self.worktree, "commit", "-qm", "scripts")
+        seen = self.fake / "seen"
+        runner = self.patched("import json\n"
+                              "real = cloud_writer.written_files\n"
+                              "def written_files(*args):\n"
+                              "    written = real(*args)\n"
+                              f"    with open({str(seen)!r}, 'w') as stream:\n"
+                              "        json.dump({path: mode for path, (_, mode) in written.items()}, stream)\n"
+                              "    return written\n"
+                              "cloud_writer.written_files = written_files")
+        for umask in (0o000, 0o002, 0o022, 0o027, 0o077):
+            for file_mode, shared in (("true", "umask"), ("false", "umask"), ("true", "group"), ("true", "0640")):
+                with self.subTest(umask=oct(umask), file_mode=file_mode, shared=shared):
+                    self.fresh_job()
+                    git(self.worktree, "config", "core.fileMode", file_mode)
+                    git(self.worktree, "config", "core.sharedRepository", shared)
+                    for name in ("a.txt", "run.sh"):  # what the file had before does not matter
+                        path = self.worktree / "src" / name
+                        path.chmod(path.stat().st_mode & 0o700)
+                    self.assertEqual(self.run_cloud(runner=self.with_umask(umask, runner))["status"], "applied")
+                    computed = json.loads(seen.read_text())
+                    self.assertEqual(computed, {path: stat.S_IMODE((self.worktree / path).stat().st_mode)
+                                                for path in computed})
+                    self.assertEqual({mode for mode in computed.values()}, {0o666 & ~umask, 0o777 & ~umask})
+
+    def test_a_record_of_applied_that_cannot_be_written_is_rolled_back(self):
+        self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.txt")
+        before = self.files()
+        result = self.run_cloud(runner=self.with_errors(
+            write=f"if name == 'job.json' and b'\"applied\"' in data: {self.FULL}",
+            applied="open(root + '/applied', 'w')"))
+        self.assertEqual((result["status"], self.state(), self.live()), ("apply_failed", "submitted", True), result)
+        self.assertIn("the job record could not be written", result["message"])
+        self.assertEqual((self.files(), self.spare()), (before, []))
 
     def test_a_run_killed_while_it_rolls_back_an_applied_job_does_not_look_finished(self):
         runner = self.before_applied(f"{self.PERSON_COMMITS}; cloud_writer.restore = lambda *args: os._exit(9)")
