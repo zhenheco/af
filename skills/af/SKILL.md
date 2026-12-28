@@ -133,11 +133,13 @@ Done when the writer has returned and its changes sit uncommitted in `W`.
 
 ## 3. Test and commit each writer step
 
-Run focused tests after each writer step:
+Run only the related tests after each writer step; af finds them from the changed files:
 
 ```sh
-af gate test --repo "$W" --flow-id <id> --suite focused
+af gate test --repo "$W" --flow-id <id> --suite related
 ```
+
+The output names the changed files, the selected tests and the command. When af cannot be sure which tests are related it runs `tests.full` and gives the reason in `fallback`; do not work around that. In a project where every related run falls back, name the tests yourself with `--suite focused --files <tests>` (needs `{files}` in `tests.focused`). Never run `--suite full` per step.
 
 Shared local services: a separate worktree does not isolate external resources. Concurrent `af gate test` runs from different worktrees collided on one shared local Postgres (global schemas). Take a lock around every gate test that touches the shared service, in every worktree; a repository whose gate command touches no shared local service does not need the lock. A check-then-start (`pgrep`, then run) is racy, since two flows can both see nothing running. The subshell scopes the trap, releases the lock on success, failure, and INT/TERM/HUP, and, as the block's last command, leaves the gate test's exit status as the block's status (works in bash and zsh, with or without `set -e`). The lock directory holds a `holder` file (pid, flow id, worktree, UTC start); the pid comes from `sh -c 'echo $PPID'` because `$$` inside `( ... )` is the parent shell's pid. A waiter prints the holder to stderr each round and never removes or modifies the lock directory: two waiters could both read the same dead pid, and one would then delete the lock the other had just taken. A stale lock (dead holder, or no `holder` file, e.g. after `kill -9` or a holder from an older block) is only reported, with the command to remove it by hand (`rm -rf "$L"`); the waiter keeps waiting until you do (`flock` is an alternative where installed):
 
@@ -156,12 +158,12 @@ Shared local services: a separate worktree does not isolate external resources. 
   sh -c 'echo "$PPID $1 $2 $(date -u +%Y-%m-%dT%H:%M:%SZ)"' sh <id> "$W" > "$L/holder"
   while pgrep -f "[s]cripts/ci.sh|[p]npm run ci" >/dev/null; do sleep 30; done
   s=0
-  af gate test --repo "$W" --flow-id <id> --suite full || s=$?
+  af gate test --repo "$W" --flow-id <id> --suite related || s=$?
   exit "$s"
 )
 ```
 
-Runs started outside af (a bare `scripts/ci.sh`) do not take the lock, so the `pgrep` loop inside the lock waits for them too; adapt its pattern to the project's CI command. The `[s]` and `[p]` brackets keep `pgrep -f` from matching the shell whose command line contains the script text.
+Use the same lock with `--suite full` for the one run in section 6. Runs started outside af (a bare `scripts/ci.sh`) do not take the lock, so the `pgrep` loop inside the lock waits for them too; adapt its pattern to the project's CI command. The `[s]` and `[p]` brackets keep `pgrep -f` from matching the shell whose command line contains the script text.
 
 Run long gate tests in the background (`&` then `wait`, or the host's background-command feature) and read the result when they finish.
 
@@ -185,11 +187,11 @@ Done when the commit exists on `af/<id>` and the step is marked completed.
 
 The host decides the tier before the review step (definitions in `rules/hard-rules.md` rule 5, owner 2026-11-12). A diff matching `high_risk_paths` is HIGH and cannot be downgraded; the host may only raise a tier. An unclear tier is MEDIUM. The tier chooses the step:
 
-- **HIGH**: two parallel `big_review`/`small_review` dispatches (standards, behavior) with `--writer-company` set to the author's company, as in Parallel reviews below. At the milestone the two executions may both be Codex `sol`; cross-company means different from the author's company.
+- **HIGH**: ONE `big_review` or `small_review` dispatch with `--writer-company` set to the author's company, with a single prompt covering standards and behavior; repeat it on every repair round (section 5). Cross-company means different from the author's company.
 - **MEDIUM**: ONE `medium_review` dispatch with `--writer-company`, with a single prompt covering standards and behavior; run it once before merge. The shipped default candidate is the host (Opus, Anthropic), so the reviewer may be the same company as the writer for this role; af's selection still prefers another company when `medium_review` has a candidate from one. If the flow's pinned config has no `medium_review` role (a config copied before this role existed, or a flow started before it was added; `af select` exits 2 with `role not configured: medium_review`), use one `small_review` dispatch instead.
 - **LOW**: no dispatch. The host reads the `base_sha...HEAD` diff and records that in the round log.
 
-`--reviews pass` in `gate decide`/`gate merge` means the tier's requirement above was met.
+`--reviews pass` in `gate decide`/`gate merge` means the tier's requirement above was met. After any failed test run or CI failure at an earlier head, also pass `--reviewed-head <sha>` (section 6).
 
 `code-review` in a chain is the name of the flow step, not the skill: inside an af flow the host does not invoke the `code-review` skill, whose own two sub-agents would bypass af dispatch. Review is only the tier-driven `af dispatch` above. Put this severity bar in every review prompt: Mark BLOCKING only what gives a wrong result for a realistic repository state, breaks CI, or loses data; everything else is NON-BLOCKING. Against `base_sha...HEAD`: select a reviewer, dispatch, and read the report. Reviewers come only from `af select`/`af dispatch` with `--writer-company` set to the author's company, never a self-picked CLI such as Gemini (selection rules are in Reference).
 
@@ -211,7 +213,7 @@ python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(open(d.get("r
 
 Check `via` first. When `via` is `host`, the fresh subagent's reply is the report, and a `report_path` (if present) belongs to an earlier failed CLI attempt (a host handoff after quota failover carries those attempts), not to the review.
 
-Parallel reviews: in af versions after e62b82f, each attempt gets its own log files (pid plus a random token, created exclusively), so two read-only review dispatches for the same flow may run in parallel:
+Parallel reviews (optional; no tier requires two): in af versions after e62b82f, each attempt gets its own log files (pid plus a random token, created exclusively), so two read-only review dispatches for the same flow may run in parallel:
 
 ```sh
 af dispatch --worktree "$W" --flow-id <id> --role <review-role> --writer-company <writer-company> --prompt "$(cat "$S/review-standards.md")" > "$S/review-1.json" & p1=$!
@@ -229,14 +231,13 @@ Done when every report is read and its findings are listed.
 
 ## 5. Repair rounds
 
-Collect the findings and fix them in one writer run. A MEDIUM or LOW repair round needs focused tests and no repeated review; MEDIUM's final repair diff is still reviewed by one `medium_review` dispatch before the gate decision.
+Collect the findings and fix them in one writer run. A MEDIUM or LOW repair round needs related tests (`--suite related`) and no repeated review; MEDIUM's final repair diff is still reviewed by one `medium_review` dispatch before the gate decision.
 
-HIGH changes (including configured high-risk paths) need two reviews on every round and the full suite. Loop until both reviews return no blocking findings, one writer per round:
+HIGH changes (including configured high-risk paths) need one review on every round. No tier runs the full suite per round: it runs once, in section 6. Loop until the review returns no blocking findings, one writer per round:
 
-1. Collect every finding from both reviews into ONE writer brief and dispatch one writer (Step 2). Writer fixes test-first.
-2. Run focused tests, then commit with `af gate commit` (Step 3).
-3. Run the full gate (`--suite full`) on the committed SHA, every round, and record that SHA.
-4. Dispatch the two reviews (Step 4) against the exact new diff range. The review prompt names `<prev-reviewed-sha>..HEAD` for the repair plus `base_sha...HEAD` for context, lists the findings being fixed, and asks for each "Fixed at the root cause? Does the new test fail without the fix?" plus "any new defect in this diff?". Example saved in `$S/round-N-review.md`:
+1. Collect every finding from the review into ONE writer brief and dispatch one writer (Step 2). Writer fixes test-first.
+2. Run related tests (`--suite related`), then commit with `af gate commit` (Step 3).
+3. Dispatch the review (Step 4) against the exact new diff range. The review prompt names `<prev-reviewed-sha>..HEAD` for the repair plus `base_sha...HEAD` for context, lists the findings being fixed, and asks for each "Fixed at the root cause? Does the new test fail without the fix?" plus "any new defect in this diff?". Example saved in `$S/round-N-review.md`:
 
    ```text
    Review <prev-reviewed-sha>..HEAD (this repair), with <base_sha>...HEAD for context.
@@ -247,11 +248,11 @@ HIGH changes (including configured high-risk paths) need two reviews on every ro
    Mark BLOCKING only what gives a wrong result for a realistic repository state, breaks CI, or loses data; everything else is NON-BLOCKING.
    ```
 
-5. Log the round (round number, findings, commit SHA with its full-suite result) in `$S/rounds.md`, so later rounds do not reopen settled items.
+4. Log the round (round number, findings, commit SHA with its related-test result) in `$S/rounds.md`, so later rounds do not reopen settled items.
 
 Before the gate decision, review any final repair diff (MEDIUM: one `medium_review` dispatch; LOW: the host reads it).
 
-Done when the required reviews of the latest round (two for HIGH, one for MEDIUM, none for LOW) return no blocking findings and the round log shows every finding closed.
+Done when the required reviews of the latest round (one for HIGH, one for MEDIUM, none for LOW) return no blocking findings and the round log shows every finding closed.
 
 ### Repair caps
 
@@ -266,17 +267,28 @@ Before each writer fix, run `af repair --worktree "$W" --flow-id <id> --issue <f
 
 Before the decision, run `af reflect --worktree "$W" --flow-id <id> --lesson <text> [--proposal <text>]`; without it `gate decide` is `blocked` (`no reflection recorded: run af reflect`).
 
-The full suite must pass on the HEAD you decide on. A passing full-suite run on that same HEAD (for example the last high-risk round's committed SHA in `$S/rounds.md`) is reused; run it again only when HEAD differs from that SHA:
+Run the full suite once, after the whole batch and every review fix are committed. It must pass on the HEAD you decide on; a related or focused run never replaces it. A passing full-suite run on that same HEAD is reused; run it again only when HEAD differs from that SHA, a later run at that HEAD failed, or `tests.full` changed. Without that record `--tests pass` is `blocked`. If it fails, repair with related tests, review that repair as section 5 requires for the tier (HIGH: one review; MEDIUM: one `medium_review` of the repair diff; LOW: the host reads it), then run it again on the new final HEAD. A project with `ci_evidence` uses the PR checks instead, in the order shown after this block; repair a CI failure the same way, review included:
 
 ```sh
 af gate test --repo "$W" --flow-id <id> --suite full
 af gate decide --repo "$W" --flow-id <id> --tests pass --reviews pass
 ```
 
+With `ci_evidence`, do not run the full suite locally. When `ci_evidence.local_test` is not empty, run `--suite local` first, on the committed HEAD; skip that line when it is empty. Push, open the PR with the `pr` skill, and decide once its checks have finished. After repairing a CI failure, start again from the first line:
+
+```sh
+af gate test --repo "$W" --flow-id <id> --suite local
+git -C "$W" push origin "af/<id>"
+af gate decide --repo "$W" --flow-id <id> --tests ci --reviews pass
+af gate merge --repo "$W" --flow-id <id> --tests ci --reviews pass
+```
+
+If tests or CI failed at an earlier head of this flow, both `gate decide` and `gate merge` are `blocked` until you add `--reviewed-head <full SHA of the current HEAD>` (a shortened SHA is refused). Add it only after the tier's review of that HEAD is done (HIGH: one review; MEDIUM: one `medium_review` of the repair diff; LOW: the host reads it), and take the SHA from the review you ran, not from the error message. af cannot verify the statement; it only stops a forgotten review. CI failures that `gate decide` or `gate merge` never reported are not recorded, so apply the same rule yourself.
+
 | Decision | Exit | What to do |
 |---|---|---|
 | `merge` | 0 | Continue. |
-| `ask` | 0 | High-risk paths or `auto_merge: false`. Counts as owner-approved (owner 2026-11-06, tightened 2026-11-12). Push and open the PR; once the review its tier requires and the full suite passed and no PR CI check failed, run `af gate merge` with `--owner-approved` without asking. Without the flag it exits 3 and merges nothing. High-risk paths still get two reviews per round and the full suite every round, as in section 5. |
+| `ask` | 0 | High-risk paths or `auto_merge: false`. Counts as owner-approved (owner 2026-11-06, tightened 2026-11-12). Push and open the PR; once the review its tier requires and the full suite passed and no PR CI check failed, run `af gate merge` with `--owner-approved` without asking. Without the flag it exits 3 and merges nothing. High-risk paths still get one review per round, as in section 5. |
 | `owner` | 3 | The diff touches payment code (`owner_approval_paths`). Push and open the PR, then stop and ask the owner. After their OK, run `af gate merge` with `--owner-approved`. |
 | `blocked` | 2 | Fix the cause (failed tests or reviews, dirty worktree, config error, a base that is not on origin) and decide again. Never merge. |
 
@@ -308,7 +320,7 @@ For `merge`, and for `ask` or `owner` with `--owner-approved` added in step 3, s
 
 **The CI wait** (the only wait, used by `waiting_for_ci` and by "After `auto` or `queued`"): run `gh pr checks <n> --watch --fail-fast` as one background command with a 30-minute time limit set through the host's background-command timeout (macOS has no `timeout` binary; do not require one). The wait happens at most once per flow. No polling loop, no scheduled wake-ups, no second wait. When it ends for any reason, including the limit, read `gh pr view <n> --json state,mergedAt,mergeStateStatus`. If the limit was hit and the PR is not merged, leave the flow `active` and report to the owner which checks are still pending.
 
-After `auto` or `queued`, the PR merges on its own, so do not let new commits reach it unreviewed. After `auto`, run `gh pr merge <n> --disable-auto` before any new push to `af/<id>`. After `queued`, do not push to `af/<id>`: `gh pr merge --disable-auto` (gh 2.101) reports success for a queued PR without dequeuing it. If a change is needed, dequeue first with `gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } } }' -f id=<PR node id>` and confirm with `gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { isInMergeQueue } } }' -f id=<PR node id>` that `isInMergeQueue` is false (the PR node id comes from `gh pr view af/<id> --json id`). The new head then goes through tests, both reviews, `gate decide` and `gate merge` again (a repair round, or a fix the owner asks for). Auto-fix in the Claude desktop app pushes to the PR on its own, so do not turn it on for an af PR while auto-merge is enabled.
+After `auto` or `queued`, the PR merges on its own, so do not let new commits reach it unreviewed. After `auto`, run `gh pr merge <n> --disable-auto` before any new push to `af/<id>`. After `queued`, do not push to `af/<id>`: `gh pr merge --disable-auto` (gh 2.101) reports success for a queued PR without dequeuing it. If a change is needed, dequeue first with `gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } } }' -f id=<PR node id>` and confirm with `gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { isInMergeQueue } } }' -f id=<PR node id>` that `isInMergeQueue` is false (the PR node id comes from `gh pr view af/<id> --json id`). The new head then goes through the full suite, the review its tier requires, `gate decide` and `gate merge` again (a repair round, or a fix the owner asks for). Auto-fix in the Claude desktop app pushes to the PR on its own, so do not turn it on for an af PR while auto-merge is enabled.
 
 After `auto` or `queued`, the flow is not complete until the PR is actually merged. If "The CI wait" has not been used in this flow yet, do it; if it was already used (for example after `waiting_for_ci`), do not wait again and read `gh pr view <n> --json state,mergedAt,mergeStateStatus` directly. Then: `MERGED`: clean up and complete the flow in that same turn. Anything else: leave the flow `active` and report to the owner the pending checks and what is blocking (failing check, queue, auto-merge not firing).
 

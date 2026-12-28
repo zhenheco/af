@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -13,6 +12,7 @@ import time
 from datetime import datetime, timezone
 
 from config import load_recorded_config
+from related import FILES_PLACEHOLDER, quoted, select, split_files_command, unproven
 from loop import append_decision, decision_target, flow_head, has_reflection, log_decision
 from state import add_flow_args, edit_flow, evidence_directory, read_record, state_path
 from worktree import common_dir, git, primary_checkout, remove_flow, repository_root
@@ -49,8 +49,6 @@ def high_risk_paths(repo, patterns, base, head="HEAD"):
             raise RuntimeError(result.stderr.strip() or "git check-ignore failed")
         return sorted(path for path in result.stdout.split("\0") if path)
 
-FILES_PLACEHOLDER = "{files}"
-
 def check_test_files(repo, files):
     root = Path(repo).resolve()
     for raw in files:
@@ -71,21 +69,22 @@ def focused_command(repo, command, files):
     if FILES_PLACEHOLDER not in command:
         raise ValueError("tests.focused has no {files} placeholder, so --files cannot limit the run; "
                          "add {files} to tests.focused or drop --files")
-    before, after = command.split(FILES_PLACEHOLDER, 1)
-    try:
-        shlex.split(before)
-        # Quotes, backticks and heredocs could execute a file name; after a comment the names would be ignored.
-        usable = bool(before.strip()) and before.count("`") % 2 == 0 and "#" not in before and "<<" not in before
-    except ValueError:  # an open quote
-        usable = False
-    if (not usable or FILES_PLACEHOLDER in after or not (before[-1:] or " ").isspace()
-            or not (after[:1] or " ").isspace()):
-        raise ValueError("{files} must appear once in tests.focused, as its own unquoted word after the command, "
-                         "with no '#' or '<<' before it")
+    before, after = split_files_command(command, "tests.focused")
     check_test_files(repo, files)
-    return before + " ".join(shlex.quote(path) for path in files) + after
+    return before + quoted(files) + after
 
-def run_test_suite(repo, config, suite, files=None):
+def run_command(repo, command, timeout, env=None):
+    """(exit status, timed out, output) of a shell command run in repo; 124 when it timed out."""
+    # Bytes, because tests may print anything and a decoding error would lose their result.
+    try:
+        result = subprocess.run(command, cwd=repo, shell=True, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        return result.returncode, False, result.stdout.decode(errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        return 124, True, (exc.output or b"").decode(errors="replace")
+
+def run_test_suite(repo, config, suite, files, begin):
+    """Run one configured suite; begin(command) is called once the command is final and before it runs."""
     if files and suite != "focused":
         raise ValueError(f"--files works only with --suite focused, not --suite {suite}, which always runs whole")
     if suite == "local":
@@ -94,28 +93,101 @@ def run_test_suite(repo, config, suite, files=None):
         command, field = config.get("tests", {}).get(suite), f"tests.{suite}"
     if not command: raise RuntimeError(f"{field} is not configured")
     if suite == "focused": command = focused_command(repo, command, files)
-    timeout = float(config.get("test_timeout_minutes", 30)) * 60
+    begin(command)
     started = time.monotonic()
-    try:
-        result = subprocess.run(command, cwd=repo, shell=True, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-        code, timed_out, output = result.returncode, False, result.stdout
-    except subprocess.TimeoutExpired as exc:
-        code, timed_out, output = 124, True, exc.output or ""
-    if isinstance(output, bytes): output = output.decode(errors="replace")
+    code, timed_out, output = run_command(repo, command, float(config.get("test_timeout_minutes", 30)) * 60)
     return code, {"suite": suite, "command": command, **({"files": files} if files else {}), "exit_status": code,
                   "passed": code == 0, "timed_out": timed_out}, {
                       "duration_seconds": round(time.monotonic() - started, 3),
                       "output_tail": output.splitlines()[-200:]}
 
-def write_test_evidence(repo, flow_id, result, run, head):
-    directory = evidence_directory(repo, flow_id)
-    directory.mkdir(parents=True, exist_ok=True)
+def run_related_suite(repo, config, base, begin):
+    """Run only the tests related to the changes since base; whenever that is not provably enough, tests.full."""
+    full, custom = config.get("tests", {}).get("full"), config.get("tests", {}).get("related")
+    if not full: raise RuntimeError("tests.full is not configured")
+    if custom and FILES_PLACEHOLDER in custom: split_files_command(custom, "tests.related")
+    begin(custom or full)
+    started, timeout = time.monotonic(), float(config.get("test_timeout_minutes", 30)) * 60
+    commands, output, code, timed_out = [], "", 0, False
+    def run(command, env=None, shown=None, cwd=repo):
+        nonlocal output, code, timed_out
+        commands.append(shown or command)
+        code, timed_out, text = run_command(cwd, command, max(1, started + timeout - time.monotonic()), env)
+        output += text
+    with tempfile.TemporaryDirectory(prefix="af-related-") as reports:
+        plan = select(repo, base, custom, reports)
+        for step in plan["steps"]:
+            run(step["run"], {**os.environ, "AF_RELATED_REPORT": str(step["report"])}, step["command"], step["cwd"])
+            if code: break
+            plan["fallback"] = unproven(repo, step)
+            if step.get("failed"):
+                code, plan["fallback"] = 1, None
+                output += f"\naf: {step['tool']} exited 0, but its report has a failed test\n"
+                break
+            if plan["fallback"]: break
+        if plan["fallback"]: run(full)
+    return code, {"suite": "related", "command": " && ".join(commands), "changed_files": plan["changed_files"],
+                  "selected_tests": sorted(test for step in plan["steps"] for test in step["selected"]),
+                  "fallback": plan["fallback"], "exit_status": code, "passed": code == 0, "timed_out": timed_out}, {
+                      "duration_seconds": round(time.monotonic() - started, 3),
+                      "output_tail": output.splitlines()[-200:]}
+
+def new_record(repo, flow_id):
+    """Path for a test record stamped now; names sort by time."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return evidence_directory(repo, flow_id) / f"gate-test-{stamp}.json"
+
+def write_record(path, evidence):
+    """Replace the record in one step, so a reader never sees half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    draft = path.with_name(f".{path.name}.tmp")
+    try:
+        draft.write_text(json.dumps(evidence, indent=2) + "\n")
+        os.replace(draft, path)
+    finally:
+        draft.unlink(missing_ok=True)
+
+def finish_record(repo, flow_id, begun, result, run, head, clean):
+    """Turn the unfinished record into the result."""
     evidence = {"command": result["command"], "scope": result["suite"],
-                **({"files": result["files"]} if "files" in result else {}), "exit_status": result["exit_status"],
-                "timed_out": result["timed_out"], "passed": result["passed"], **run, "head": head}
-    (directory / f"gate-test-{stamp}.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+                **{key: result[key] for key in ("files", "changed_files", "selected_tests", "fallback") if key in result},
+                "exit_status": result["exit_status"],
+                "timed_out": result["timed_out"], "passed": result["passed"], "clean_checkout": clean, **run, "head": head}
+    # A failure counts from its end, so it also clears a pass recorded while it was running.
+    path = new_record(repo, flow_id) if run_failed(evidence) else begun
+    write_record(path, evidence)
+    if path != begun: begun.unlink(missing_ok=True)
+
+def read_run(path):
+    """A test record, or None when it cannot be read."""
+    try:
+        run = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return run if isinstance(run, dict) else None
+
+def run_failed(run):
+    """Whether a record is of a failed, interrupted or unreadable run; uncommitted files alone are no failure."""
+    return run is None or run.get("exit_status") != 0 or bool(run.get("timed_out"))
+
+def latest_pass(root, flow_id, scope, command, head):
+    """Whether `command` passed as `scope` on a clean checkout of `head`, with no failed run of any suite there since."""
+    for path in sorted(evidence_directory(root, flow_id).glob("gate-test-*.json"), reverse=True):
+        run = read_run(path)
+        if run_failed(run) and (run is None or run.get("head", head) == head): return False
+        # Records of an older af carry no clean_checkout, so they ask for one more run.
+        if (run.get("scope") == scope and run.get("command") == command and run.get("head") == head
+                and run.get("passed") is True and run.get("clean_checkout") is True): return True
+    return False
+
+def test_problem(root, args, config, head):
+    """Why the local test runs that --tests needs do not prove `head`, or None."""
+    if args.tests == "pass":
+        if latest_pass(root, args.flow_id, "full", config.get("tests", {}).get("full"), head): return None
+        return f"no passing full-suite test run at the tip {head[:12]}: run af gate test --suite full after the last commit"
+    local_test = config.get("ci_evidence", {}).get("local_test")
+    if not local_test or latest_pass(root, args.flow_id, "local", local_test, head): return None
+    return f"no passing local_test run at the flow head {head[:12]}: run af gate test --suite local"
 
 def safe_commit_paths(repo, requested):
     root = Path(repo).resolve()
@@ -219,8 +291,9 @@ def add_gate_parser(commands):
     for name in ("test", "decide", "merge"):
         action = add_flow_args(actions.add_parser(name))
         if name == "test":
-            action.add_argument("--suite", choices=("focused", "full", "local"), required=True,
-                                help="local runs ci_evidence.local_test, the tests PR CI does not run")
+            action.add_argument("--suite", choices=("focused", "related", "full", "local"), required=True,
+                                help="related runs the tests af finds for the flow's changes, or tests.full when unsure; "
+                                     "local runs ci_evidence.local_test, the tests PR CI does not run")
             action.add_argument("--files", nargs="+", action="extend", metavar="FILE",
                                 help="with --suite focused: run only these test files, relative to the repository root "
                                      "(replaces {files} in tests.focused)")
@@ -228,6 +301,9 @@ def add_gate_parser(commands):
             action.add_argument("--tests", choices=("pass", "fail", "pending", "ci"), required=True,
                                 help="ci: af itself checks the PR's CI at the flow head (needs ci_evidence in the config)")
             action.add_argument("--reviews", choices=("pass", "fail", "pending"), required=True)
+            action.add_argument("--reviewed-head", metavar="SHA",
+                                help="the commit the reviews covered, as stated by the host; must be the full SHA of the flow head, and is "
+                                     "required when tests or CI failed at an earlier head")
         if name == "merge":
             action.add_argument("--owner-approved", action="store_true",
                                 help="the owner approved merging an ask decision or a diff that touches owner_approval_paths")
@@ -275,10 +351,9 @@ def network_git(repo, remote, *args):
     if result.returncode: raise RuntimeError(result.stderr.strip() or f"git {args[0]} failed")
     return result.stdout
 
-def change_base(root, worktree, flow_id, recorded, head):
+def change_base(remotes, worktree, flow_id, recorded, head):
     """Where the flow's changes start: base_sha, or with a remote the merge-base with its default branch."""
     recorded = git(worktree, "rev-parse", "--verify", f"{recorded}^{{commit}}").stdout.strip()
-    remotes = flow_remotes(root, worktree)
     if not remotes: return recorded
     if "origin" not in remotes and len(remotes) > 1:
         raise RuntimeError("several remotes and none is named origin")
@@ -299,11 +374,13 @@ def change_base(root, worktree, flow_id, recorded, head):
     return bases[0]
 
 def evaluate(root, args, tip=None):
-    """Return (decision result, exit status, flow worktree or None); shared by gate decide and gate merge."""
+    """Return (decision result, exit status, flow worktree or None, recheck); shared by gate decide and gate merge.
+
+    recheck() says what changed since, or None; gate merge calls it right before it merges."""
     head = tip or flow_head(root, args.flow_id)
     shas = {"head": head} if head else {}
     def blocked(reason, worktree):
-        return {"decision": "blocked", "reasons": [reason], **shas}, 2, worktree
+        return {"decision": "blocked", "reasons": [reason], **shas}, 2, worktree, None
     try:
         record, worktree = flow_context(root, args.flow_id)
         config = load_recorded_config(record, root)
@@ -314,7 +391,8 @@ def evaluate(root, args, tip=None):
         return blocked("uncommitted changes: run af gate commit first", worktree)
     try:
         if not head: raise RuntimeError(f"af/{args.flow_id} does not exist")
-        base = change_base(root, worktree, args.flow_id, record.get("base_sha"), head)
+        remotes = flow_remotes(root, worktree)
+        base = change_base(remotes, worktree, args.flow_id, record.get("base_sha"), head)
     except (RuntimeError, ValueError) as exc:
         return blocked(f"cannot compute the change base: {exc}", worktree)
     shas["base"] = base
@@ -325,6 +403,8 @@ def evaluate(root, args, tip=None):
         return blocked(f"cannot check changed paths: {exc}", worktree)
     if args.tests not in ("pass", "ci") or args.reviews != "pass":
         decision, reasons = "blocked", ["tests and reviews must pass"]
+    elif args.tests == "pass" and (problem := test_problem(root, args, config, head)):
+        decision, reasons = "blocked", [problem]
     elif base_off_origin(worktree, record.get("base_sha")):
         decision, reasons = "blocked", [OFF_ORIGIN]
     # flows started before the reflection gate carry no require_reflection field and are not blocked
@@ -341,11 +421,21 @@ def evaluate(root, args, tip=None):
     evidence = {}
     if args.tests == "ci" and decision != "blocked":
         try:
-            evidence["ci_evidence"] = ci_evidence(root, worktree, args.flow_id, config, head)
+            evidence["ci_evidence"] = ci_evidence(root, worktree, args, config, head, remotes)
         except RuntimeError as exc:
             decision, reasons = "blocked", [f"no CI evidence for the tests: {exc}"]
+    if problem := review_problem(root, args, head):
+        decision, reasons = "blocked", [*(reasons if decision == "blocked" else []), problem]
+    def recheck():
+        if flow_head(root, args.flow_id) != head: return f"af/{args.flow_id} moved after it was checked"
+        try:
+            if flow_remotes(root, worktree) != remotes: return "the Git remotes changed after they were checked"
+        except RuntimeError as exc:
+            return f"cannot read the Git remotes again: {exc}"
+        return test_problem(root, args, config, head) or review_problem(root, args, head)
     return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner,
-             **evidence, **shas}, DECISION_STATUS[decision], worktree)
+             **evidence, **({"reviewed_head": head} if args.reviewed_head and decision != "blocked" else {}), **shas},
+            DECISION_STATUS[decision], worktree, recheck)
 
 FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"}
 AUTO_MERGE_MUTATION = ("mutation($id: ID!, $oid: GitObjectID!) { enablePullRequestAutoMerge(input: "
@@ -444,40 +534,27 @@ def passed_checks(worktree, repo, names, pr, head):
     if problems: raise RuntimeError(f"checks without success on PR {number}: {', '.join(problems)}")
     return names
 
-def local_test_passed(root, flow_id, command, head):
-    """Whether the latest recorded local suite run passed this command at head."""
-    for path in sorted(evidence_directory(root, flow_id).glob("gate-test-*.json"), reverse=True):
-        try:
-            run = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return False  # it could be a newer failed local run
-        if not isinstance(run, dict): return False
-        if run.get("scope") == "local":
-            return (run.get("command") == command and run.get("head") == head
-                    and run.get("exit_status") == 0 and run.get("passed") is True)
-    return False
-
-def ci_evidence(root, worktree, flow_id, config, head):
+def ci_evidence(root, worktree, args, config, head, remotes):
     """Proof that PR CI, plus the local_test CI does not cover, passed at head; raises RuntimeError without it."""
     settings = config.get("ci_evidence")
     if not settings: raise RuntimeError("ci_evidence is not configured for this repository")
-    if not flow_remotes(root, worktree):
+    if not remotes:
         raise RuntimeError("a merge without a Git remote needs the local full suite (--tests pass)")
-    repo, local_test = settings["repo"], settings["local_test"]
-    if local_test and not local_test_passed(root, flow_id, local_test, head):
-        raise RuntimeError(f"no passing local_test run at the flow head {head[:12]}: run af gate test --suite local")
-    pr = gh_json(worktree, "pr", "view", f"af/{flow_id}", "--json", PR_FIELDS)
+    if problem := test_problem(root, args, config, head): raise RuntimeError(problem)
+    repo = settings["repo"]
+    pr = gh_json(worktree, "pr", "view", f"af/{args.flow_id}", "--json", PR_FIELDS)
     checks = passed_checks(worktree, repo, settings["checks"], pr, head)
-    return {"repo": repo, "pr": pr["number"], "checks": checks, "local_test": local_test}
+    return {"repo": repo, "pr": pr["number"], "checks": checks, "local_test": settings["local_test"]}
 
-def ci_note(result):
-    ci = result.get("ci_evidence")
-    return [f"tests proven by CI on PR {ci['pr']}: {', '.join(ci['checks'])}"] if ci else []
+def evidence_notes(result):
+    ci, reviewed = result.get("ci_evidence"), result.get("reviewed_head")
+    return ([f"tests proven by CI on PR {ci['pr']}: {', '.join(ci['checks'])}"] if ci else []) + (
+        [f"reviewed head (host statement) {reviewed}"] if reviewed else [])
 
 def merge_flow(root, args):
     # One tip SHA for every check and the merge itself, so a branch moved mid-gate cannot slip through.
     tip = flow_head(root, args.flow_id)
-    result, status, worktree = evaluate(root, args, tip)
+    result, status, worktree, recheck = evaluate(root, args, tip)
     result.setdefault("high_risk_paths", [])
     result.setdefault("owner_approval_paths", [])
     if status == 2:
@@ -489,10 +566,16 @@ def merge_flow(root, args):
 
     def blocked(reason):
         return {**result, "decision": "blocked", "reasons": [reason]}, 2
+    def changed():
+        """A blocked answer when what evaluate accepted no longer holds, or None."""
+        problem = recheck()
+        if not problem: return None
+        for key in ("ci_evidence", "reviewed_head"): result.pop(key, None)
+        return blocked(f"changed before the merge: {problem}")
 
     # A remote in either the primary checkout's or the flow worktree's config means the PR path.
     if not flow_remotes(root, worktree):
-        return merge_locally(root, args, result, tip)
+        return merge_locally(root, args, result, tip, changed)
     need_pr = "push the tested tip and open the PR first"
     view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json", PR_FIELDS)
     try:
@@ -539,11 +622,13 @@ def merge_flow(root, args):
             return waiting(f"GitHub auto-merge would not wait for these non-required checks: {', '.join(unrequired)}")
         if unregistered and not required:
             return waiting("CI has not registered checks and none are required")
+        if stop := changed(): return stop
         enabled = run_gh(worktree, "api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}",
                          "-f", f"id={pr.get('id')}", "-f", f"oid={tip}")
         if enabled.returncode:
             return waiting(enabled.stderr.strip() or "could not enable auto-merge")
         return {**result, "merge": "auto"}, 0
+    if stop := changed(): return stop
     merged = run_gh(worktree, "pr", "merge", str(pr.get("number")), "--squash", "--match-head-commit", tip)
     if merged.returncode:
         return blocked(merged.stderr.strip() or "gh pr merge failed")
@@ -565,22 +650,35 @@ def clean_up(root, flow_id, merged_tip=None):
     except Exception as exc:
         return {"kept": str(exc) or type(exc).__name__}
 
-def tested_tip(root, flow_id):
-    """Head of the latest gate test evidence when it was a passing full-suite run, else None."""
-    runs = sorted(evidence_directory(root, flow_id).glob("gate-test-*.json"))
-    try:
-        last = json.loads(runs[-1].read_text()) if runs else {}
-    except (OSError, ValueError):
-        return None
-    passed = last.get("scope") == "full" and last.get("exit_status") == 0 and last.get("passed") is True
-    return last.get("head") if passed else None
+# The two ways gate decide and gate merge word a failed check in decisions.tsv.
+CI_FAILED = re.compile(r"CI is failing: |checks without success on PR \d+: .*\((?:"
+                       + "|".join(sorted(FAILING_CONCLUSIONS | {"ERROR"})) + r")\)")
 
-def merge_locally(root, args, result, tip):
+def failed_before(root, flow_id, head):
+    """Whether af recorded a failed test run, or saw failing CI, at a flow head other than `head`."""
+    directory = evidence_directory(root, flow_id)
+    for path in directory.glob("gate-test-*.json"):
+        run = read_run(path)
+        if run_failed(run) and (run is None or run.get("head") != head): return True
+    log = directory / "decisions.tsv"
+    rows = log.read_text(encoding="utf-8", errors="replace").split("\n") if log.is_file() else []
+    return any(len(row) == 5 and row[1] in ("gate-decide", "gate-merge") and row[4] != head and CI_FAILED.search(row[3])
+               for row in (line.split("\t") for line in rows))
+
+def review_problem(root, args, head):
+    """Why the host has not stated that the reviews cover `head`, or None."""
+    reviewed = args.reviewed_head
+    again = f"review {head[:12]} as its tier requires, then rerun with --reviewed-head {head}"
+    if reviewed is None:
+        return f"tests failed at an earlier head of this flow: {again}" if failed_before(root, args.flow_id, head) else None
+    # Exact, because a name or a short SHA may mean a different commit than the one reviewed.
+    if reviewed == head: return None
+    return f"--reviewed-head {reviewed!r} is not the flow head: {again}"
+
+def merge_locally(root, args, result, tip, changed):
     """No remote, so no PR: squash af/<id> onto the clean primary checkout's base branch, then clean up."""
     def blocked(reason):
         return {**result, "decision": "blocked", "reasons": [reason]}, 2
-    if not tip or tested_tip(root, args.flow_id) != tip:
-        return blocked(f"no passing full-suite test run at the tip {tip[:12]}: run af gate test --suite full")
     try:
         primary = primary_checkout(root)
     except RuntimeError as exc:
@@ -619,6 +717,7 @@ def merge_locally(root, args, result, tip):
     commit = git(primary, "commit-tree", f"{tip}^{{tree}}", "-p", base, "-m", message.strip()).stdout.strip()
     if on_base() != base_ref:
         return blocked(f"base checkout switched away from {name}; switch it back and merge again")
+    if stop := changed(): return stop
     # Compare-and-swap on the ref alone: nothing in the checkout changes unless the base still sits at base_sha.
     moved = git(primary, "update-ref", "-m", f"af gate merge af/{args.flow_id}", base_ref, commit, base, check=False)
     if moved.returncode:
@@ -642,6 +741,11 @@ def merge_locally(root, args, result, tip):
         return {**merged, "checkout": f"failed: {checkout.stderr.strip()}; {recover}"}, 1
     return {**merged, "cleanup": clean_up(root, args.flow_id, merged_tip=tip)}, 0
 
+def log_evaluated(target, kind, outcome, reasons, result):
+    """Log a decision at the head it was made for, which may no longer be the branch's."""
+    if target: target = target[0], result.get("head") or target[1]
+    append_decision(target, kind, outcome, "; ".join(reasons))
+
 def run_gate(args):
     root = repository_root(args.repo)
     if args.gate_action == "commit":
@@ -649,17 +753,16 @@ def run_gate(args):
         return emit(commit_paths(root, args.flow_id, args.paths, args.message))
 
     if args.gate_action == "decide":
-        result, status, _ = evaluate(root, args)
-        log_decision(root, args.flow_id, "gate-decide", result["decision"],
-                     "; ".join([*result["reasons"], *ci_note(result)]))
+        target = decision_target(root, args.flow_id)
+        result, status, *_ = evaluate(root, args)
+        log_evaluated(target, "gate-decide", result["decision"], [*result["reasons"], *evidence_notes(result)], result)
         return emit(result, status)
     if args.gate_action == "merge":
         target = decision_target(root, args.flow_id)  # resolve before merge_flow removes the worktree and branch
         result, status = merge_flow(root, args)
         # The row keeps the decision next to the merge outcome, so an approved ask never reads as a plain merge.
-        append_decision(target, "gate-merge", result.get("merge", result["decision"]),
-                        "; ".join([f"decision {result['decision']}", *result.get("reasons", []),
-                                   *ci_note(result)]))
+        log_evaluated(target, "gate-merge", result.get("merge", result["decision"]),
+                      [f"decision {result['decision']}", *result.get("reasons", []), *evidence_notes(result)], result)
         return emit(result, status)
 
     try:
@@ -668,23 +771,38 @@ def run_gate(args):
         start = flow_head(root, args.flow_id)
         def dirty():
             return bool(git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout)
-        was_dirty = dirty()
-        code, result, run = run_test_suite(worktree, config, args.suite, args.files)
-        if flow_head(root, args.flow_id) != start:
-            # The result belongs to the start head; a branch moved mid-run never inherits a pass.
+        def checkout():
+            return [git(worktree, *query, check=False).stdout.strip()
+                    for query in (("symbolic-ref", "--quiet", "HEAD"), ("rev-parse", "HEAD"))]
+        expected = [f"refs/heads/af/{args.flow_id}", start]
+        was_dirty, moved = dirty(), checkout() != expected
+        begun = new_record(root, args.flow_id)
+        def begin(command):
+            # Until the run ends, its record says it did not pass: a run that dies must not leave an older pass standing.
+            try:
+                write_record(begun, {"command": command, "scope": args.suite, "exit_status": None, "timed_out": False,
+                                     "passed": False, "clean_checkout": False, "head": start})
+            except OSError as exc:
+                raise RuntimeError(f"cannot record the test run, so nothing ran: {exc}") from exc
+        if args.suite == "related" and not args.files:
+            code, result, run = run_related_suite(worktree, config, record["base_sha"], begin)
+        else:
+            code, result, run = run_test_suite(worktree, config, args.suite, args.files, begin)
+        if moved or checkout() != expected or flow_head(root, args.flow_id) != start:
+            # The result belongs to the start head; a branch or checkout moved mid-run never inherits a pass.
             result, code = {**result, "passed": False, "head_moved": True}, code or 2
-        evidence = result
-        if was_dirty or dirty():
+        evidence, clean = result, not (was_dirty or dirty())
+        if not clean:
             # Evidence is recorded against the commit, so files outside it never count as a pass there.
             # af runs suites on the writer's uncommitted work before `gate commit`, so the run keeps its own result.
             evidence = {**result, "passed": False, "dirty": True}
             result = {**result, "dirty": True}
         try:
-            write_test_evidence(root, args.flow_id, evidence, run, start)
+            finish_record(root, args.flow_id, begun, evidence, run, start, clean and not result.get("head_moved", False))
         except OSError as exc:
-            print(f"af: warning: test evidence not written: {exc}", file=sys.stderr)
+            print(f"af: warning: the test result was not recorded, so it does not count: {exc}", file=sys.stderr)
         reason = (f"{args.suite} suite exited {code}" + (" (timed out)" if result["timed_out"] else "")
-                  + (" (flow branch moved during the run)" if result.get("head_moved") else "")
+                  + (" (flow branch or checkout moved during the run)" if result.get("head_moved") else "")
                   + (" (worktree had uncommitted or untracked files)" if result.get("dirty") else ""))
     except (RuntimeError, ValueError) as exc:
         result = {"suite": args.suite, "passed": False, "timed_out": False, "error": str(exc)}
