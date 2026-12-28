@@ -229,6 +229,7 @@ BUSY = "a cloud run or a local writer of this flow is active: wait for it, or st
 
 @contextlib.contextmanager
 def lock(path, message, other=""):
+    """Hold the lock and yield its descriptor. A process that inherits it keeps the lock until it has closed it, too."""
     try:
         descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     except OSError as error:
@@ -239,7 +240,7 @@ def lock(path, message, other=""):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stop("busy", message) from None
-        yield
+        yield descriptor
     finally:
         os.close(descriptor)
 
@@ -494,12 +495,12 @@ def real_job_directory(directory, create=True):
 @contextlib.contextmanager
 def no_cloud_work(directory):
     """Keep cloud runs, handovers and other local writers of the flow out while a local writer works; stop when there
-    is cloud work."""
+    is cloud work. Yield the descriptor of the lock."""
     real_job_directory(directory)
     with lock(directory / "lock", "a cloud run or another local writer of this flow is active: wait for it, or stop it "
-                                  "first"):
+                                  "first") as descriptor:
         if cloud_work_is_live(directory): raise Stop("pending_job", "the flow has unfinished cloud work")
-        yield
+        yield descriptor
 
 
 # --- account ---------------------------------------------------------------------------------
@@ -1071,18 +1072,25 @@ def matches(root, path, found, mode, blob):
     return bool(found) and bool(found[1] & 0o100) == (mode == "100755") and (
         git_text(root, "hash-object", "--stdin", f"--path={path}", stdin=found[0]) == blob)
 
-def record_before(root, changes, committed, source):
-    """Check that every touched path is clean and return what a rollback needs: files and directories. Clean means
-    the index is as committed (tree_entries of HEAD) and the file as in source, the entries of the last checkpoint."""
+def index_entries(root):
+    """Return {path: [(mode, blob, stage)]} of the index."""
     index = {}
     for entry in git(root, "ls-files", "-s", "-z").split(b"\0")[:-1]:
         details, _, name = entry.partition(b"\t")
         index.setdefault(os.fsdecode(name), []).append(tuple(details.decode().split(" ")))
-    def as_committed(path):
-        mode, _, blob = committed.get(path, "  ").split(" ")
-        return [(mode, blob, "0")] if mode else []
+    return index
+
+def as_committed(committed, path):
+    """Return what the index holds for a path that is as in committed, the tree_entries of HEAD."""
+    mode, _, blob = committed.get(path, "  ").split(" ")
+    return [(mode, blob, "0")] if mode else []
+
+def record_before(root, changes, committed, source):
+    """Check that every touched path is clean and return what a rollback needs: files and directories. Clean means
+    the index is as committed (tree_entries of HEAD) and the file as in source, the entries of the last checkpoint."""
+    index = index_entries(root)
     # A file an earlier segment deleted is still in the index; as committed it is not in the way.
-    there = {name for name, staged in index.items() if name in source or staged != as_committed(name)}
+    there = {name for name, staged in index.items() if name in source or staged != as_committed(committed, name)}
     there_parents = {parent for name in there for parent in parents(name)}
     files, folders = {}, {}
     for path, (old_mode, _, old_blob, _) in changes.items():
@@ -1091,7 +1099,7 @@ def record_before(root, changes, committed, source):
         in_the_way = new and (path in there_parents or any(parent in there for parent in parents(path)))
         clean = all(folders[parent] is not False for parent in parents(path))
         if clean: files[path] = read_file(root / path)
-        if (not clean or in_the_way or index.get(path, []) != as_committed(path)
+        if (not clean or in_the_way or index.get(path, []) != as_committed(committed, path)
                 or not matches(root, path, files[path], old_mode, old_blob)):
             raise Stop("worktree_conflict", "a path the result touches is not clean in the worktree; nothing was changed")
     return files, folders
@@ -1147,6 +1155,16 @@ def written_files(root, changes, work):
                 git(root, "cat-file", "--filters", f"--path={path}", new_blob, env=env), new_mode == "100755")
             for path, (_, new_mode, _, new_blob) in changes.items()}
 
+def still_uncommitted(root, committed, paths):
+    """Say whether HEAD's tree and the index hold the paths as before the apply. If not, or if they cannot be read,
+    what the patch wrote may be part of somebody else's commit by now."""
+    try:
+        index, now = index_entries(root), tree_entries(root, "HEAD")
+    except Exception:
+        return False
+    return all(now.get(path) == committed.get(path) and index.get(path, []) == as_committed(committed, path)
+               for path in paths)
+
 def restore(root, files, folders, written, finished):
     """Put back every touched path that holds what the patch wrote, or that git removed. Anything else was made by
     somebody else and stays. Return whether the worktree is verified to be as before."""
@@ -1192,7 +1210,8 @@ def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
         changes = planned_changes(root, tree, patch_path, Path(work))
         check_scope(changes, entries, job.record.get("excluded", []))
         source_entries = tree_entries(root, source)
-        files, folders = record_before(root, changes, tree_entries(root, head), source_entries)
+        committed = tree_entries(root, head)
+        files, folders = record_before(root, changes, committed, source_entries)
         try:
             written = written_files(root, changes, Path(work))
             patch = checked_patch(root, tree, Path(work))
@@ -1231,13 +1250,17 @@ def verify_and_apply(root, flow_id, job, plan, entries, patch_path):
             pass
         problem = moved() or (None if done else Stop(
             "apply_failed", "the apply failed and was rolled back; the same command later tries again"))
-        if problem and not restore(root, files, folders, written, finished):
+        if not problem:
+            job.save(state="applied")
+            problem = moved()  # the save takes time, too
+            if problem: job.save(state="applying")  # a crash during the rollback must not look finished
+        if problem and not (still_uncommitted(root, committed, files)
+                            and restore(root, files, folders, written, finished)):
             raise Stop("apply_failed", f"the apply failed and so did the rollback: inspect {root}, then move "
                                        f"{job.path} away")
     if problem:
         job.save(state="submitted")
         raise problem
-    job.save(state="applied")
     return sorted(changes)
 
 

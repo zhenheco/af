@@ -11,6 +11,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ WRITER_ROLE = ("ROLE: You are the WRITER, started non-interactively for this wor
 REVIEWER_ROLE = ("ROLE: You are the REVIEWER, started non-interactively for this worktree. Review the requested "
                  "changes only; do not edit files; do not commit; do not push; do not ask the user.")
 CLOUD_WRITER = Path(__file__).with_name("cloud_writer.py")
+HOLDER = Path(__file__).with_name("holder.py")
 CLOUD_GRACE_SECONDS = 300  # cloud_writer.py owns the deadline; killing it earlier could interrupt an apply
 BUILTIN_QUOTA_PATTERNS = ("usage limit", "quota will reset", "rate limit exceeded",
                           "429 too many requests", "insufficient_quota", "quota exceeded")
@@ -77,8 +79,28 @@ def resolve_api_key(candidate, worktree, environment, paths):
     Path(paths["stderr"]).write_text(text)
     return None, (1, text, False)
 
+def start_below_holder(command, lock, env, **options):
+    """Start the command below holder.py, which keeps the lock when dispatch is killed. Raise what Popen would."""
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            process = subprocess.Popen([sys.executable, "-I", str(HOLDER), str(theirs.fileno()), *command], env=env,
+                                       pass_fds=(lock, theirs.fileno()), **options)
+        # Python changes the environment it starts with (LC_CTYPE), and arguments, visible in ps, may not hold a key.
+        exact = {os.fsencode(name).decode("latin-1"): os.fsencode(value).decode("latin-1")
+                 for name, value in (os.environ if env is None else env).items()}
+        failure = b""
+        with contextlib.suppress(OSError):  # the holder died: its exit status counts
+            ours.sendall(json.dumps(exact).encode())
+            ours.shutdown(socket.SHUT_WR)
+            failure = ours.makefile("rb").read()
+    if failure:
+        process.communicate()
+        raise OSError(*json.loads(failure))
+    return process
+
 def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_files=(), exclude_files=(),
-           cloud_options=()):
+           cloud_options=(), lock=None):
     environment = gemini_home = None
     if candidate["via"] in ("pi", "claude") and "env_allow" in candidate:
         allowed_environment = {
@@ -141,9 +163,10 @@ def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_file
 
     try:
         with Path(paths["stdout"]).open("w") as stdout, Path(paths["stderr"]).open("w") as stderr:
-            process = subprocess.Popen(command, cwd=worktree, stdin=subprocess.PIPE, text=True,
-                                       stdout=stdout, stderr=stderr, start_new_session=True,
-                                       env=environment)
+            options = {"cwd": worktree, "stdin": subprocess.PIPE, "text": True, "stdout": stdout, "stderr": stderr,
+                       "start_new_session": True, "env": environment}
+            process = (subprocess.Popen(command, **options) if lock is None
+                       else start_below_holder(command, lock, **options))
             timed_out = False
             try:
                 process.communicate(input=prompt, timeout=timeout)
@@ -266,9 +289,9 @@ def refund_dispatch(worktree, flow_id):
 
 def refuse_beside_cloud_work(worktree, flow_id, held):
     """A local writer must not edit files that another writer or a cloud result may still change. Keep both out until
-    held ends."""
+    held ends, and return the descriptor of the lock."""
     try:
-        held.enter_context(no_cloud_work(common_dir(worktree) / ".af" / "cloud" / flow_id))
+        return held.enter_context(no_cloud_work(common_dir(worktree) / ".af" / "cloud" / flow_id))
     except OSError as error:  # a lock that cannot be opened counts as held
         raise RuntimeError("af cannot tell whether a cloud run or another writer of this flow is active: "
                            f"{error}") from None
@@ -313,12 +336,13 @@ def run_dispatch(args):
 
     if "quota_ceiling_percent" in config:
         cloud_options[:0] = ["--quota-ceiling", str(config["quota_ceiling_percent"])]
+    lock = None
     with contextlib.ExitStack() as held:
         if args.role != "writer_cloud" and args.role not in REVIEW_ROLES:
-            refuse_beside_cloud_work(worktree, args.flow_id, held)
-        return run_candidates(args, worktree, config, cloud_options)
+            lock = refuse_beside_cloud_work(worktree, args.flow_id, held)
+        return run_candidates(args, worktree, config, cloud_options, lock)
 
-def run_candidates(args, worktree, config, cloud_options):
+def run_candidates(args, worktree, config, cloud_options, lock):
     selection = choose(args.role, config, args.writer_company)
     if selection.get("quota_ceiling_reached"):
         return emit({"status": "waiting_for_quota", "role": args.role,
@@ -352,7 +376,7 @@ def run_candidates(args, worktree, config, cloud_options):
         cloud = candidate["via"] == "claude-cloud"
         exit_status, stderr, timed_out = invoke(candidate, worktree, prompt, timeout, paths,
                                                 args.flow_id, args.allow_files or (), args.exclude_files or (),
-                                                cloud_options)
+                                                cloud_options, lock)
         current, after = head_and_status(worktree)
         # cloud_writer.py never commits: a commit made while it waited is somebody else's.
         new_commits = [] if cloud else normalize_worker_commits(worktree, start, current)

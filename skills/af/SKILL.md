@@ -88,7 +88,7 @@ For a large task add `--segments "$S/segments.json"`, a JSON list of `{"title", 
 
 Before every submission af checks the cloud login in magpie's quota list, and again after the scans. An account missing from that list, or whose quota magpie last read more than 5 minutes ago, is never used. `quota_unavailable`: nothing was sent for the current segment or task; report `cloud.message`. Hand over as below, or run the identical command again after the quota has reset, magpie has read it again or the owner has fixed the list.
 
-While a cloud run or another local writer of the flow is active, a local writer dispatch exits 2: wait for it, or stop it first. While the flow's cloud work is unfinished, it exits 2 and names the handover command. af does not switch by itself. When a `writer_cloud` run stops with `quota_exhausted` or `quota_unavailable`, you may hand over without asking the owner and let the local writer finish. Handover voids this flow's cloud work for good, and cloud changes that were not fetched are lost:
+While a cloud run or another local writer of the flow is active, a local writer dispatch exits 2: wait for it, or stop it first. Stop a local writer by its process group: killing only `af dispatch` leaves the writer running and the flow locked. While the flow's cloud work is unfinished, it exits 2 and names the handover command. af does not switch by itself. When a `writer_cloud` run stops with `quota_exhausted` or `quota_unavailable`, you may hand over without asking the owner and let the local writer finish. Handover voids this flow's cloud work for good, and cloud changes that were not fetched are lost:
 
 ```sh
 python3 lib/cloud_writer.py handover --worktree "$W" --flow-id <id> > "$S/handover.json"

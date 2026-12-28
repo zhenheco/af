@@ -1194,6 +1194,56 @@ class CloudWriterTests(CloudFixture):
                 git(self.worktree, "checkout", "-q", "-B", f"af/{FLOW}", head)
                 self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
 
+    def before_applied(self, statement):
+        """Return a runner that executes a statement after the last check, right before `applied` is saved."""
+        return self.patched("save, real = cloud_writer.Job.save, cloud_writer.git\n"
+                            "def saved(job, **changes):\n"
+                            f"    root = {str(self.worktree)!r}\n"
+                            f"    if changes['state'] == 'applied': {statement}\n"
+                            "    save(job, **changes)\n"
+                            "cloud_writer.Job.save = saved")
+
+    SWITCH = "real(root, 'checkout', '-q', '-B', 'elsewhere')"
+
+    def test_head_moved_right_before_applied_is_saved_is_rolled_back(self):
+        self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.txt")
+        for name, statement in (("commit", self.PERSON_COMMITS), ("branch", self.SWITCH)):
+            with self.subTest(name=name):
+                self.fresh_job()
+                head, before = git(self.worktree, "rev-parse", "HEAD"), self.files()
+                result = self.run_cloud(runner=self.before_applied(statement))
+                self.assertEqual((result["status"], self.state()), ("head_moved", "submitted"), result)
+                self.assertEqual(self.files(), before)
+                git(self.worktree, "checkout", "-q", "-B", f"af/{FLOW}", head)
+                self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", 1))
+
+    def test_a_run_killed_while_it_rolls_back_an_applied_job_does_not_look_finished(self):
+        runner = self.before_applied(f"{self.PERSON_COMMITS}; cloud_writer.restore = lambda *args: os._exit(9)")
+        killed = subprocess.run(self.command(runner=runner), env=self.env, input=b"do it", capture_output=True,
+                                timeout=120)
+        self.assertEqual((killed.returncode, self.state()), (9, "applying"), killed.stderr)
+
+    def test_the_rollback_leaves_what_somebody_wrote_staged_or_committed_right_before_applied(self):
+        self.mode(work="echo two >> src/a.txt; rm src/old.txt; mkdir -p src/deep; echo x > src/deep/new.txt")
+        stage = "real(root, 'add', '-A')"
+        for name, statement, text in (
+                ("written", f"{self.PERSON_COMMITS}; open(root + '/src/a.txt', 'w').write('mine')", "mine"),
+                ("staged", f"{self.PERSON_COMMITS}; {stage}", "one\ntwo\n"),
+                ("committed", f"{stage}; {self.PERSON_COMMITS}", "one\ntwo\n")):
+            with self.subTest(name=name):
+                self.fresh_job()
+                head = git(self.worktree, "rev-parse", "HEAD")
+                result = self.run_cloud(runner=self.before_applied(statement))
+                self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+                self.assertIn("so did the rollback: inspect", result["message"])
+                self.assertEqual((self.worktree / "src/a.txt").read_text(), text)
+                if name != "written":
+                    self.assertEqual((self.worktree / "src/deep/new.txt").read_text(), "x\n")
+                    self.assertFalse((self.worktree / "src/old.txt").exists())
+                if name == "committed": self.assertEqual(git(self.worktree, "status", "--porcelain"), "")
+                self.assertEqual(git(self.worktree, "log", "-1", "--format=%s"), "person")
+                git(self.worktree, "checkout", "-q", "-f", "-B", f"af/{FLOW}", head)
+
     def test_head_moved_before_the_apply_does_not_touch_what_somebody_changed(self):
         result = self.run_cloud(runner=self.after_applying(
             f"{self.PERSON_COMMITS}; open(root + '/src/a.txt', 'w').write('mine')"))
@@ -1208,7 +1258,7 @@ class CloudWriterTests(CloudFixture):
         self.assertEqual((self.worktree / "src/a.txt").read_text(), "mine")
 
     def test_a_check_of_head_that_breaks_around_the_apply_leaves_the_job_submitted(self):
-        for call in (3, 4):  # after the save, after the apply
+        for call in (3, 4, 5):  # after the save, after the apply, after `applied`
             with self.subTest(call=call):
                 self.fresh_job()
                 before = self.files()
@@ -1330,7 +1380,7 @@ class CloudWriterTests(CloudFixture):
                       "        value = real(*args, **kwargs)\n"
                       "        if name == 'git' and args[1] == 'apply' and len(args) == 3:\n"
                       "            applied.write_text((Path(args[0]) / 'src/a.txt').read_text())\n"
-                      f"            if name in {names!r}: raise RuntimeError({SECRET!r})\n"
+                      f"            if {names!r}[0] in ('git', 'apply'): raise RuntimeError({SECRET!r})\n"
                       "        return value\n"
                       "    return call\n"
                       "for name in ('git', 'matches', 'directory_mode'):\n"
@@ -1339,7 +1389,7 @@ class CloudWriterTests(CloudFixture):
 
     def test_an_unexpected_exception_while_applying_is_rolled_back(self):
         applied = self.fake / "really-applied"
-        for name in ("git", "matches"):
+        for name in ("apply", "matches"):  # "apply": only this git call raises
             with self.subTest(raises=name):
                 self.job.unlink(missing_ok=True)
                 (self.fake / "calls.jsonl").unlink(missing_ok=True)
@@ -1360,11 +1410,17 @@ class CloudWriterTests(CloudFixture):
                 self.assertEqual(len(self.calls()), 1)
 
     def test_an_unexpected_exception_in_the_rollback_asks_for_an_inspection(self):
-        result = self.run_cloud(runner=self.broken_after_apply("matches", "directory_mode"))
-        self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
-        self.assertIn("so did the rollback: inspect", result["message"])
-        self.assertEqual(self.run_cloud()["status"], "apply_failed")
-        self.assertEqual(len(self.calls()), 1)
+        # Without git nobody can tell whether the applied files belong to somebody's commit by now: they stay.
+        for names in (("matches", "directory_mode"), ("git",)):
+            with self.subTest(raises=names):
+                self.fresh_job()
+                (self.fake / "really-applied").unlink(missing_ok=True)
+                result = self.run_cloud(runner=self.broken_after_apply(*names))
+                self.assertEqual((result["status"], self.state()), ("apply_failed", "applying"), result)
+                self.assertIn("so did the rollback: inspect", result["message"])
+                self.assertEqual((self.worktree / "src/a.txt").read_text(), "one\ntwo\n")
+                self.assertEqual(self.run_cloud()["status"], "apply_failed")
+                self.assertEqual(len(self.calls()), 1)
 
     def test_user_git_configuration_does_not_change_the_apply(self):
         (self.home / ".gitconfig").write_text("[apply]\n\twhitespace = fix\n[core]\n\tautocrlf = true\n")
@@ -2365,6 +2421,102 @@ class OneWriterTests(CloudFixture):
         writer.communicate(timeout=60)
         self.assertEqual((writer.returncode, self.handover()["status"]), (124, "invalid_request"))
 
+    def running(self, process_id):
+        """Say whether a process still runs; a dead one that nobody has reaped yet does not."""
+        shown = subprocess.run(["ps", "-o", "stat=", "-p", str(process_id)], capture_output=True, text=True).stdout
+        return bool(shown.strip()) and not shown.startswith("Z")
+
+    def killed_dispatch(self, pi):
+        """Start pi as the writer, kill its dispatch with SIGKILL, check that the flow stays locked while pi runs and
+        gets free once it has ended."""
+        self.start_flow(pi.replace("LOCK", repr(str(self.job.with_name("lock")))))
+        killed = self.start(self.dispatch_command())
+        writers = []
+        try:
+            self.wait_for((self.fake / "started").exists, killed)
+            writers = [int(path.name.partition("-")[2]) for path in self.fake.glob("started-*")]
+            killed.kill()
+            killed.communicate(timeout=60)
+            self.assertEqual((killed.returncode, [*map(self.running, writers)]), (-signal.SIGKILL, [True]))
+            second = self.start(self.dispatch_command())
+            self.wait_for(lambda: second.poll() is not None or len(list(self.fake.glob("ran-*"))) > 1)
+            self.assertEqual((second.poll(), len(list(self.fake.glob("ran-*"))), self.dispatches()), (2, 1, 1))
+            self.assertEqual([self.run_cloud()["status"], self.handover()["status"]], ["busy", "busy"])
+            self.assertTrue(self.running(writers[0]))
+            (self.fake / "go").write_text("0")
+            self.wait_for(lambda: not self.running(writers[0]))
+            self.wait_for(lambda: self.handover()["status"] != "busy", seconds=20)
+            self.assertFalse((self.fake / "leaked").exists())
+        finally:
+            (self.fake / "go").write_text("0")
+            for writer in writers: self.wait_for(lambda: not self.running(writer))
+
+    def test_a_killed_dispatch_keeps_the_lock_until_its_writer_has_ended(self):
+        self.killed_dispatch(WAITING_PI)
+        accepted = self.dispatch()
+        self.assertEqual((accepted.returncode, len(list(self.fake.glob("ran-*"))), self.dispatches()), (0, 2, 2),
+                         accepted.stderr)
+
+    def test_a_process_the_writer_leaves_behind_does_not_keep_the_lock(self):
+        child = self.fake / "child"
+        try:
+            self.killed_dispatch(WAITING_PI.replace("lock = os.stat", (
+                "import subprocess\n"
+                "child = subprocess.Popen(['/bin/sleep', '300'], close_fds=False, start_new_session=True)\n"
+                "(fake / 'child').write_text(str(child.pid))\nlock = os.stat")))
+            self.assertTrue(self.running(int(child.read_text())))
+        finally:
+            if child.exists(): os.kill(int(child.read_text()), signal.SIGKILL)
+
+    def test_a_local_writer_ends_as_it_would_without_the_lock(self):
+        ways = {"sys.exit(0)": 0, "sys.exit(7)": 7, **{f"os.kill(os.getpid(), {int(number)})": -number for number in (
+            signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL, signal.SIGUSR1)}}
+        way = self.base / "way"
+        self.start_flow("import os, signal, sys\nsignal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                        f"exec(open({str(way)!r}).read())\n")
+        for code, status in ways.items():  # none of them reads the prompt, which does not fit into a pipe
+            with self.subTest(code=code):
+                way.write_text(code)
+                result = self.dispatch(prompt="x" * 300_000)
+                self.assertEqual([entry["exit_status"] for entry in json.loads(result.stdout)["attempts"]], [status])
+                self.assertEqual(self.handover()["status"], "invalid_request")  # not busy
+        (self.bin / "pi").write_text("#!/no/such/interpreter\n")
+        result = self.dispatch()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertRegex(result.stderr, r"^af: \[Errno 2\] No such file or directory: '.*pi'\n$")
+
+    def test_a_local_writer_starts_with_the_environment_and_signals_of_a_reviewer(self):
+        self.start_flow("")  # a reviewer is started without the lock
+        show = ("import signal as s; print([s.getsignal(number) for number in (1, 2, 13, 15)], "
+                "s.pthread_sigmask(s.SIG_BLOCK, ()))")
+        (self.bin / "pi").write_text(f"#!/bin/sh\n/usr/bin/env | /usr/bin/sort\n/bin/ls /dev/fd\npwd\n/bin/cat\n"
+                                     f"exec '{sys.executable}' -c '{show}'\n")
+        for name in ("LANG", "LC_ALL", "LC_CTYPE"): self.env.pop(name, None)
+        self.env["ODD"] = os.fsdecode(b"\xff\n=")
+        for ignored in ("USR1", "HUP INT TERM"):
+            with self.subTest(ignored=ignored):
+                shown = []
+                for role in (("writer",), ("small_review", "--writer-company", "Other")):
+                    command = self.dispatch_command(*role)
+                    result = subprocess.run(["/bin/sh", "-c", f'trap "" {ignored}; exec "$@"', "sh", *command],
+                                            env=self.env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    log = Path(json.loads(result.stdout)["attempts"][0]["log_paths"]["stdout"]).read_bytes()
+                    self.assertIn(b"shared", log)
+                    shown.append([line for line in log.splitlines() if b"ROLE" not in line and b"shared" not in line])
+                self.assertEqual(shown[0], shown[1])
+
+    def test_a_local_writer_that_timed_out_keeps_its_grace_time(self):
+        self.start_flow("import os, signal, sys, time\nfrom pathlib import Path\n"
+                        "fake = Path(os.environ['HOME'], 'fake')\n"
+                        "def stop(*_):\n    time.sleep(0.05)\n    (fake / 'graceful').touch()\n    sys.exit(0)\n"
+                        "signal.signal(signal.SIGTERM, stop)\n(fake / 'pid').write_text(str(os.getpid()))\n"
+                        "time.sleep(60)\n", worker_timeout_minutes=0.05)
+        result = self.dispatch()
+        self.assertEqual((result.returncode, (self.fake / "graceful").exists()), (124, True), result.stderr)
+        self.assertFalse(self.running(int((self.fake / "pid").read_text())))
+        self.assertEqual(self.handover()["status"], "invalid_request")  # not busy
+
     def test_a_local_writer_is_refused_until_a_cloud_run_has_ended(self):
         self.start_flow("from pathlib import Path\nimport os\nPath(os.environ['HOME'], 'fake/pi-ran').touch()\n")
         waiting, go, ran = (self.fake / name for name in ("waiting", "go", "pi-ran"))
@@ -2456,6 +2608,13 @@ class SegmentTests(CloudFixture):
             self.assertNotIn(outside, prompt)
         again = self.run_plan(exclude=("other.txt",))
         self.assertEqual((again["status"], len(self.calls())), ("already_applied", 2))
+        self.assert_result()
+
+    def test_a_segment_whose_head_moved_right_before_applied_is_not_done(self):
+        result = self.run_plan(runner=CloudWriterTests.before_applied(self, CloudWriterTests.PERSON_COMMITS))
+        self.assertEqual((result["status"], self.state(), self.done()), ("head_moved", "submitted", []), result)
+        git(self.worktree, "checkout", "-q", "-B", f"af/{FLOW}", self.head)
+        self.assertEqual((self.run_plan()["status"], len(self.calls())), ("applied", 2))
         self.assert_result()
 
     def sessions(self):
