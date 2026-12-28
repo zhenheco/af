@@ -339,6 +339,10 @@ def run_dispatch(args):
     lock = None
     with contextlib.ExitStack() as held:
         if args.role != "writer_cloud" and args.role not in REVIEW_ROLES:
+            # Started with 0, 1 or 2 closed, the lock would get that number and Popen would put a stream of the writer
+            # over it: fill the free ones first.
+            while (number := os.open(os.devnull, os.O_RDWR)) < 3: pass
+            os.close(number)
             lock = refuse_beside_cloud_work(worktree, args.flow_id, held)
         return run_candidates(args, worktree, config, cloud_options, lock)
 

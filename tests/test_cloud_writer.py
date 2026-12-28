@@ -2426,12 +2426,12 @@ class OneWriterTests(CloudFixture):
         shown = subprocess.run(["ps", "-o", "stat=", "-p", str(process_id)], capture_output=True, text=True).stdout
         return bool(shown.strip()) and not shown.startswith("Z")
 
-    def killed_dispatch(self, pi):
+    def killed_dispatch(self, pi, closed=""):
         """Start pi as the writer, kill its dispatch with SIGKILL, check that the flow stays locked while pi runs and
-        gets free once it has ended."""
+        gets free once it has ended. The shell redirections in closed close descriptors of that dispatch."""
         self.start_flow(pi.replace("LOCK", repr(str(self.job.with_name("lock")))))
-        killed = self.start(self.dispatch_command())
-        writers = []
+        killed = self.start(["/bin/sh", "-c", f'exec "$@" {closed}', "sh", *self.dispatch_command()])
+        started = [killed]
         try:
             self.wait_for((self.fake / "started").exists, killed)
             writers = [int(path.name.partition("-")[2]) for path in self.fake.glob("started-*")]
@@ -2439,6 +2439,7 @@ class OneWriterTests(CloudFixture):
             killed.communicate(timeout=60)
             self.assertEqual((killed.returncode, [*map(self.running, writers)]), (-signal.SIGKILL, [True]))
             second = self.start(self.dispatch_command())
+            started.append(second)
             self.wait_for(lambda: second.poll() is not None or len(list(self.fake.glob("ran-*"))) > 1)
             self.assertEqual((second.poll(), len(list(self.fake.glob("ran-*"))), self.dispatches()), (2, 1, 1))
             self.assertEqual([self.run_cloud()["status"], self.handover()["status"]], ["busy", "busy"])
@@ -2449,7 +2450,9 @@ class OneWriterTests(CloudFixture):
             self.assertFalse((self.fake / "leaked").exists())
         finally:
             (self.fake / "go").write_text("0")
-            for writer in writers: self.wait_for(lambda: not self.running(writer))
+            for process in started: self.release(process)  # from here on no further writer starts
+            for path in self.fake.glob("ran-*"):
+                self.wait_for(lambda: not self.running(path.name.partition("-")[2]))
 
     def test_a_killed_dispatch_keeps_the_lock_until_its_writer_has_ended(self):
         self.killed_dispatch(WAITING_PI)
@@ -2457,16 +2460,31 @@ class OneWriterTests(CloudFixture):
         self.assertEqual((accepted.returncode, len(list(self.fake.glob("ran-*"))), self.dispatches()), (0, 2, 2),
                          accepted.stderr)
 
+    def test_a_dispatch_started_without_stdin_keeps_the_lock_when_killed(self):
+        self.killed_dispatch(WAITING_PI, "0<&-")
+
+    def test_a_dispatch_started_without_stdout_keeps_the_lock_when_killed(self):
+        self.killed_dispatch(WAITING_PI, "1>&-")
+
+    def test_a_dispatch_started_without_stderr_keeps_the_lock_when_killed(self):
+        self.killed_dispatch(WAITING_PI, "2>&-")
+
+    def test_a_dispatch_started_without_any_standard_descriptor_keeps_the_lock_when_killed(self):
+        self.killed_dispatch(WAITING_PI, "0<&- 1>&- 2>&-")
+
     def test_a_process_the_writer_leaves_behind_does_not_keep_the_lock(self):
-        child = self.fake / "child"
+        def children():  # one of each writer: when this test fails, a second one may have run
+            return [int(path.name.partition("-")[2]) for path in self.fake.glob("child-*")]
         try:
             self.killed_dispatch(WAITING_PI.replace("lock = os.stat", (
                 "import subprocess\n"
                 "child = subprocess.Popen(['/bin/sleep', '300'], close_fds=False, start_new_session=True)\n"
-                "(fake / 'child').write_text(str(child.pid))\nlock = os.stat")))
-            self.assertTrue(self.running(int(child.read_text())))
+                "(fake / f'child-{child.pid}').touch()\nlock = os.stat")))
+            self.assertEqual([*map(self.running, children())], [True])
         finally:
-            if child.exists(): os.kill(int(child.read_text()), signal.SIGKILL)
+            for child in children():
+                os.kill(child, signal.SIGKILL)
+                self.wait_for(lambda: not self.running(child))
 
     def test_a_local_writer_ends_as_it_would_without_the_lock(self):
         ways = {"sys.exit(0)": 0, "sys.exit(7)": 7, **{f"os.kill(os.getpid(), {int(number)})": -number for number in (
