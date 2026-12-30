@@ -1,13 +1,16 @@
 """Archive and delete old completed or stopped flows, their logs, and their evidence."""
 
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 
 from config import load_config
-from state import edit_flow, flow_records_directory, now
+from state import edit_flow, flow_records_directory, now, read_record
 from worktree import (common_dir, flow_path, git, git_bytes, git_output, local_squash_proven, merged_branch_pull_request, merged_pull_request,
                       primary_checkout, remove_flow, reused_from, validate_flow_id)
 
@@ -204,6 +207,56 @@ def cleanup_worktrees(repo):
         removed.append(path.stem)
     return {"removed": removed, "skipped": skipped, "closed": closed}
 
+def remove_cloud_lock(repo, flow_id):
+    """Remove the flow's cloud folder when it holds nothing but the empty, unheld lock of a local writer dispatch.
+
+    Return None when removed, else the reason it was kept ('' = nothing worth reporting)."""
+    opened = []
+    def open_at(path, flags, parent=None):
+        opened.append(os.open(path, flags | os.O_CLOEXEC, dir_fd=parent))
+        return opened[-1]
+    try:
+        parent = open_at(common_dir(repo), os.O_RDONLY | os.O_DIRECTORY)
+        # Every step goes through the directory opened before it, so a symlink is never followed.
+        for name in (".af", "cloud", flow_id):
+            cloud, parent = parent, open_at(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, parent)
+        if os.listdir(parent) != ["lock"]: return ""
+        found = os.stat("lock", dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(found.st_mode) or found.st_size: return "the cloud lock is not an empty regular file"
+        lock = open_at("lock", os.O_RDWR | os.O_NOFOLLOW, parent)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "the cloud lock is held by another process"
+        if (os.listdir(parent) != ["lock"]
+                or not os.path.samestat(os.fstat(lock), os.stat("lock", dir_fd=parent, follow_symlinks=False))):
+            return "the cloud folder changed during cleanup"
+        os.unlink("lock", dir_fd=parent)
+        os.rmdir(flow_id, dir_fd=cloud)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"cannot remove the cloud lock folder: {exc}"
+    finally:
+        for descriptor in reversed(opened): os.close(descriptor)
+    return None
+
+def cleanup_cloud_locks(repo):
+    removed, skipped = [], []
+    for path in sorted(flow_records_directory(repo).glob("*.json")):
+        try:
+            validate_flow_id(path.stem)
+            record = read_record(path)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if record.get("status") != "complete": continue
+        reason = remove_cloud_lock(repo, path.stem)
+        if reason is None:
+            removed.append(path.stem)
+        elif reason:
+            skipped.append({"flow_id": path.stem, "reason": reason})
+    return {"removed": removed, "skipped": skipped}
+
 def add_cleanup_parser(commands):
     parser = commands.add_parser("cleanup", help="archive and expire completed flows")
     parser.add_argument("--repo", required=True)
@@ -217,9 +270,13 @@ def run_cleanup(args):
         # Work from the primary checkout: --repo may be a flow worktree that this run removes.
         args.repo = str(primary_checkout(args.repo))
     worktrees = cleanup_worktrees(args.repo) if args.worktrees else None
+    # Before cleanup_records: it may archive or delete the record that proves the flow closed.
+    cloud_locks = cleanup_cloud_locks(args.repo)
     # Keep records of skipped flows so a later run can retry their removal.
     kept = [item["flow_id"] for item in worktrees["skipped"]] if worktrees else ()
     result = cleanup_records(args.repo, config, kept)
     if worktrees is not None:
         result["worktrees"] = worktrees
+    if cloud_locks["removed"] or cloud_locks["skipped"]:
+        result["cloud_locks"] = cloud_locks
     print(json.dumps(result, ensure_ascii=False))
