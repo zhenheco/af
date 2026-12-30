@@ -207,6 +207,8 @@ def cleanup_worktrees(repo):
         removed.append(path.stem)
     return {"removed": removed, "skipped": skipped, "closed": closed}
 
+CLOUD_LOCK_HELD = "the cloud lock is held by another process"
+
 def remove_cloud_lock(repo, flow_id):
     """Remove the flow's cloud folder when it holds nothing but the empty, unheld lock of a local writer dispatch.
 
@@ -227,9 +229,10 @@ def remove_cloud_lock(repo, flow_id):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return "the cloud lock is held by another process"
-        if (os.listdir(parent) != ["lock"]
-                or not os.path.samestat(os.fstat(lock), os.stat("lock", dir_fd=parent, follow_symlinks=False))):
+            return CLOUD_LOCK_HELD
+        locked = os.fstat(lock)
+        if (locked.st_size or os.listdir(parent) != ["lock"]
+                or not os.path.samestat(locked, os.stat("lock", dir_fd=parent, follow_symlinks=False))):
             return "the cloud folder changed during cleanup"
         os.unlink("lock", dir_fd=parent)
         os.rmdir(flow_id, dir_fd=cloud)
@@ -273,7 +276,9 @@ def run_cleanup(args):
     # Before cleanup_records: it may archive or delete the record that proves the flow closed.
     cloud_locks = cleanup_cloud_locks(args.repo)
     # Keep records of skipped flows so a later run can retry their removal.
-    kept = [item["flow_id"] for item in worktrees["skipped"]] if worktrees else ()
+    kept = {item["flow_id"] for item in cloud_locks["skipped"] if item["reason"] == CLOUD_LOCK_HELD}
+    if worktrees:
+        kept.update(item["flow_id"] for item in worktrees["skipped"])
     result = cleanup_records(args.repo, config, kept)
     if worktrees is not None:
         result["worktrees"] = worktrees

@@ -240,6 +240,12 @@ def lock(path, message, other=""):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stop("busy", message) from None
+        # Cleanup may have unlinked the file between open and flock.
+        try:
+            if not os.path.samestat(os.fstat(descriptor), os.stat(path, follow_symlinks=False)):
+                raise Stop("busy", message)
+        except OSError:
+            raise Stop("busy", message) from None
         yield descriptor
     finally:
         os.close(descriptor)

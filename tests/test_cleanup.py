@@ -1,3 +1,4 @@
+import fcntl
 import json
 import hashlib
 import os
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import cleanup as cleanup_module
+import cloud_writer
 from state import edit_flow
 from worktree import flow_path
 
@@ -630,12 +632,15 @@ class CleanupCommandTests(unittest.TestCase):
         (folder / "lock").touch()
         return folder
 
+    def cleanup_report(self):
+        result = self.run_af("cleanup", "--repo", self.repo, "--config", self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
     def cleanup_cloud_locks(self):
         """Run cleanup next to a removable control flow, so that "nothing removed" cannot pass without the feature."""
         control = self.cloud_lock("control")
-        result = self.run_af("cleanup", "--repo", str(self.repo), "--config", str(self.config))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        report = json.loads(result.stdout).get("cloud_locks", {})
+        report = self.cleanup_report().get("cloud_locks", {})
         self.assertEqual(report.get("removed"), ["control"])
         self.assertFalse(control.exists())
         return report["skipped"]
@@ -679,6 +684,52 @@ class CleanupCommandTests(unittest.TestCase):
         self.assertEqual(self.cleanup_cloud_locks(), [])
         for folder in folders: self.assertTrue((folder / "lock").is_file())
 
+    def check_writer_after_cleanup(self, recreate):
+        folder = self.cloud_lock("stale-lock")
+        path = folder / "lock"
+        flock = fcntl.flock
+        stale_locked = False
+
+        def cleanup_before_flock(fd, flags):
+            nonlocal stale_locked
+            self.assertTrue(os.path.samestat(os.fstat(fd), path.stat()))
+            # Wait for the cleanup subprocess to finish while the writer's fd is still open.
+            self.assertEqual(self.cleanup_report()["cloud_locks"]["removed"], ["stale-lock"])
+            self.assertFalse(folder.exists())
+            if recreate:
+                folder.mkdir()
+                replacement = path.open("w")
+                self.addCleanup(replacement.close)
+                flock(replacement, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(fd, flags)
+            stale_locked = True
+
+        with mock.patch.object(fcntl, "flock", cleanup_before_flock), self.assertRaises(cloud_writer.Stop) as stop:
+            with cloud_writer.lock(path, cloud_writer.BUSY):
+                self.fail("writer entered with the unlinked lock")
+        self.assertTrue(stale_locked)
+        self.assertEqual(stop.exception.status, "busy")
+
+    def test_writer_refuses_a_cloud_lock_removed_before_flock(self):
+        self.check_writer_after_cleanup(recreate=False)
+
+    def test_writer_refuses_a_cloud_lock_recreated_before_flock(self):
+        self.check_writer_after_cleanup(recreate=True)
+
+    def test_cleanup_keeps_a_cloud_lock_filled_before_flock(self):
+        path = self.cloud_lock("filled-lock") / "lock"
+        flock = fcntl.flock
+
+        def fill_before_flock(fd, flags):
+            path.write_bytes(b"keep")
+            flock(fd, flags)
+
+        with mock.patch.object(fcntl, "flock", fill_before_flock):
+            report = cleanup_module.cleanup_cloud_locks(self.repo)
+        self.assertEqual(report["removed"], [])
+        self.assertEqual([item["flow_id"] for item in report["skipped"]], ["filled-lock"])
+        self.assertEqual(path.read_bytes(), b"keep")
+
     def test_cleanup_keeps_a_cloud_lock_held_by_another_process(self):
         folder = self.cloud_lock("held-lock")
         holder = subprocess.Popen(
@@ -692,6 +743,30 @@ class CleanupCommandTests(unittest.TestCase):
             holder.communicate()
         self.assertEqual([item["flow_id"] for item in skipped], ["held-lock"])
         self.assertTrue((folder / "lock").is_file())
+
+    def test_cleanup_retries_held_cloud_locks_before_archiving_or_deleting_records(self):
+        archive = self.cloud_lock("archive-held")
+        expired = self.cloud_lock("delete-held")
+        nonempty = self.cloud_lock("nonempty") / "lock"
+        nonempty.write_bytes(b"keep")
+        archive_record = self.write_record("archive-held", 40)
+        expired_record = self.write_record("delete-held", 181)
+        self.write_record("nonempty", 181)
+
+        with cloud_writer.lock(archive / "lock", cloud_writer.BUSY):
+            with cloud_writer.lock(expired / "lock", cloud_writer.BUSY):
+                first = self.cleanup_report()
+        self.assertEqual((first["moved"], first["deleted"]), ([], ["nonempty"]))
+        self.assertTrue(archive_record.is_file())
+        self.assertTrue(expired_record.is_file())
+        self.assertEqual(nonempty.read_bytes(), b"keep")
+
+        retry = self.cleanup_report()
+        self.assertEqual(retry["cloud_locks"], {"removed": ["archive-held", "delete-held"], "skipped": []})
+        self.assertEqual(retry["moved"], ["archive-held"])
+        self.assertEqual(retry["deleted"], ["delete-held"])
+        self.assertFalse(archive.exists())
+        self.assertFalse(expired.exists())
 
     def test_cleanup_keeps_a_cloud_folder_with_anything_besides_the_lock(self):
         for name in ("job.json", ".hidden"):
