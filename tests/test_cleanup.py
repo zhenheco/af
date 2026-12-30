@@ -1,3 +1,4 @@
+import fcntl
 import json
 import hashlib
 import os
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import cleanup as cleanup_module
+import cloud_writer
 from state import edit_flow
 from worktree import flow_path
 
@@ -619,6 +621,180 @@ class CleanupCommandTests(unittest.TestCase):
         self.active_flow_with_branch_gone("gone-error")
         self.assertEqual(self.cleanup_worktrees()["worktrees"]["closed"], [])
         self.assertEqual(self.record_status("gone-error")["status"], "active")
+
+    def cloud_lock(self, flow_id, status="complete"):
+        """The flow's cloud folder with the empty lock a local writer dispatch leaves behind."""
+        if status:
+            record = json.loads(self.write_record(flow_id, 1).read_text())
+            (self.flows / f"{flow_id}.json").write_text(json.dumps({**record, "status": status}))
+        folder = self.common_dir / ".af" / "cloud" / flow_id
+        folder.mkdir(parents=True)
+        (folder / "lock").touch()
+        return folder
+
+    def cleanup_report(self):
+        result = self.run_af("cleanup", "--repo", self.repo, "--config", self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def cleanup_cloud_locks(self):
+        """Run cleanup next to a removable control flow, so that "nothing removed" cannot pass without the feature."""
+        control = self.cloud_lock("control")
+        report = self.cleanup_report().get("cloud_locks", {})
+        self.assertEqual(report.get("removed"), ["control"])
+        self.assertFalse(control.exists())
+        return report["skipped"]
+
+    def test_cleanup_removes_the_empty_cloud_lock_of_a_closed_flow(self):
+        folder = self.cloud_lock("closed-lock")
+        result = self.run_af("cleanup", "--repo", str(self.repo), "--config", str(self.config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout).get("cloud_locks"), {"removed": ["closed-lock"], "skipped": []})
+        self.assertFalse(folder.exists())
+        self.assertTrue(folder.parent.is_dir())
+        again = self.run_af("cleanup", "--repo", str(self.repo), "--config", str(self.config))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotIn("cloud_locks", json.loads(again.stdout))
+
+    def test_cleanup_removes_the_cloud_lock_before_the_record_expires(self):
+        folder = self.cloud_lock("expired-lock")
+        self.write_record("expired-lock", 181)
+        result = self.run_af("cleanup", "--repo", str(self.repo), "--config", str(self.config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["deleted"], ["expired-lock"])
+        self.assertFalse(folder.exists())
+
+    def test_worktrees_flag_removes_the_cloud_lock_of_a_flow_closed_in_the_same_run(self):
+        self.gone_branch_gh("MERGED", "af/closed-now")
+        folder = self.cloud_lock("closed-now", "active")
+        report = self.cleanup_worktrees()
+        self.assertEqual(report["worktrees"]["closed"], ["closed-now"])
+        self.assertEqual(report.get("cloud_locks"), {"removed": ["closed-now"], "skipped": []})
+        self.assertFalse(folder.exists())
+
+    def test_cleanup_keeps_the_cloud_lock_of_a_flow_that_is_not_closed(self):
+        folders = [self.cloud_lock("open-lock", "active"), self.cloud_lock("stopped-lock", "stopped")]
+        self.assertEqual(self.cleanup_cloud_locks(), [])
+        for folder in folders: self.assertTrue((folder / "lock").is_file())
+
+    def test_cleanup_keeps_a_cloud_lock_without_a_valid_flow_record(self):
+        folders = [self.cloud_lock("no-record", None), self.cloud_lock("wrong-id")]
+        path = self.flows / "wrong-id.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "flow_id": "another"}))
+        self.assertEqual(self.cleanup_cloud_locks(), [])
+        for folder in folders: self.assertTrue((folder / "lock").is_file())
+
+    def check_writer_after_cleanup(self, recreate):
+        folder = self.cloud_lock("stale-lock")
+        path = folder / "lock"
+        flock = fcntl.flock
+        stale_locked = False
+
+        def cleanup_before_flock(fd, flags):
+            nonlocal stale_locked
+            self.assertTrue(os.path.samestat(os.fstat(fd), path.stat()))
+            # Wait for the cleanup subprocess to finish while the writer's fd is still open.
+            self.assertEqual(self.cleanup_report()["cloud_locks"]["removed"], ["stale-lock"])
+            self.assertFalse(folder.exists())
+            if recreate:
+                folder.mkdir()
+                replacement = path.open("w")
+                self.addCleanup(replacement.close)
+                flock(replacement, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock(fd, flags)
+            stale_locked = True
+
+        with mock.patch.object(fcntl, "flock", cleanup_before_flock), self.assertRaises(cloud_writer.Stop) as stop:
+            with cloud_writer.lock(path, cloud_writer.BUSY):
+                self.fail("writer entered with the unlinked lock")
+        self.assertTrue(stale_locked)
+        self.assertEqual(stop.exception.status, "busy")
+
+    def test_writer_refuses_a_cloud_lock_removed_before_flock(self):
+        self.check_writer_after_cleanup(recreate=False)
+
+    def test_writer_refuses_a_cloud_lock_recreated_before_flock(self):
+        self.check_writer_after_cleanup(recreate=True)
+
+    def test_cleanup_keeps_a_cloud_lock_filled_before_flock(self):
+        path = self.cloud_lock("filled-lock") / "lock"
+        flock = fcntl.flock
+
+        def fill_before_flock(fd, flags):
+            path.write_bytes(b"keep")
+            flock(fd, flags)
+
+        with mock.patch.object(fcntl, "flock", fill_before_flock):
+            report = cleanup_module.cleanup_cloud_locks(self.repo)
+        self.assertEqual(report["removed"], [])
+        self.assertEqual([item["flow_id"] for item in report["skipped"]], ["filled-lock"])
+        self.assertEqual(path.read_bytes(), b"keep")
+
+    def test_cleanup_keeps_a_cloud_lock_held_by_another_process(self):
+        folder = self.cloud_lock("held-lock")
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import fcntl, sys; f = open(sys.argv[1], 'r+'); fcntl.flock(f, fcntl.LOCK_EX); "
+                                   "print('held', flush=True); sys.stdin.read()", str(folder / "lock")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline(), "held\n")
+            skipped = self.cleanup_cloud_locks()
+        finally:
+            holder.communicate()
+        self.assertEqual([item["flow_id"] for item in skipped], ["held-lock"])
+        self.assertTrue((folder / "lock").is_file())
+
+    def test_cleanup_retries_held_cloud_locks_before_archiving_or_deleting_records(self):
+        archive = self.cloud_lock("archive-held")
+        expired = self.cloud_lock("delete-held")
+        nonempty = self.cloud_lock("nonempty") / "lock"
+        nonempty.write_bytes(b"keep")
+        archive_record = self.write_record("archive-held", 40)
+        expired_record = self.write_record("delete-held", 181)
+        self.write_record("nonempty", 181)
+
+        with cloud_writer.lock(archive / "lock", cloud_writer.BUSY):
+            with cloud_writer.lock(expired / "lock", cloud_writer.BUSY):
+                first = self.cleanup_report()
+        self.assertEqual((first["moved"], first["deleted"]), ([], ["nonempty"]))
+        self.assertTrue(archive_record.is_file())
+        self.assertTrue(expired_record.is_file())
+        self.assertEqual(nonempty.read_bytes(), b"keep")
+
+        retry = self.cleanup_report()
+        self.assertEqual(retry["cloud_locks"], {"removed": ["archive-held", "delete-held"], "skipped": []})
+        self.assertEqual(retry["moved"], ["archive-held"])
+        self.assertEqual(retry["deleted"], ["delete-held"])
+        self.assertFalse(archive.exists())
+        self.assertFalse(expired.exists())
+
+    def test_cleanup_keeps_a_cloud_folder_with_anything_besides_the_lock(self):
+        for name in ("job.json", ".hidden"):
+            (self.cloud_lock(f"with-{name.strip('.')}") / name).write_text("{}")
+        self.assertEqual(self.cleanup_cloud_locks(), [])
+        for name in ("job.json", ".hidden"):
+            folder = self.common_dir / ".af" / "cloud" / f"with-{name.strip('.')}"
+            self.assertEqual(sorted(os.listdir(folder)), sorted([name, "lock"]))
+
+    def test_cleanup_keeps_a_cloud_lock_that_is_a_symlink(self):
+        folder = self.cloud_lock("linked-lock")
+        target = self.base / "elsewhere"
+        target.touch()
+        (folder / "lock").unlink()
+        (folder / "lock").symlink_to(target)
+        self.assertEqual([item["flow_id"] for item in self.cleanup_cloud_locks()], ["linked-lock"])
+        self.assertTrue((folder / "lock").is_symlink())
+        self.assertTrue(target.is_file())
+
+    def test_cleanup_keeps_a_cloud_folder_that_is_a_symlink(self):
+        folder = self.cloud_lock("linked-folder")
+        target = self.base / "real-folder"
+        folder.rename(target)
+        folder.symlink_to(target)
+        self.assertEqual([item["flow_id"] for item in self.cleanup_cloud_locks()], ["linked-folder"])
+        self.assertTrue(folder.is_symlink())
+        self.assertTrue((target / "lock").is_file())
+
 
 
 if __name__ == "__main__":
