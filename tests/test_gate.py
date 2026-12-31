@@ -76,9 +76,9 @@ class GateCommandTests(unittest.TestCase):
         return subprocess.run([str(ROOT / "bin" / "af"), *args], cwd=self.repo, env=self.env,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def create_flow(self, flow_id):
+    def create_flow(self, flow_id, *extra):
         created = self.run_af("worktree", "create", "--repo", self.repo,
-                              "--flow-id", flow_id)
+                              "--flow-id", flow_id, *extra)
         self.assertEqual(created.returncode, 0, created.stderr)
         worktree = Path(json.loads(created.stdout)["path"])
         started = self.run_af("state", "start", "--repo", worktree, "--flow-id", flow_id,
@@ -430,7 +430,7 @@ class GateCommandTests(unittest.TestCase):
         (self.repo / "local.txt").write_text("unpushed\n")
         git(self.repo, "add", "local.txt")
         git(self.repo, "commit", "-qm", "unpushed local commit")
-        worktree = self.create_flow("gate-base-off-origin")
+        worktree = self.create_flow("gate-base-off-origin", "--base", "HEAD")
 
         self.run_full(worktree, "gate-base-off-origin")
         result, report = self.decide(worktree, "gate-base-off-origin")
@@ -523,6 +523,8 @@ class GateCommandTests(unittest.TestCase):
 
     def local_flow(self, flow_id, relative="docs/notes.md"):
         """A flow in a repo with no remote, full suite run at the tip; gh is installed but must not be called."""
+        # An earlier flow of the same test may have left the remote that install_gh adds.
+        if "gh-fixture" in git(self.repo, "remote").split(): git(self.repo, "remote", "remove", "gh-fixture")
         worktree = self.create_flow(flow_id)
         self.commit_file(worktree, flow_id, relative)
         tested = self.run_af("gate", "test", "--repo", worktree, "--flow-id", flow_id, "--suite", "full")
@@ -1446,6 +1448,26 @@ class GateCommandTests(unittest.TestCase):
         self.assertEqual((report["base"], report["head"]), (landed, git(flow, "rev-parse", "HEAD")))
         self.assertEqual(self.recorded_base("gate-merged-main"), base_sha)
 
+    def test_a_flow_created_while_local_main_is_behind_merges_with_only_its_own_paths(self):
+        self.write_gate_config(high_risk_paths=["*"])
+        self.add_origin()
+        landed = self.push_main({"auth/login.py": "new\n"})
+        self.assertNotEqual(git(self.repo, "rev-parse", "HEAD"), landed)
+        flow = self.create_flow("gate-behind")
+        self.assertEqual(self.recorded_base("gate-behind"), landed)
+        self.commit_file(flow, "gate-behind", "docs/notes.md")
+        self.run_full(flow, "gate-behind")
+        result, report = self.decide(flow, "gate-behind")
+        self.assertEqual((result.returncode, report["decision"], report["high_risk_paths"], report["base"]),
+                         (0, "ask", ["docs/notes.md"], landed), result.stdout)
+
+        self.write_gate_config(high_risk_paths=["auth/"])
+        flow = self.create_flow("gate-behind-merge")
+        self.commit_file(flow, "gate-behind-merge", "docs/notes.md")
+        self.run_full(flow, "gate-behind-merge")
+        result, report = self.decide(flow, "gate-behind-merge")
+        self.assertEqual((result.returncode, report["decision"], report["high_risk_paths"]), (0, "merge", []), result.stdout)
+
     def test_a_merge_that_undoes_mains_payment_fix_needs_the_owner(self):
         flow, base_sha = self.origin_flow("gate-undone-fix")
         landed = self.push_main({"payments/api.py": "fixed\n"})
@@ -1540,11 +1562,11 @@ class GateCommandTests(unittest.TestCase):
         import sys
         from unittest import mock
         sys.path.insert(0, str(ROOT / "lib"))
-        import gate
+        import worktree
         for error in (subprocess.TimeoutExpired("git", 60), OSError("no git")):
-            with self.subTest(error=error), mock.patch.object(gate.subprocess, "run", side_effect=error) as run:
+            with self.subTest(error=error), mock.patch.object(worktree.subprocess, "run", side_effect=error) as run:
                 with self.assertRaises(RuntimeError) as raised:
-                    gate.network_git(self.repo, "origin", "ls-remote", "origin")
+                    worktree.network_git(self.repo, "origin", "ls-remote", "origin")
                 self.assertEqual("run git fetch origin by hand" in str(raised.exception),
                                  isinstance(error, subprocess.TimeoutExpired), raised.exception)
                 self.assertEqual(run.call_args.kwargs["timeout"], 60)
@@ -3252,6 +3274,7 @@ exit $code
 
     def test_nothing_is_hashed_or_asked_after_the_last_check(self):
         gate, order = self.gate_module(), []
+        import worktree
         args = argparse.Namespace(tests="pass", reviews="pass", reviewed_head=None, owner_approved=False, flow_id="visual-order")
         tree, tip = self.screen_flow("visual-order")
         self.recorded(tree, "visual-order")
@@ -3260,12 +3283,14 @@ exit $code
                 order.append(name if name != "gh" else " ".join(values[1:3]))
                 return real(*values, **options)
             return call
-        names = {"file_sha256": "hash", "network_git": "network", "run_gh": "gh", "test_problem": "tests", "review_problem": "reviews", "flow_head": "head", "flow_remotes": "remotes"}
+        names = {"file_sha256": "hash", "run_gh": "gh", "test_problem": "tests", "review_problem": "reviews", "flow_head": "head", "flow_remotes": "remotes"}
         with contextlib.ExitStack() as patches:
             for name, label in names.items(): patches.enter_context(mock.patch.object(gate, name, noted(label, getattr(gate, name))))
+            patches.enter_context(mock.patch.object(worktree, "network_git", noted("network", worktree.network_git)))
             patches.enter_context(mock.patch.dict(os.environ, self.env, clear=True))
             self.assertEqual(gate.merge_flow(self.repo, args)[0]["merge"], "merged")
         order = order[:order.index("pr merge")]
+        self.assertIn("network", order)
         self.assertEqual(order[-5:], ["pr view", "head", "remotes", "tests", "reviews"])
         self.assertEqual(order[-6], "hash")
 

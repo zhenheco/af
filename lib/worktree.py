@@ -1,8 +1,10 @@
 """Create and safely remove af flow worktrees: owned siblings or a reused linked worktree."""
 
 import json
+import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 FLOW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -49,6 +51,9 @@ def add_worktree_parser(commands):
         else:
             action.add_argument("--reuse-current", action="store_true",
                                 help="switch this clean linked worktree to af/<id> instead of adding a sibling")
+            action.add_argument("--base", metavar="REV",
+                                help="start exactly at this commit of --repo, without asking the remote "
+                                     "(default: the remote's default branch, freshly fetched)")
 
 REUSED_KEY = "afReusedFrom"
 
@@ -68,7 +73,109 @@ def active_flow_at(root):
             return record.get("flow_id", path.stem)
     return None
 
-def reuse_current(repo_arg, flow_id):
+def flow_remotes(root, worktree):
+    """{remote name: checkout that has it}; a remote may be only in one checkout's per-worktree config."""
+    try:
+        checkouts = (worktree, primary_checkout(root))
+    except RuntimeError:
+        checkouts = (worktree,)
+    remotes = {}
+    for path in checkouts:
+        for name in git(path, "remote").stdout.split(): remotes.setdefault(name, path)
+    return remotes
+
+def network_git(repo, remote, *args):
+    try:
+        result = subprocess.run(["git", "-C", str(repo), *args], text=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired as exc:
+        # A killed fetch keeps nothing, so a plain retry would time out again.
+        raise RuntimeError(f"git {args[0]} failed: {exc}; run git fetch {remote} by hand in {repo} and retry") from exc
+    except OSError as exc:
+        raise RuntimeError(f"git {args[0]} failed: {exc}") from exc
+    if result.returncode: raise RuntimeError(result.stderr.strip() or f"git {args[0]} failed")
+    return result.stdout
+
+def chosen_remote(remotes):
+    if "origin" not in remotes and len(remotes) > 1:
+        raise RuntimeError("several remotes and none is named origin")
+    return "origin" if "origin" in remotes else next(iter(remotes))
+
+def fetch_default_branch(remotes, remote):
+    """Ask the remote for its default branch and fetch it: (branch name, tracking ref)."""
+    # Ask the remote: the local refs/remotes/<remote>/HEAD can be missing or stale.
+    found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$",
+                      network_git(remotes[remote], remote, "ls-remote", "--symref", remote, "HEAD"), re.M)
+    if not found: raise RuntimeError(f"{remote} does not report a default branch")
+    default, tracking = found[1], f"refs/remotes/{remote}/{found[1]}"
+    # --refmap= : a configured mirror refspec would otherwise also move local branches.
+    network_git(remotes[remote], remote, "fetch", "--no-tags", "--refmap=", remote, f"+refs/heads/{default}:{tracking}")
+    return default, tracking
+
+def commit_of(repo, rev):
+    """The full SHA of a commit, or "" when rev names none."""
+    return git_output(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}", check=False)
+
+def last_fetched_default(repo, remote):
+    tracking = git_output(repo, "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD", check=False)
+    return tracking if tracking.startswith(f"refs/remotes/{remote}/") and commit_of(repo, tracking) else None
+
+def choose_start(repo, repo_arg, base, reuse):
+    """Where a new flow starts: (SHA, its name for base_from, (remote, default branch) or None, warnings)."""
+    remotes = flow_remotes(repo, repo)
+    remote = tracking = problem = None
+    state = "last fetched; may be old"
+    if remotes:
+        try:
+            remote = chosen_remote(remotes)
+            tracking = last_fetched_default(repo, remote)
+            if base is None:
+                tracking, state = fetch_default_branch(remotes, remote)[1], "fetched"
+        except (RuntimeError, ValueError) as exc:
+            problem = " ".join(str(exc).split())
+    upstream = (remote, tracking.removeprefix(f"refs/remotes/{remote}/")) if tracking else None
+    if base is not None:
+        start = commit_of(repo_arg, base)
+        if not start: raise RuntimeError(f"--base {base!r} is not a commit in {repo_arg}")
+        return start, f"--base {base}", upstream, []
+
+    def short(sha): return git_output(repo, "rev-parse", "--short", sha)
+    head = commit_of(repo, "HEAD")
+    branch = git_output(repo, "branch", "--show-current")
+    start, name = head, f"HEAD of {branch}" if branch else "HEAD (detached)"
+    warnings, own, remote_name = [], 0, None
+    if tracking:
+        head_name, remote_start = name, commit_of(repo, tracking)
+        remote_name = f"{tracking.removeprefix('refs/remotes/')} ({state})"
+        own = int(git_output(repo, "rev-list", "--count", f"{remote_start}..{head}")) if head else 0
+        # A reused worktree's own commits are the session's work, so they stay in the flow.
+        if not (reuse and own): start, name = remote_start, remote_name
+    if not start:
+        raise RuntimeError(f"{repo} has no commits yet: make a first commit" + (f" (remote not usable: {problem})" if problem else ""))
+    at = f"the flow starts at {name} {short(start)}"
+    if problem: warnings.append(f"cannot use the remote's default branch: {problem}; {at}")
+    if own:
+        # --base is resolved in the --repo path, where HEAD may be another worktree's.
+        rev = "HEAD" if repository_root(repo_arg) == repo else short(head)
+        warnings.append(f"{head_name} has {own} commit(s) not in {remote_name}; {at}"
+                        + ("" if reuse else f" without them; --base {rev} starts from them"))
+    # The gate checks base_sha against the local origin/HEAD, which goes stale when the remote renames its default branch.
+    known = commit_of(repo, "refs/remotes/origin/HEAD") if name == remote_name and remote == "origin" and state == "fetched" else ""
+    if known and git(repo, "merge-base", "--is-ancestor", start, known, check=False).returncode:
+        warnings.append(f"the local refs/remotes/origin/HEAD is outdated and af gate decide would block this flow; {at}; "
+                        "fix it with: git remote set-head origin --auto")
+    return start, name, upstream, warnings
+
+def set_base_branch(repo, branch, remote, name):
+    # Not --set-upstream-to: it fails when the fetch refspec does not cover the branch (single-branch clones).
+    git(repo, "config", "--replace-all", f"branch.{branch}.remote", remote)
+    git(repo, "config", "--replace-all", f"branch.{branch}.merge", f"refs/heads/{name}")
+
+def warn(warnings):
+    for warning in warnings: print(f"af: warning: {warning}", file=sys.stderr)
+
+def reuse_current(repo_arg, flow_id, base=None):
     root = repository_root(repo_arg)
     branch = f"af/{flow_id}"
     if root != Path(repo_arg).resolve() or Path(git_output(root, "rev-parse", "--absolute-git-dir")).resolve() == common_dir(root):
@@ -82,23 +189,24 @@ def reuse_current(repo_arg, flow_id):
                            "create a sibling worktree for parallel writers")
     if git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
         raise RuntimeError(f"branch already exists: {branch}")
-    base_sha = git_output(root, "rev-parse", "HEAD")
-    # Session branches rarely track anything mergeable, so prefer origin's default branch as the merge base.
-    upstream = git_output(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False)
-    if not upstream or git(root, "show-ref", "--verify", "--quiet", upstream, check=False).returncode != 0:
-        upstream = git_output(root, "rev-parse", "--symbolic-full-name", f"{original}@{{upstream}}",
-                              check=False) if original else ""
-    git(root, "switch", "-q", "-c", branch)
+    base_sha, base_from, base_branch, warnings = choose_start(root, repo_arg, base, reuse=True)
+    upstream = git_output(root, "rev-parse", "--symbolic-full-name", f"{original}@{{upstream}}",
+                          check=False) if original and not base_branch else ""
+    # Never let the start commit overwrite an ignored file such as .env; git refuses and nothing changes.
+    git(root, "switch", "-q", "--no-track", "--no-overwrite-ignore", "-c", branch, base_sha)
     git(root, "config", f"branch.{branch}.{REUSED_KEY}", original)
-    if upstream:
+    if base_branch:
+        set_base_branch(root, branch, *base_branch)
+    elif upstream:
         git(root, "branch", "--set-upstream-to", upstream, branch)
-    print(json.dumps({"flow_id": flow_id, "branch": branch, "path": str(root), "base_sha": base_sha,
+    warn(warnings)
+    print(json.dumps({"flow_id": flow_id, "branch": branch, "path": str(root), "base_sha": base_sha, "base_from": base_from,
                       "reused": True, "original_branch": original or None}))
 
-def create(repo_arg, flow_id, reuse=False):
+def create(repo_arg, flow_id, reuse=False, base=None):
     validate_flow_id(flow_id)
     if reuse:
-        return reuse_current(repo_arg, flow_id)
+        return reuse_current(repo_arg, flow_id, base)
     repo = primary_checkout(repo_arg)
     branch = f"af/{flow_id}"
     target = flow_path(repo, flow_id)
@@ -106,13 +214,13 @@ def create(repo_arg, flow_id, reuse=False):
     if git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
         raise RuntimeError(f"branch already exists: {branch}")
 
-    base_ref = git_output(repo, "symbolic-ref", "--quiet", "HEAD", check=False)
-    base_sha = git_output(repo, "rev-parse", "HEAD")
-    git(repo, "worktree", "add", "-b", branch, str(target), base_sha)
-
-    if base_ref:
-        git(repo, "branch", "--set-upstream-to", base_ref, branch)
-    print(json.dumps({"flow_id": flow_id, "branch": branch, "path": str(target), "base_sha": base_sha}))
+    base_sha, base_from, base_branch, warnings = choose_start(repo, repo_arg, base, reuse=False)
+    current = git_output(repo, "branch", "--show-current")
+    git(repo, "worktree", "add", "--no-track", "-b", branch, str(target), base_sha)
+    if base_branch or current:
+        set_base_branch(repo, branch, *(base_branch or (".", current)))
+    warn(warnings)
+    print(json.dumps({"flow_id": flow_id, "branch": branch, "path": str(target), "base_sha": base_sha, "base_from": base_from}))
 
 def merged_pull_request(target, branch, tip):
     """True only when GitHub reports this branch's PR merged at exactly the given tip."""
@@ -259,6 +367,6 @@ def remove(repo_arg, flow_id, force=False):
 
 def run_worktree(args):
     if args.worktree_action == "create":
-        create(args.repo, args.flow_id, args.reuse_current)
+        create(args.repo, args.flow_id, args.reuse_current, args.base)
     else:
         remove(args.repo, args.flow_id, args.force)

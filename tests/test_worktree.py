@@ -1,10 +1,14 @@
+import contextlib
+import io
 import json
 import os
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -506,7 +510,7 @@ class WorktreeCommandTests(unittest.TestCase):
         self.assertEqual(git(app, "branch", "--show-current"), "af/reuse-env")
 
     def set_origin_head(self, name="trunk"):
-        git(self.repo, "remote", "add", "origin", "https://example.invalid/project.git")
+        git(self.repo, "remote", "add", "origin", str(self.base / "missing.git"))
         git(self.repo, "update-ref", f"refs/remotes/origin/{name}", "HEAD")
         git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{name}")
 
@@ -532,7 +536,7 @@ class WorktreeCommandTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "branch", "--list", "af/reuse-ff"), "")
 
     def test_reuse_current_without_origin_head_keeps_the_original_branch_upstream(self):
-        git(self.repo, "remote", "add", "origin", "https://example.invalid/project.git")
+        git(self.repo, "remote", "add", "origin", str(self.base / "missing.git"))
         git(self.repo, "branch", "other", "HEAD")
         tracked = self.app_worktree("tracked")
         git(tracked, "branch", "--set-upstream-to", "other")
@@ -579,6 +583,329 @@ class WorktreeCommandTests(unittest.TestCase):
         self.assertNotEqual(removed.returncode, 0)
         self.assertIn("disagree", removed.stderr)
         self.assertTrue(worktree.is_dir())
+
+    # Where a new flow starts
+
+    def create_flow(self, flow_id, *extra, repo=None):
+        return self.run_af("worktree", "create", "--repo", str(repo or self.repo), "--flow-id", flow_id, *extra)
+
+    def created(self, flow_id, *extra, repo=None):
+        result = self.create_flow(flow_id, *extra, repo=repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout), result.stderr
+
+    def origin_on_main(self):
+        """origin's default branch is main, and the primary checkout has it as origin/main and origin/HEAD."""
+        git(self.repo, "branch", "-M", "main")
+        origin = self.add_origin()
+        git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        git(self.repo, "fetch", "-q", "origin")
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        return origin
+
+    def land(self, origin, name, branch="main"):
+        """A commit lands on the remote; nothing in self.repo learns about it."""
+        other = self.base / "other-clone"
+        if not other.exists():
+            git(self.base, "clone", "-q", str(origin), str(other))
+            git(other, "config", "user.email", "other@example.invalid")
+            git(other, "config", "user.name", "Other")
+        sha = self.commit_in(other, name)
+        git(other, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        return sha
+
+    def short(self, sha):
+        return git(self.repo, "rev-parse", "--short", sha)
+
+    def local_state(self):
+        return (git(self.repo, "for-each-ref", "refs/heads/main"), git(self.repo, "symbolic-ref", "HEAD"),
+                git(self.repo, "rev-parse", "HEAD"), git(self.repo, "ls-files", "-s"),
+                git(self.repo, "status", "--porcelain", "--ignored"), sorted(path.name for path in self.repo.iterdir()))
+
+    def upstream(self, flow_id):
+        return tuple(git(self.repo, "config", "--get-all", f"branch.af/{flow_id}.{key}") for key in ("remote", "merge"))
+
+    def assert_nothing_created(self, flow_id):
+        self.assertEqual(git(self.repo, "for-each-ref", f"refs/heads/af/{flow_id}"), "")
+        self.assertFalse((self.base / f"project-{flow_id}").exists())
+        config = subprocess.run(["git", "-C", str(self.repo), "config", "--get-regexp", rf"^branch\.af/{flow_id}\."],
+                                text=True, stdout=subprocess.PIPE)
+        self.assertEqual(config.stdout, "")
+
+    def log_network(self):
+        """PATH wrapper that logs every ls-remote and fetch."""
+        log = self.base / "network-log"
+        (self.bin / "git").write_text("#!/bin/sh\n"
+                                      f"for arg in \"$@\"; do case \"$arg\" in ls-remote|fetch) echo \"$arg\" >> '{log}';; esac; done\n"
+                                      f"exec '{shutil.which('git')}' \"$@\"\n")
+        (self.bin / "git").chmod(0o755)
+        return log
+
+    def test_create_starts_at_the_fetched_remote_default_branch(self):
+        origin = self.origin_on_main()
+        landed = self.land(origin, "landed.txt")
+        before = self.local_state()
+        record, stderr = self.created("fresh")
+        worktree = Path(record["path"])
+        self.assertEqual((record["base_sha"], record["base_from"]), (landed, "origin/main (fetched)"))
+        self.assertEqual((record["flow_id"], record["branch"]), ("fresh", "af/fresh"))
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), landed)
+        self.assertTrue((worktree / "landed.txt").is_file())
+        self.assertEqual(stderr, "")
+        self.assertEqual(self.local_state(), before)
+        self.assertEqual(self.upstream("fresh"), ("origin", "refs/heads/main"))
+
+        (self.base / "af.config.json").write_text("{}\n")
+        started = self.run_af("state", "start", "--repo", str(worktree), "--flow-id", "fresh", "--config",
+                              str(self.base / "af.config.json"), "--base-sha", record["base_sha"], "--chain", "tdd")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertEqual(json.loads(started.stdout)["base_sha"], landed)
+
+    def test_an_empty_flow_is_removed_without_force_while_local_main_is_behind(self):
+        origin = self.origin_on_main()
+        self.land(origin, "landed.txt")
+        (self.base / "af.config.json").write_text("{}\n")
+        for recorded in (False, True):
+            with self.subTest(recorded=recorded):
+                flow_id = f"empty-{recorded}".lower()
+                record, _ = self.created(flow_id)
+                if recorded:
+                    started = self.run_af("state", "start", "--repo", record["path"], "--flow-id", flow_id, "--config",
+                                          str(self.base / "af.config.json"), "--base-sha", record["base_sha"], "--chain", "tdd")
+                    self.assertEqual(started.returncode, 0, started.stderr)
+                    path = Path(json.loads(started.stdout)["state_path"])
+                    path.write_text(json.dumps({**json.loads(path.read_text()), "status": "complete"}))
+                removed = self.remove(flow_id)
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                self.assertFalse(Path(record["path"]).exists())
+
+    def test_create_uses_the_only_remote_whatever_its_name(self):
+        origin = self.origin_on_main()
+        git(self.repo, "remote", "rename", "origin", "upstream")
+        landed = self.land(origin, "landed.txt")
+        record, _ = self.created("only-remote")
+        self.assertEqual((record["base_sha"], record["base_from"]), (landed, "upstream/main (fetched)"))
+        self.assertEqual(self.upstream("only-remote"), ("upstream", "refs/heads/main"))
+
+    def test_create_without_a_remote_starts_at_the_primary_head_silently(self):
+        git(self.repo, "branch", "-M", "main")
+        record, stderr = self.created("no-remote")
+        self.assertEqual((record["base_sha"], record["base_from"], stderr), (self.checkout_sha, "HEAD of main", ""))
+        self.assertEqual(self.upstream("no-remote"), (".", "refs/heads/main"))
+        git(self.repo, "switch", "-q", "--detach")
+        record, stderr = self.created("detached")
+        self.assertEqual((record["base_sha"], record["base_from"], stderr), (self.checkout_sha, "HEAD (detached)", ""))
+
+    def test_an_unreachable_remote_falls_back_to_the_last_fetched_default_branch(self):
+        origin = self.origin_on_main()
+        fetched = self.land(origin, "fetched.txt")
+        git(self.repo, "fetch", "-q", "origin")
+        self.land(origin, "never-seen.txt")
+        origin.rename(self.base / "gone.git")
+        for flow_id, reuse in (("offline", False), ("offline-reuse", True)):
+            with self.subTest(reuse=reuse):
+                app = self.app_worktree() if reuse else None
+                record, stderr = self.created(flow_id, *(["--reuse-current"] if reuse else []), repo=app)
+                self.assertEqual((record["base_sha"], record["base_from"]), (fetched, "origin/main (last fetched; may be old)"))
+                self.assertEqual(git(Path(record["path"]), "rev-parse", "HEAD"), fetched)
+                self.assertEqual(self.upstream(flow_id), ("origin", "refs/heads/main"))
+                self.assertEqual(len(stderr.splitlines()), 1, stderr)
+                self.assertTrue(stderr.startswith("af: warning: "), stderr)
+                self.assertIn("does not appear to be a git repository", stderr)
+                self.assertIn(f"starts at origin/main (last fetched; may be old) {self.short(fetched)}", stderr)
+
+    def test_an_unusable_remote_without_a_known_default_branch_falls_back_to_the_primary_head(self):
+        git(self.repo, "branch", "-M", "main")
+        empty, detached = self.base / "empty.git", self.base / "detached.git"
+        for path in (empty, detached): git(self.base, "init", "-q", "--bare", str(path))
+        git(self.repo, "push", "-q", str(detached), "main")
+        git(detached, "update-ref", "--no-deref", "HEAD", self.checkout_sha)
+        cases = (("missing", {"origin": self.base / "missing.git"}, "does not appear to be a git repository"),
+                 ("empty", {"origin": empty}, "origin does not report a default branch"),
+                 ("no-default", {"origin": detached}, "origin does not report a default branch"),
+                 ("several", {"fork": detached, "upstream": detached}, "several remotes and none is named origin"))
+        for flow_id, remotes, reason in cases:
+            with self.subTest(flow_id=flow_id):
+                for name, path in remotes.items(): git(self.repo, "remote", "add", name, str(path))
+                record, stderr = self.created(flow_id)
+                for name in remotes: git(self.repo, "remote", "remove", name)
+                self.assertEqual((record["base_sha"], record["base_from"]), (self.checkout_sha, "HEAD of main"))
+                self.assertEqual(self.upstream(flow_id), (".", "refs/heads/main"))
+                self.assertEqual(len(stderr.splitlines()), 1, stderr)
+                self.assertTrue(stderr.startswith("af: warning: "), stderr)
+                self.assertIn(reason, stderr)
+                self.assertIn(f"starts at HEAD of main {self.short(self.checkout_sha)}", stderr)
+
+    def test_a_remote_that_times_out_falls_back_with_a_warning(self):
+        self.origin_on_main()
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        import worktree
+        real = subprocess.run
+        def run(command, **options):
+            if "ls-remote" in command: raise subprocess.TimeoutExpired("git ls-remote", 60)
+            return real(command, **options)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(worktree.subprocess, "run", run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            worktree.create(str(self.repo), "slow")
+        self.assertEqual(json.loads(out.getvalue())["base_from"], "origin/main (last fetched; may be old)")
+        self.assertIn("timed out after 60 seconds", err.getvalue())
+        self.assertIn(self.short(self.checkout_sha), err.getvalue())
+
+    def test_base_starts_exactly_there_without_the_network(self):
+        origin = self.origin_on_main()
+        self.land(origin, "landed.txt")
+        git(self.repo, "tag", "v1.2")
+        self.commit_in(self.repo, "local.txt")
+        app = self.app_worktree()
+        stacked = self.commit_in(app, "stacked.txt")
+        log = self.log_network()
+        for flow_id, base, repo, expected in (("tagged", "v1.2", self.repo, self.checkout_sha), ("stacked", "claude/app", self.repo, stacked),
+                                              ("linked", "HEAD", app, stacked)):
+            with self.subTest(flow_id=flow_id):
+                record, stderr = self.created(flow_id, "--base", base, repo=repo)
+                self.assertEqual((record["base_sha"], record["base_from"], stderr), (expected, f"--base {base}", ""))
+                self.assertEqual(git(Path(record["path"]), "rev-parse", "HEAD"), expected)
+                self.assertEqual(self.upstream(flow_id), ("origin", "refs/heads/main"))
+        # Explicit wins for a reused worktree too, even though its HEAD has commits of its own.
+        record, stderr = self.created("reused-base", "--reuse-current", "--base", "v1.2", repo=app)
+        self.assertEqual((record["base_sha"], record["base_from"], stderr), (self.checkout_sha, "--base v1.2", ""))
+        self.assertEqual(git(app, "rev-parse", "HEAD"), self.checkout_sha)
+        self.assertEqual(git(self.repo, "rev-parse", "claude/app"), stacked)
+        self.assertFalse(log.exists())
+
+    def test_an_unknown_base_fails_before_anything_is_created(self):
+        self.origin_on_main()
+        app = self.app_worktree()
+        log = self.log_network()
+        for base in ("no-such-rev", "", "--all", "HEAD:README.md"):
+            for extra, repo in (((), self.repo), (("--reuse-current",), app)):
+                with self.subTest(base=base, extra=extra):
+                    result = self.create_flow("unknown", f"--base={base}", *extra, repo=repo)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("is not a commit", result.stderr)
+                    self.assert_nothing_created("unknown")
+                    self.assertEqual(git(app, "branch", "--show-current"), "claude/app")
+        self.assertFalse(log.exists())
+
+    def test_a_local_repository_without_commits(self):
+        origin = self.origin_on_main()
+        project, self.repo = self.repo, self.base / "unborn"
+        git(self.base, "init", "-q", "-b", "main", str(self.repo))
+        result = self.create_flow("unborn")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no commits yet: make a first commit", result.stderr)
+        self.assert_nothing_created("unborn")
+        self.assertFalse((self.base / "unborn-unborn").exists())
+
+        git(self.repo, "remote", "add", "origin", str(self.base / "missing.git"))
+        result = self.create_flow("unborn")
+        self.assertIn("no commits yet: make a first commit", result.stderr)
+        self.assertIn("does not appear to be a git repository", result.stderr)
+        self.assertFalse((self.base / "unborn-unborn").exists())
+
+        git(self.repo, "remote", "set-url", "origin", str(origin))
+        record, stderr = self.created("unborn")
+        self.assertEqual((record["base_sha"], record["base_from"], stderr), (self.checkout_sha, "origin/main (fetched)", ""))
+        self.assertEqual(git(self.repo, "for-each-ref", "refs/heads/main"), "")
+        self.assertEqual(sorted(path.name for path in self.repo.iterdir()), [".git"])
+        self.repo = project
+
+    def test_create_warns_about_local_commits_it_leaves_out(self):
+        origin = self.origin_on_main()
+        landed = self.land(origin, "landed.txt")
+        local = self.commit_in(self.repo, "local.txt")
+        before = self.local_state()
+        record, stderr = self.created("ahead")
+        self.assertEqual(record["base_sha"], landed)
+        self.assertEqual(len(stderr.splitlines()), 1, stderr)
+        self.assertTrue(stderr.startswith("af: warning: HEAD of main has 1 commit"), stderr)
+        self.assertIn(f"starts at origin/main (fetched) {self.short(landed)}", stderr)
+        self.assertIn("--base HEAD starts from them", stderr)
+        self.assertEqual(self.local_state(), before)
+        # From a linked worktree --base HEAD would mean that worktree, so the advice names the commit instead.
+        _, stderr = self.created("ahead-linked", repo=self.app_worktree())
+        self.assertIn(f"--base {self.short(local)} starts from them", stderr)
+        self.assertEqual(self.created("ahead-base", "--base", "HEAD")[1], "")
+
+    def test_reuse_current_behind_the_remote_starts_at_the_remote(self):
+        origin = self.origin_on_main()
+        landed = self.land(origin, "landed.txt")
+        app = self.app_worktree()
+        before = self.local_state()
+        record, stderr = self.created("reuse-behind", "--reuse-current", repo=app)
+        self.assertEqual((record["base_sha"], record["base_from"], stderr), (landed, "origin/main (fetched)", ""))
+        self.assertEqual((record["reused"], record["original_branch"]), (True, "claude/app"))
+        self.assertEqual((git(app, "rev-parse", "HEAD"), git(app, "status", "--porcelain")), (landed, ""))
+        self.assertEqual(git(self.repo, "rev-parse", "claude/app"), self.checkout_sha)
+        self.assertEqual(self.upstream("reuse-behind"), ("origin", "refs/heads/main"))
+        self.assertEqual(self.local_state(), before)
+
+    def test_reuse_current_keeps_a_head_with_its_own_commits(self):
+        origin = self.origin_on_main()
+        self.land(origin, "landed.txt")
+        app = self.app_worktree()
+        own = self.commit_in(app, "own.txt")
+        record, stderr = self.created("reuse-ahead", "--reuse-current", repo=app)
+        self.assertEqual((record["base_sha"], record["base_from"]), (own, "HEAD of claude/app"))
+        self.assertEqual((git(app, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "claude/app")), (own, own))
+        self.assertEqual(self.upstream("reuse-ahead"), ("origin", "refs/heads/main"))
+        self.assertEqual(len(stderr.splitlines()), 1, stderr)
+        self.assertTrue(stderr.startswith("af: warning: HEAD of claude/app has 1 commit"), stderr)
+        self.assertIn(f"starts at HEAD of claude/app {self.short(own)}", stderr)
+
+    def test_reuse_current_never_overwrites_an_ignored_file(self):
+        origin = self.origin_on_main()
+        self.land(origin, ".env")
+        app = self.app_worktree()
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text(".env\n")
+        (app / ".env").write_text("local secret\n")
+        result = self.create_flow("reuse-ignored", "--reuse-current", repo=app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".env", result.stderr)
+        self.assertEqual((app / ".env").read_text(), "local secret\n")
+        self.assertEqual((git(app, "branch", "--show-current"), git(app, "rev-parse", "HEAD")), ("claude/app", self.checkout_sha))
+        self.assert_nothing_created("reuse-ignored")
+
+    def test_a_single_branch_clone_gets_a_complete_flow(self):
+        origin = self.origin_on_main()
+        landed = self.land(origin, "landed.txt")
+        git(self.repo, "config", "remote.origin.fetch", "+refs/heads/feature:refs/remotes/origin/feature")
+        record, stderr = self.created("single")
+        self.assertEqual((record["base_sha"], stderr), (landed, ""))
+        self.assertEqual(self.upstream("single"), ("origin", "refs/heads/main"))
+        reused, _ = self.created("single-reuse", "--reuse-current", repo=self.app_worktree())
+        self.assertEqual(reused["base_sha"], landed)
+        self.assertEqual(self.upstream("single-reuse"), ("origin", "refs/heads/main"))
+
+    def test_a_mirror_refspec_never_moves_a_local_branch(self):
+        origin = self.origin_on_main()
+        git(self.repo, "switch", "-q", "-c", "elsewhere")
+        git(self.repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+        landed = self.land(origin, "landed.txt")
+        before = self.local_state()
+        record, _ = self.created("mirror")
+        self.assertEqual(record["base_sha"], landed)
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), self.checkout_sha)
+        self.assertEqual(self.local_state(), before)
+
+    def test_create_warns_when_the_local_origin_head_is_outdated(self):
+        origin = self.origin_on_main()
+        landed = self.land(origin, "landed.txt", branch="trunk")
+        git(origin, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        record, stderr = self.created("renamed")
+        self.assertEqual((record["base_sha"], record["base_from"]), (landed, "origin/trunk (fetched)"))
+        self.assertEqual(self.upstream("renamed"), ("origin", "refs/heads/trunk"))
+        self.assertEqual(len(stderr.splitlines()), 1, stderr)
+        self.assertTrue(stderr.startswith("af: warning: "), stderr)
+        self.assertIn(self.short(landed), stderr)
+        self.assertIn("git remote set-head origin --auto", stderr)
+        self.assertEqual(git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/main")
+        # Also when the primary checkout already sits at that commit.
+        git(self.repo, "merge", "-q", "--ff-only", "refs/remotes/origin/trunk")
+        self.assertIn("git remote set-head origin --auto", self.created("renamed-current")[1])
 
 
 if __name__ == "__main__":
