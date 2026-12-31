@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import shutil
@@ -13,11 +14,56 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WAIT = 60  # generous limit for an event; never the thing that decides an order
+
+# Runs `af` with known signal handling; the test timeout passes the moment the file `expire` exists, not after a guessed time.
+GATE_DRIVER = """
+import os, signal, sys, time, types
+lib, expire, grace, ignored = sys.argv[1:5]
+for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    default = signal.default_int_handler if number == signal.SIGINT else signal.SIG_DFL
+    signal.signal(number, signal.SIG_IGN if str(int(number)) == ignored else default)
+sys.path.insert(0, lib)
+import af, gate
+if expire: gate.time = types.SimpleNamespace(monotonic=lambda: time.monotonic() + 1e6 * os.path.exists(expire))
+if grace: gate.STOP_GRACE_SECONDS = float(grace)
+sys.exit(af.main(sys.argv[5:]))
+"""
+
+# A child that starts a grandchild. Each writes its pid once its signal handling is in place, and lives until told to end.
+PROCESS_TREE = """
+import os, pathlib, signal, subprocess, sys, time
+folder, role, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+def write(name, text=""):
+    (folder / (name + ".tmp")).write_text(text)
+    os.replace(folder / (name + ".tmp"), folder / name)
+def wait_for(name):
+    while not (folder / name).exists(): time.sleep(0.05)
+def stop(number, _):
+    write(role + ".signal", str(int(number)))
+    if mode == "cleanup" and role == "child":
+        write("stopping")
+        wait_for("go")
+        for _ in range(150): print("x" * 2000)
+        print("cleaned up", flush=True)
+        write("cleaned")
+    os._exit(0)
+for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    if mode == "stubborn": signal.signal(number, signal.SIG_IGN)
+    elif signal.getsignal(number) != signal.SIG_IGN: signal.signal(number, stop)
+print(role, "started", flush=True)
+write(role + ".pid", str(os.getpid()))
+if role == "child":
+    subprocess.Popen([sys.executable, __file__, str(folder), "grandchild", mode], start_new_session=mode == "escaped")
+wait_for("finish")
+print(role, "finished", flush=True)
+"""
 
 
 def git(cwd, *args):
@@ -3600,6 +3646,198 @@ exit $code
                                "--tests", "pass", "--reviews", "pass")
         self.assertEqual(json.loads(decision.stdout)["decision"], "ask")
 
+
+    # --- a test run that is stopped takes its processes with it ---
+
+    def is_live(self, pid):
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, stdout=subprocess.PIPE).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    def wait_until(self, check, message):
+        deadline = time.monotonic() + WAIT
+        while not check():
+            self.assertLess(time.monotonic(), deadline, message)
+            time.sleep(0.05)
+
+    def tree_pid(self, folder, role):
+        return int((folder / f"{role}.pid").read_text())
+
+    def kill_tree(self, folder):
+        for path in folder.glob("*.pid"):
+            # The command line names this test's folder, so a pid that was given to another process is left alone.
+            shown = subprocess.run(["ps", "-o", "command=", "-p", path.read_text().strip()], text=True, stdout=subprocess.PIPE)
+            if str(folder) in shown.stdout:
+                with contextlib.suppress(ProcessLookupError): os.kill(int(path.read_text()), signal.SIGKILL)
+
+    def tree_command(self, name, mode):
+        """A shell command that starts a child and a grandchild, and the folder where all three write their pids."""
+        folder = self.base / f"tree-{name}"
+        folder.mkdir()
+        self.addCleanup(self.kill_tree, folder)
+        script = folder / "tree.py"
+        script.write_text(PROCESS_TREE)
+        trap = "trap '' TERM INT HUP; " if mode == "stubborn" else ""
+        words = " ".join(shlex.quote(str(word)) for word in (sys.executable, script, folder, "child", mode))
+        return f"{trap}echo $$ > {shlex.quote(str(folder / 'shell.pid'))}; {words}; exit $?", folder
+
+    def start_gate(self, name, command, suite="full", expire="", grace="", ignored=""):
+        self.write_gate_config(tests={"full": command}, test_timeout_minutes=WAIT / 60)
+        worktree = self.create_flow(name)
+        process = subprocess.Popen([sys.executable, "-c", GATE_DRIVER, str(ROOT / "lib"), str(expire), str(grace),
+                                    str(int(ignored or 0)), "gate", "test", "--repo", str(worktree), "--flow-id", name,
+                                    "--suite", suite], cwd=self.repo, env=self.env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        def end():
+            if process.poll() is None: process.kill()
+            process.stdout.close()
+            process.stderr.close()
+            process.wait()
+        self.addCleanup(end)
+        return process, worktree
+
+    def start_tree(self, name, mode="polite", expire=None, **options):
+        """`gate test` on a process tree, once all of it runs; `expire` names the file that lets the timeout pass."""
+        command, folder = self.tree_command(name, mode)
+        process, worktree = self.start_gate(name, command, expire=folder / expire if expire else "", **options)
+        self.wait_until(lambda: (folder / "grandchild.pid").exists() or process.poll() is not None, "the tests did not start")
+        self.assertTrue((folder / "grandchild.pid").exists(), "af ended before the tests had started")
+        return process, worktree, folder
+
+    def end_of(self, process):
+        try:
+            return process.communicate(timeout=2 * WAIT)  # longer than the configured test timeout
+        except subprocess.TimeoutExpired:
+            self.fail("af did not end")
+
+    def assert_tree_gone(self, folder, roles=("shell", "child", "grandchild")):
+        for role in roles:
+            self.wait_until(lambda: not self.is_live(self.tree_pid(folder, role)), f"the {role} still runs")
+
+    def assert_timed_out(self, process, flow):
+        output, errors = self.end_of(process)
+        self.assertEqual(process.returncode, 124, output + errors)
+        report, record = json.loads(output), json.loads(self.records(flow)[-1].read_text())
+        for result in (report, record):
+            self.assertEqual((result["exit_status"], result["timed_out"], result["passed"]), (124, True, False))
+        return record
+
+    def assert_unfinished(self, worktree, flow):
+        record = json.loads(self.records(flow)[-1].read_text())
+        self.assertEqual((record["exit_status"], record["passed"]), (None, False))
+        result, report = self.decide(worktree, flow)
+        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"))
+
+    def test_a_timeout_stops_every_process_of_the_run_and_no_other(self):
+        unrelated = subprocess.Popen(["sleep", "600"])
+        self.addCleanup(unrelated.wait)
+        self.addCleanup(unrelated.kill)
+        # With this grace period the test only ends in time when af does not wait for all of it.
+        process, _, folder = self.start_tree("stop-polite", expire="grandchild.pid", grace=3600)
+        self.assert_timed_out(process, "stop-polite")
+        self.assert_tree_gone(folder)
+        self.assertEqual([(folder / f"{role}.signal").read_text() for role in ("child", "grandchild")],
+                         [str(int(signal.SIGTERM))] * 2)
+        self.assertIsNone(unrelated.poll())
+
+    def test_a_timeout_kills_processes_that_ignore_the_signal(self):
+        process, _, folder = self.start_tree("stop-stubborn", "stubborn", expire="grandchild.pid", grace=0.5)
+        self.assert_timed_out(process, "stop-stubborn")
+        self.assert_tree_gone(folder)
+
+    def test_a_child_may_clean_up_after_its_shell_died_and_its_output_is_kept(self):
+        process, _, folder = self.start_tree("stop-cleanup", "cleanup", expire="grandchild.pid", grace=600)
+        self.wait_until((folder / "stopping").exists, "the child got no signal")
+        self.assert_tree_gone(folder, ["shell"])
+        (folder / "go").touch()
+        tail = self.assert_timed_out(process, "stop-cleanup")["output_tail"]
+        self.assertTrue((folder / "cleaned").exists())
+        self.assertIn("child started", tail)
+        self.assertEqual(tail.count("x" * 2000), 150)
+        self.assertEqual(tail[-1], "cleaned up")
+        self.assert_tree_gone(folder)
+
+    def test_a_process_that_left_the_group_and_holds_the_pipe_does_not_block_af(self):
+        process, _, folder = self.start_tree("stop-escaped", "escaped", expire="grandchild.pid")
+        self.assertIn("grandchild started", self.assert_timed_out(process, "stop-escaped")["output_tail"])
+        self.assert_tree_gone(folder, ["shell", "child"])
+        self.assertTrue(self.is_live(self.tree_pid(folder, "grandchild")))
+
+    def test_a_signal_to_af_stops_the_tests_and_leaves_the_record_unfinished(self):
+        for number, received, status in ((signal.SIGTERM, signal.SIGTERM, 143), (signal.SIGHUP, signal.SIGTERM, 129),
+                                         (signal.SIGINT, signal.SIGINT, -signal.SIGINT)):
+            with self.subTest(signal=number):
+                flow = f"signal-{int(number)}"
+                temporary = self.base / f"tmp-{flow}"
+                temporary.mkdir()
+                self.env["TMPDIR"] = str(temporary)
+                process, worktree, folder = self.start_tree(flow, suite="related", grace=3600)
+                self.assertTrue(list(temporary.glob("af-related-*")))
+                process.send_signal(number)
+                output, errors = self.end_of(process)
+                self.assertEqual(process.returncode, status, output + errors)
+                self.assert_tree_gone(folder)
+                self.assertEqual([(folder / f"{role}.signal").read_text() for role in ("child", "grandchild")],
+                                 [str(int(received))] * 2)
+                self.assertEqual(list(temporary.glob("af-related-*")), [])
+                self.assert_unfinished(worktree, flow)
+
+    def test_a_second_signal_does_not_break_the_cleanup(self):
+        process, worktree, folder = self.start_tree("signal-twice", "cleanup", grace=600)
+        process.send_signal(signal.SIGTERM)
+        self.wait_until((folder / "stopping").exists, "the child got no signal")
+        process.send_signal(signal.SIGINT)
+        process.send_signal(signal.SIGTERM)
+        (folder / "go").touch()
+        output, errors = self.end_of(process)
+        self.assertEqual(process.returncode, 143, output + errors)
+        self.assertTrue((folder / "cleaned").exists())
+        self.assert_tree_gone(folder)
+        self.assert_unfinished(worktree, "signal-twice")
+
+    def test_a_signal_that_was_ignored_on_entry_stays_ignored(self):
+        process, _, folder = self.start_tree("signal-ignored", ignored=signal.SIGHUP)
+        process.send_signal(signal.SIGHUP)
+        (folder / "finish").touch()
+        output, errors = self.end_of(process)
+        self.assertEqual(process.returncode, 0, output + errors)
+        self.assertEqual(list(folder.glob("*.signal")), [])
+
+    def test_a_normal_end_leaves_background_processes_alone(self):
+        command, folder = self.tree_command("normal", "polite")
+        pid = shlex.quote(str(folder / "grandchild.pid"))
+        process, _ = self.start_gate("normal", f"({command}) > /dev/null 2>&1 & until [ -f {pid} ]; do sleep 0.1; done")
+        output, errors = self.end_of(process)
+        self.assertEqual(process.returncode, 0, output + errors)
+        self.assertTrue(all(self.is_live(self.tree_pid(folder, role)) for role in ("child", "grandchild")))
+        self.assertEqual(list(folder.glob("*.signal")), [])
+
+    def test_a_normal_end_still_waits_for_a_background_process_that_holds_the_pipe(self):
+        command, folder = self.tree_command("holds-pipe", "polite")
+        shell = shlex.quote(str(folder / "main.pid"))
+        process, _ = self.start_gate("holds-pipe", f"echo $$ > {shell}; ({command}) & exit 3")
+        self.wait_until((folder / "grandchild.pid").exists, "the tests did not start")
+        self.assert_tree_gone(folder, ["main"])
+        self.assertIsNone(process.poll())
+        (folder / "finish").touch()
+        output, errors = self.end_of(process)
+        self.assertEqual(process.returncode, 3, output + errors)
+        self.assertIn("grandchild finished", json.loads(self.records("holds-pipe")[-1].read_text())["output_tail"])
+
+    def test_run_command_restores_handlers_and_stops_the_tests_on_any_error(self):
+        gate = self.gate_module()
+        numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+        before = [signal.getsignal(number) for number in numbers]
+        self.assertEqual(gate.run_command(self.base, "echo out; echo err >&2; kill -9 $$", WAIT),
+                         (-signal.SIGKILL, False, "out\nerr\n"))
+        command, folder = self.tree_command("error", "polite")
+        def clock():
+            if (folder / "grandchild.pid").exists(): raise OSError("clock failed")
+            return time.monotonic()
+        with mock.patch.object(gate, "time", types.SimpleNamespace(monotonic=clock)):
+            with self.assertRaisesRegex(OSError, "clock failed"):
+                gate.run_command(self.base, command, WAIT)
+        self.assert_tree_gone(folder)
+        self.assertEqual([signal.getsignal(number) for number in numbers], before)
 
 if __name__ == "__main__":
     unittest.main()

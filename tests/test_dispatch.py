@@ -991,6 +991,16 @@ class DispatchCommandTests(unittest.TestCase):
         finally:
             child.wait()
 
+    def test_stop_group_waits_for_live_members_and_always_kills_last(self):
+        # The grace period of an hour shows that it ends with the last live member; 0 shows that it is a limit.
+        for grace, live, probes in ((3600, [True, True, False], 3), (0, [True], 0)):
+            with self.subTest(grace=grace), \
+                    mock.patch.object(dispatch_module, "signal_group") as send, \
+                    mock.patch.object(dispatch_module, "group_has_live_member", side_effect=live) as probe:
+                dispatch_module.stop_group(4242, grace, signal.SIGINT)
+            self.assertEqual(send.call_args_list, [mock.call(4242, signal.SIGINT), mock.call(4242, signal.SIGKILL)])
+            self.assertEqual(probe.call_count, probes)
+
     def test_timeout_kills_worker_process_group(self):
         # Timing is wide on purpose: the worker must get to run before the timeout, even on a loaded machine.
         self.write_config(worker_timeout_minutes=0.05)
