@@ -26,7 +26,7 @@ WAIT = 60  # generous limit for an event; never the thing that decides an order
 GATE_DRIVER = """
 import os, signal, sys, time, types
 lib, expire, grace, ignored = sys.argv[1:5]
-for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT):
     default = signal.default_int_handler if number == signal.SIGINT else signal.SIG_DFL
     signal.signal(number, signal.SIG_IGN if str(int(number)) == ignored else default)
 sys.path.insert(0, lib)
@@ -3764,6 +3764,7 @@ exit $code
 
     def test_a_signal_to_af_stops_the_tests_and_leaves_the_record_unfinished(self):
         for number, received, status in ((signal.SIGTERM, signal.SIGTERM, 143), (signal.SIGHUP, signal.SIGTERM, 129),
+                                         (signal.SIGQUIT, signal.SIGTERM, 131),
                                          (signal.SIGINT, signal.SIGINT, -signal.SIGINT)):
             with self.subTest(signal=number):
                 flow = f"signal-{int(number)}"
@@ -3809,6 +3810,9 @@ exit $code
         output, errors = self.end_of(process)
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertTrue(all(self.is_live(self.tree_pid(folder, role)) for role in ("child", "grandchild")))
+        # A signal is handled some time after it was sent; only once both have ended is a missing file a proof.
+        (folder / "finish").touch()
+        self.assert_tree_gone(folder, ["child", "grandchild"])
         self.assertEqual(list(folder.glob("*.signal")), [])
 
     def test_a_normal_end_still_waits_for_a_background_process_that_holds_the_pipe(self):

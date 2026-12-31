@@ -40,7 +40,7 @@ SECRET_PATTERNS = [
 
 # Longest time in seconds for one scan of evidence or of pull request text; it is interrupted then and counts as refused.
 SCAN_SECONDS = 10
-STOP_GRACE_SECONDS = 5  # for tests to clean up after a timeout or a signal to af
+STOP_GRACE_SECONDS = 5  # for tests to clean up after a timeout or a signal to af, and then for the rest of their output
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # Only for evidence. Adding these to SECRET_PATTERNS would change `gate commit`. They find simple forms and can miss others.
 # The first part of a JWT is not searched whole: a text of many eyJ would take quadratic time.
@@ -154,7 +154,7 @@ def run_command(repo, command, timeout, env=None):
                 # The tests are in their own session, so Ctrl-C reaches them only from here.
                 stop_group(process.pid, STOP_GRACE_SECONDS, signal.SIGINT if signal.SIGINT in received[:1] else signal.SIGTERM)
                 process.wait()
-        reader.join(1)  # a process that left the group may hold the pipe for ever
+        reader.join(STOP_GRACE_SECONDS)  # ends with the output; a process that left the group may hold the pipe for ever
     finally:
         for number, handler in previous.items(): signal.signal(number, handler)
         if received: raise KeyboardInterrupt if received[0] == signal.SIGINT else SystemExit(128 + received[0])
