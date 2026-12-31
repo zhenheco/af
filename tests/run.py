@@ -61,6 +61,8 @@ def run_all(root, parts):
             index, code, counts, output = done.result()
             print(f"=== part {index + 1} of {parts} ===", flush=True)
             sys.stdout.buffer.write(output)
+            if output and not output.endswith(b"\n"):  # a part that ended early stops mid-line
+                sys.stdout.buffer.write(b"\n")
             sys.stdout.buffer.flush()
             if counts:
                 reports.append(counts)

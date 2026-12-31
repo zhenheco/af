@@ -114,6 +114,13 @@ class PartsTests(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines()[-1],
                                  f"5 of 7 tests ran in 3 parts: FAILED part 2 ({reason})")
 
+    def test_the_summary_has_its_own_line_after_a_part_that_ends_early(self):
+        self.write_tests({"test_1": "os._exit(0)"})
+        result, _, _ = self.run_suite("1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1],
+                         "0 of 0 tests ran in 1 parts: FAILED part 1 (exit 0, no report)")
+
     def test_tests_that_did_not_run_fail_the_suite(self):
         self.write_tests()
         with (self.copy / "tests/test_b.py").open("a") as file:
