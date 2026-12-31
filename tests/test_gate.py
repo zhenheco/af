@@ -3297,15 +3297,17 @@ exit $code
         self.pr_talk(tip, link)
         args = argparse.Namespace(tests="pass", reviews="pass", reviewed_head=None, owner_approved=True, flow_id="visual-slow")
         no_timer = argparse.Namespace(**{name: getattr(signal, name) for name in ("SIGINT", "SIGTERM")})
-        cases = (("took longer than 0.2 seconds", {"SCAN_SECONDS": 0.2, "JWT": self.ENDLESS}), ("cannot limit the time", {"signal": no_timer}))
-        for cause, changes in cases:
+        again = ("run the same gate command again", "another link", "af gate evidence --repo ", "--link URL")
+        elsewhere = ("run af gate from its command line on a system with SIGALRM, such as macOS or Linux",)
+        cases = (("took longer than 0.2 seconds", {"SCAN_SECONDS": 0.2, "JWT": self.ENDLESS}, again, elsewhere),
+                 ("cannot limit the time", {"signal": no_timer}, elsewhere, again))
+        for cause, changes, present, absent in cases:
             with self.subTest(cause=cause), mock.patch.multiple(gate, **changes), mock.patch.dict(os.environ, self.env, clear=True):
                 for result, status in (gate.evaluate(self.repo, args)[:2], gate.merge_flow(self.repo, args)):
                     self.assertEqual((status, result["decision"]), (2, "blocked"))
                     reason = result["reasons"][-1]
-                    for part in ("the stored evidence link could not be checked", cause, "run the same gate command again", "another link",
-                                 "af gate evidence --repo ", "--link URL"): self.assertIn(part, reason)
-                    self.assertNotIn("damaged", reason)
+                    for part in ("the stored evidence link could not be checked: ", cause, *present): self.assertIn(part, reason)
+                    for part in ("damaged", *absent): self.assertNotIn(part, reason)
                     self.assertNotIn(self.STALL, json.dumps(result))
                 self.assert_nothing_merged()
         # A credential stays damage, and so does the limit's plain error stay a RuntimeError for the other callers.

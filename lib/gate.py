@@ -319,6 +319,9 @@ def scan_text(text, where):
 class ScanLimit(RuntimeError):
     """A scan that took too long or could not be limited, so it says nothing about the text."""
 
+class NoScanTimer(ScanLimit):
+    """No timer can be set here, so the same scan fails again whatever the text is."""
+
 def within_limit(where, check, *args):
     """check(*args), interrupted after SCAN_SECONDS; a clock read afterwards would not stop a pattern that backtracks forever."""
     armed = True
@@ -327,7 +330,7 @@ def within_limit(where, check, *args):
     try:
         handler = signal.signal(signal.SIGALRM, stop)
     except (AttributeError, ValueError):  # no SIGALRM on this system, or not the main thread
-        raise ScanLimit(f"cannot limit the time of the scan of {where}, so it was not scanned and counts as refused") from None
+        raise NoScanTimer(f"cannot limit the time of the scan of {where}, so it was not scanned and counts as refused") from None
     started, timer = time.monotonic(), (0, 0)
     try:
         try:
@@ -697,6 +700,9 @@ def newest_visual_evidence(records, head, again):
         if record["head"] == head:
             try:
                 if not visual_record_intact(directory, record): return None, damaged
+            except NoScanTimer as exc:
+                return None, (f"the stored evidence link could not be checked: {exc}; "
+                              "run af gate from its command line on a system with SIGALRM, such as macOS or Linux")
             except ScanLimit as exc:
                 return None, (f"the stored evidence link could not be checked: {exc}; run the same gate command again; "
                               f"if it happens again, record the evidence again with another link: {again}")
