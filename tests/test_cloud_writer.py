@@ -408,8 +408,8 @@ class CloudFixture(unittest.TestCase):
                       "raise SystemExit(cloud_writer.main())")
 
     def out_of_time(self, when="unfinished"):
-        """Return a runner whose clock passes the deadline at an event, however slow the machine is: once a fetched
-        transcript was "unfinished", or once the client that submits has "started"."""
+        """Return a runner whose clock stands still until an event and then is exactly --timeout later, however slow the
+        machine is: once a fetched transcript was "unfinished", or once the client that submits has "started"."""
         return self.patched("import time, types\nfrom pathlib import Path\n"
                             f"calls = Path({str(self.fake / 'calls.jsonl')!r})\n"
                             "real, unfinished = cloud_writer.finished, []\n"
@@ -422,8 +422,9 @@ class CloudFixture(unittest.TestCase):
                             "    return any(line.startswith('{\"kind\": \"cloud\"') and line.endswith('\\n') for line in lines)\n"
                             f"late = {'started' if when == 'started' else 'lambda: unfinished'}\n"
                             "cloud_writer.finished = finished\n"
+                            "start, timeout = time.monotonic(), float(sys.argv[sys.argv.index('--timeout') + 1])\n"
                             "cloud_writer.time = types.SimpleNamespace(\n"
-                            "    sleep=time.sleep, monotonic=lambda: time.monotonic() + (3600 if late() else 0))")
+                            "    sleep=time.sleep, monotonic=lambda: start + timeout if late() else start)")
 
     def af(self, *args):
         return [sys.executable, str(ROOT / "lib/af.py"), *map(str, args)]
@@ -814,10 +815,12 @@ class CloudWriterTests(CloudFixture):
         process.stdin.write("do it")
         process.stdin.close()
         process.stdin = None
-        end = time.monotonic() + 30
-        while not ready() and time.monotonic() < end: time.sleep(0.02)
-        process.terminate()
-        stdout, stderr = process.communicate(timeout=30)
+        self.addCleanup(process.kill)  # does nothing once the process has ended
+        try:
+            self.wait_for(ready, process)
+        finally:  # SIGTERM also when the event never came: the writer then stops its client
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=30)
         self.assertEqual(self.parsed(process.returncode, stdout, stderr)["status"], "interrupted")
 
     def test_sigterm_during_submission_keeps_the_record(self):
@@ -2612,13 +2615,13 @@ class QuotaTests(CloudFixture):
 
     def test_the_task_is_sent_with_one_recent_row_of_the_login_and_its_team(self):
         row = self.quota_row
-        utc = datetime.now(timezone.utc).isoformat()
-        for name, rows in (
-                ("beside other accounts", [row(provider="codex"), row(user="someone@example.invalid · Other Crew"), row()]),
-                ("deferred", [row(readDeferred=True)]), ("almost 5 minutes", [row(readAt=ago(270))]),
-                ("Z", [row(readAt=utc.replace("+00:00", "Z"))])):
+        for name, rows in (  # built just before each run, so no readAt ages during the runs before it
+                ("beside other accounts", lambda: [row(provider="codex"), row(user="someone@example.invalid · Other Crew"),
+                                                   row()]),
+                ("deferred", lambda: [row(readDeferred=True)]), ("almost 5 minutes", lambda: [row(readAt=ago(270))]),
+                ("Z", lambda: [row(readAt=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))])):
             with self.subTest(name=name):
-                self.quota(*rows)
+                self.quota(*rows())
                 sent = len(self.calls())
                 self.assertEqual((self.run_cloud()["status"], len(self.calls())), ("applied", sent + 1))
                 for path in (*self.job.parent.rglob("*"), *self.upload.parent.rglob("*")):
