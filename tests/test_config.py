@@ -540,6 +540,19 @@ af.config.json""".splitlines()
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "visual_evidence"):
                 load_config(self.write_json(self.base / "v.json", {"visual_evidence": value}), env=self.env)
 
+    def test_visual_evidence_refuses_a_pattern_that_can_never_match(self):
+        load = lambda config: load_config(self.write_json(self.base / "v.json", config), env=self.env)[0]
+        for pattern in ("./src/**", "!./src/**", "./", "/", "!/", "/  ", "!/ "):
+            for paths in ([pattern], ["ui/", pattern]):
+                with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, r"^visual_evidence\.paths"):
+                    load({"visual_evidence": {"paths": paths}})
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, r"^visual_evidence\.paths: .* can never match"):
+                load({"visual_evidence": {"paths": ["ui/", pattern]}})
+            for field in ("high_risk_paths", "owner_approval_paths"):
+                self.assertEqual(load({field: [pattern]})[field], [pattern])
+        for paths in (["src/ui/**/*.tsx", "!src/ui/**/*.test.tsx"], ["/src/ui/"], ["/**"], ["ui/", "#./note"], [".github/"], ["../x"], ["/\\ "]):
+            with self.subTest(paths=paths): self.assertEqual(load({"visual_evidence": {"paths": paths}}), {"visual_evidence": {"paths": paths}})
+
     def test_visual_evidence_is_not_inherited_and_its_absence_changes_nothing(self):
         raw = {"auto_merge": True, "tests": {"full": "true"}}
         self.write_json(self.global_config, {"visual_evidence": {"paths": ["ui/"]}})
