@@ -36,7 +36,7 @@ class LauncherTests(unittest.TestCase):
                         "import unittest\nfrom pathlib import Path\n\nclass Tiny(unittest.TestCase):\n"
                         f"    def test_it(self):\n        Path({str(ran)!r}).touch()\n        self.assertTrue({passes})\n")
                     result = subprocess.run([str(copy / "scripts/ci.sh")], cwd=temp_dir, text=True,
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     self.assertEqual((result.returncode == 0, ran.exists()), (passes, True), result.stdout)
 
 
@@ -63,7 +63,7 @@ class PartsTests(unittest.TestCase):
 
     def run_suite(self, jobs=None, script="tests/run.sh"):
         self.log.unlink(missing_ok=True)
-        env = {key: value for key, value in os.environ.items() if key != "AF_TEST_JOBS"}
+        env = {key: value for key, value in os.environ.items() if key not in ("AF_TEST_JOBS", "PYTHONUNBUFFERED")}
         if jobs is not None:
             env["AF_TEST_JOBS"] = jobs
         result = subprocess.run(["bash", str(self.copy / script)], cwd=self.copy.parent, env=env, text=True,
@@ -167,6 +167,11 @@ class PartsTests(unittest.TestCase):
         result, _, _ = self.run_suite()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("last words", result.stdout)
+
+    def test_parts_do_not_unbuffer_the_python_children_of_the_tests(self):
+        self.write_tests({"test_1": "self.assertIsNone(os.environ.get('PYTHONUNBUFFERED'))"})
+        result, _, _ = self.run_suite()
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_no_tests_is_a_failure(self):
         result, _, _ = self.run_suite()

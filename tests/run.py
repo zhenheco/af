@@ -42,9 +42,9 @@ def run_part(index, parts, report):
 def start_part(root, index, parts):
     home, log, report = root / f"{index}", root / f"{index}.log", root / f"{index}.json"
     home.mkdir()
-    env = dict(os.environ, HOME=str(home), PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+    env = dict(os.environ, HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
     with log.open("wb") as output:
-        code = subprocess.run([sys.executable, __file__, "--part", str(index), str(parts), str(report)],
+        code = subprocess.run([sys.executable, "-u", __file__, "--part", str(index), str(parts), str(report)],
                               env=env, stdout=output, stderr=subprocess.STDOUT).returncode
     try:
         counts = json.loads(report.read_text())
