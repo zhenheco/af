@@ -108,4 +108,4 @@ These gates let an agent run, verify, fix and re-verify without a human, with ha
 
 ## Commands and validation
 
-Commands: `doctor`; `worktree create|remove`; `state start|advance|complete|stop|status|resume|add-steps`; `select`; `dispatch`; `gate test|evidence|commit|decide|merge`; `repair`; `decision`; `reflect`; and `cleanup`. Run the offline suite with `bash tests/run.sh`; `scripts/ci.sh` is the entry the af gate uses and runs the same suite.
+Commands: `doctor`; `worktree create|remove`; `state start|advance|complete|stop|status|resume|add-steps`; `select`; `dispatch`; `gate test|evidence|commit|decide|merge`; `repair`; `decision`; `reflect`; and `cleanup`. Run the offline suite with `bash tests/run.sh`; `scripts/ci.sh` is the entry the af gate uses and runs the same suite. The suite runs in 3 parts at once; `AF_TEST_JOBS` changes that (1 = one after another).
