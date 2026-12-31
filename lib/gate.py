@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import unquote, unquote_plus, urlsplit
 
@@ -36,21 +37,47 @@ SECRET_PATTERNS = [
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 AUTHORIZATION = re.compile(r"""(?i)(\bauthorization[\\"']*\s*[:=][\s\\"']*)?\b(bearer|basic)[ \t]+([a-z0-9._~+/=-]+)""")
 REDACTED = re.compile(r"(?i)[*•….x\s-]*|(?:<[a-z _-]*>|\[[a-z _-]*\]|\$?\{+[a-z _-]*\}+|redacted|hidden|masked|removed|filtered|deleted)"
-                      r"|null|none|nil|undefined|true|false|(?-i:\$[A-Z_]+)")
+                      r"|null|none|nil|undefined|true|false|(?-i:\$[A-Z_]+|process\.env\.[A-Z0-9_]+)")
 # Words that follow Bearer or Basic in prose, and names such as YOUR_ACCESS_TOKEN that stand for a value.
 AUTHORIZATION_WORD = re.compile(r"(?i)(?:(?:your|my|the|access|refresh|id|api|auth)[_-]?)*(?:tokens?|key)\.?"
                                 r"|auth|authentication|authorization|credentials?|headers?|scheme")
-# For JSON keys, name=value and name: value fields, and URL parameters. Compared without - and _, in lower case.
-CREDENTIAL_NAMES = set("""token accesstoken refreshtoken idtoken authtoken xauthtoken privatetoken sessiontoken bearertoken csrftoken xcsrftoken
-    xsrftoken xxsrftoken apikey xapikey secret clientsecret secretkey secretaccesskey awssecretaccesskey privatekey password passwd passphrase pwd
-    sig signature session sessionid jsessionid phpsessid sid xamzsignature xamzsecuritytoken xgoogsignature""".split())
+# For JSON keys, name=value and name: value fields, and URL parameters. Compared by the end of the name, in lower case and
+# without separators, so DB_PASSWORD and X-Goog-Security-Token count and max_tokens or token_type do not.
+PASSWORD_NAME = re.compile(r"(?:password(?:confirm(?:ation)?)?|passwd|pwd|passphrase|passcode|(?:db|user|smtp)pass)[0-9]*\Z")
+CREDENTIAL_NAME = re.compile(PASSWORD_NAME.pattern + r"|(?:token|secret|(?:api|secret|access|private|auth|account|encryption|signing)key"
+                             r"|secretkeybase|signature|sess(?:ion)?id)[0-9]*\Z|\A(?:sig|sid|session|csrf|xsrf|jwt)\Z")
 # The backslashes before the quotes allow JSON inside a JSON string, where \n or \u0026 (&) can stand right before a name.
-FIELD = re.compile(r"""(?<![\w%-])(?:(?<=\\)(?:u0026|[nrt]))?([\w%-]+)(\\*["']\s*|[ \t]*)(=>|[:=])(\s*)""")
+FIELD = re.compile(r"""(?<![\w%-])(?:(?<=\\)(?:u0026|[nrt]))?([\w%-]+)((?:\\*["'])?\][ \t]?(?==(?!=))|\\*["']\s*|\*\*[ \t]*|`[ \t]*|[ \t]*)(=>|:=|[:=：])((?:\*\*(?=\s))?\s*)""")
 # The closing quote may be missing in cut-off output. A list, an object or a placeholder with spaces is no value.
 FIELD_VALUE = re.compile(r"""(\\*["'])((?:(?!\1)[^\n]){1,500})|([<\[{][^\s"'<>\[\]{},:]{1,500}[>\]}]|[^\s"'\\&;,<\[{][^\s"'\\&;,#]{0,500})""")
-COOKIES = re.compile(r"""(?i)cookie["'\\]*\s*[:=]\s*(?:\[[^\]]*|(\\*["'])(?:(?!\1)[^\n])*|[^\n]*)""")
+COOKIES = re.compile(r"""(?i)(?:cookie["'\\]*\s*[:=]|--cookie\s|<cookie\s|(?<=\s)-b\s)\s*(?:\[[^\]]*|(\\*["'])(?:(?!\1)[^\n])*|[^\n]*)""")
 COOKIE = re.compile(r"""([^\s=;,:"'\\\[]+)=\\*"?(<[^<>;\n]*>|[^\s;,"'\\]*)""")
-COOKIE_SECRET = re.compile(r"(?i)session|sid|token|auth|jwt|csrf|secret")
+# sid counts as a word of its own (also with Google's prefixes, as in __Secure-3PSID), so sidebar and classid do not.
+COOKIE_SECRET = re.compile(r"(?i)session|sess_?id|(?:\A|[^a-z0-9])(?:sess|(?:[0-9]p)?(?:[hsl]|s?api)?sid)(?![a-z0-9])"
+                           r"|token(?!_?(?:type|count)\b)|auth(?!or(?!i[sz])|enticate)|jwt|csrf|secret")
+# A cookie file as curl writes it: domain, flag, path, flag, expiry, name and value.
+COOKIE_FILE = re.compile(r"(?m)^[^\t\n]+\t(?:TRUE|FALSE)\t[^\t\n]*\t(?:TRUE|FALSE)\t[0-9]+\t([^\t\n]+)\t([^\t\n]+)")
+SCHEME = re.compile(r"(?i)bearer|basic|token|api-?key|key|digest|negotiate|ntlm|hawk|oauth|dpop|hmac|signature|aws4-hmac-sha256")
+AUTHORIZATION_HEADER = re.compile(r"""(?i)authorization(?:[\\"']*[ \t]*(?:=>|[:=])|\\*["'][ \t]*(,))[ \t\\"'`]*"""
+                                  r"""(?=([^\s"'`\\,;]+)(?:[ \t]+([^\s"'`\\,;]+))?([^\n]{0,1000}))""")
+AUTHORIZATION_PARAMETER = re.compile(r"""([\w-]+)=\\*"?([^\s"',\\]*)""")
+PLAIN_PARAMETER = re.compile(r"(?i)username|credential|realm|uri|algorithm|qop|nc|nonce|opaque|charset|signedheaders|headers|version|keyid|id|ts|created|expires"
+                             r"|oauth_(?:version|nonce|timestamp|signature_method)")
+AUTHORIZATION_STATUS = re.compile(r"(?i)(?:is|was|not|expired|missing|invalid|valid|required|accepted|rejected|failed|revoked|refreshed|ok|sent|added|removed|found)\W*")
+USER_INFO = re.compile(r""":(?:\\?/){2}([^\s/:@?#"'<>\\]{0,200})(?::([^\s/@?#"'<>\\]{1,500}))?@""")
+FLAG = re.compile(r"(?<![\w-])--?([a-zA-Z][\w-]*)[ \t]+(?!-)")
+USER_FLAG = re.compile(r"""\s(?:-[a-zA-Z]{0,9}[uU]|--(?:proxy-)?user)[ \t=]*["']?([^\s:"']{0,200}):([^\s"']*)""")
+# Browser automation: fill('#name', 'value'), getByLabel('Name').fill('value'), fill "#name" "value".
+TYPES = r"(?:fill(?:_in)?|type|press_?sequentially|send_?keys|set_?value|val|(?:insert|input|enter)_?text|to_?have_?value)"
+TYPED = re.compile(rf"""(?i)(?P<verb>\b{TYPES}[\s(]{{1,5}})?(?:\b\w{{1,20}}\s?[=:]\s?)?(?P<q>\\{{0,4}}["'`])"""
+                   r"""(?=(?P<label>(?:(?!(?P=q))(?:\\.|[^\n])){1,120})(?P=q)"""
+                   rf"""(?:(?P<list>\s{{0,20}},\s{{0,20}}|[ \t]{{1,9}})|(?:,\s?\{{[^{{}}\n]{{0,60}}\}})?[\s}}\])]{{0,9}}(?:\.\w{{1,30}}\([^()\n]{{0,30}}\)){{0,3}}\.(?:{TYPES}\(|value\s?=(?!=))\s{{0,20}})"""
+                   r"""(?:\w{1,20}\s?[=:]\s?)?(?P<q2>\\{0,4}["'`])(?P<value>(?:(?!(?P=q2))[^\n]){1,500}))""")
+# An accessibility snapshot: textbox "Name" [ref=e1]: value
+SNAPSHOT = re.compile(r"""\\?"([^"\n\\]{1,200})\\?"(?: \[[^\]\n]{1,60}\]){1,9}: *(?=["']?([^\s"']+))""")
+# Objects, calls and HTML tags that hold a name and its value apart, such as cookies exported by a browser.
+PARTS = re.compile(r"""(?i)(?<![\w-])(?P<k>\\{0,9}["']|)(?P<key>name|id|key|field|label|element|selector|value|text)(?P=k)\s{0,9}(?:=>|[:=])\s{0,20}"""
+                   r"""(?P<q>\\{0,9}["'`])(?=(?P<content>(?:(?!(?P=q))[^\n])*))|(?P<open>[{(\[]|<(?=[a-z]))|(?P<close>[})\]]|(?<![=-])>)""")
 
 def git_paths(repo, *args):
     output = git(repo, *args).stdout
@@ -279,8 +306,24 @@ def is_credential(header, scheme, value):
         return ":" in decoded and decoded.isprintable()
     return is_opaque(value)
 
+def normalised(name):
+    return re.sub(r"[\W_]", "", unquote_plus(name)).lower()
+
 def names_credential(name):
-    return re.sub(r"[-_\s/!]", "", unquote_plus(name)).lower() in CREDENTIAL_NAMES
+    return bool(CREDENTIAL_NAME.search(normalised(name)) or re.search(r"(?i)[-_.]si[dg]\Z", name))
+
+def labels_credential(label):
+    """names_credential for a selector or label, such as #password-input or Password field."""
+    return names_credential(re.sub(r"(?i)[\W_]*(?:input|field|(?:text)?box)?\W*\Z", "", label[:500]))
+
+def is_odd_word(value):
+    """Whether a word looks like a password: a digit, a symbol inside or mixed case inside."""
+    core = re.sub(r"\A\W+|\W+\Z", "", value)
+    return (re.search(r"[0-9]|[!-&(-/:-@\[-`{-~]", core) is not None
+            or re.search(r"[A-Z]", core[1:]) is not None and re.search(r"[a-z]", core) is not None)
+
+def has_letter_and_digit(value):
+    return re.search(r"[A-Za-z]", value) is not None and re.search(r"[0-9]", value) is not None
 
 def is_secret_field(text, field):
     name, before, sign, after = field.groups()
@@ -288,16 +331,93 @@ def is_secret_field(text, field):
     # Only the values of credential names are read here, so a value that holds another field is still searched.
     found = FIELD_VALUE.match(text, field.end())
     if not found or is_redacted(value := found[2] or found[3]): return False
+    # .password:hover and #token::before are CSS.
+    if sign == ":" and not before + after and re.match(r":|(?:hover|focus|active|disabled|checked|invalid|valid|required|not|is|has|where|nth|first|last|"
+                                                      r"before|after|placeholder)(?![A-Za-z0-9])", value): return False
     # name: value and name = value also occur in prose and code, so there an ordinary word is no secret.
-    return bool(found[2]) or sign == "=" and not before + after or is_opaque(value)
+    if found[2] or sign == "=" and not before.removeprefix("]") + after or is_opaque(value): return True
+    if not PASSWORD_NAME.search(normalised(name)): return False
+    if re.compile(r"[0-9]{1,3}(?:\+|[-–][0-9]{1,3})? +[A-Za-z]").match(text, found.start()): return False  # 8 characters or more
+    return is_odd_word(value) or text.startswith("#", found.end()) and re.match(r"#\w", text[found.end():found.end() + 2]) is not None
+
+def is_authorization(listed, scheme, value, rest):
+    """Whether what follows an Authorization header name is a credential and not prose."""
+    known, value = SCHEME.fullmatch(scheme), value or ""
+    if not known:
+        if is_redacted(scheme): return False
+        if has_letter_and_digit(scheme) and (not value or is_opaque(scheme)) or not listed and is_opaque(scheme) and (
+                scheme.isalnum() or scheme.isdigit()): return True
+    if not value or re.match(r"\$\{|\$\(|\{\{|%[s(]", value): return False
+    if (parameter := re.match(r"([\w-]+)=(?!=)", value)) and (PLAIN_PARAMETER.fullmatch(parameter[1]) or not is_opaque(parameter[1])):
+        return any(not PLAIN_PARAMETER.fullmatch(name) and not is_redacted(content)
+                   for name, content in AUTHORIZATION_PARAMETER.findall(value + rest))
+    if is_redacted(value) or AUTHORIZATION_STATUS.fullmatch(value): return False
+    # Without a digit only a known scheme with nothing but one word after it is a header.
+    return has_letter_and_digit(value) or is_opaque(value) and not listed or known is not None and not re.match(r"[ \t]+\w", rest)
+
+def has_user_info(user, value):
+    return not is_redacted(value) if value else len(user) >= 20 and is_opaque(user) and not is_redacted(user)
+
+def is_secret_flag(text, flag):
+    if not names_credential(flag[1]): return False
+    found = FIELD_VALUE.match(text, flag.end())
+    if not found or is_redacted(value := found[2] or found[3]): return False
+    return bool(found[2]) or is_opaque(value) or has_letter_and_digit(value) or PASSWORD_NAME.search(normalised(flag[1])) is not None and is_odd_word(value)
+
+def is_curl_user(text, flag):
+    if "curl" not in text[max(flag.start() - 1000, 0):flag.start()]: return False
+    return not is_redacted(flag[2]) if flag[2] else len(flag[1]) >= 16 and is_opaque(flag[1])  # an API key can be the user
+
+def is_typed_secret(text, typed):
+    value = typed["value"]
+    if not labels_credential(typed["label"]) or is_redacted(value): return False
+    if not typed["list"] or typed["verb"]: return True
+    # Two strings in a call of unknown meaning, or just a list.
+    return text[:typed.start("q")][-1:] == "(" and has_letter_and_digit(value)
+
+def is_cookie_secret(name, value):
+    return (COOKIE_SECRET.search(name) or names_credential(name)) and not is_redacted(value)
+
+def has_split_secret(text):
+    """Whether an object, call or HTML tag has a credential name in one field and its value in another."""
+    pairs, opened, frames = {"}": "{", "]": "[", ")": "(", ">": "<"}, dict.fromkeys("{[(<", 0), []
+    for part in PARTS.finditer(text):
+        if part["open"]:
+            opened[part["open"]] += 1
+            frames.append([part["open"], False, False, False])  # a credential name, a value, a value that is no short number
+        elif part["close"]:
+            if not opened[pairs[part["close"]]]: continue
+            while (closed := frames.pop()[0]) != pairs[part["close"]]: opened[closed] -= 1
+            opened[closed] -= 1
+        elif frames:
+            key, content, frame = part["key"].lower(), part["content"], frames[-1]
+            if key in ("value", "text"):
+                if is_redacted(content) or key == "text" and (" " in content or not is_odd_word(content)): continue
+                frame[2], frame[3] = True, frame[3] or not (content.isdigit() and len(content) < 7)
+            elif labels_credential(content): frame[1] = True
+            elif key in ("name", "key") and not re.search(r"\s", content) and COOKIE_SECRET.search(content): frame[1] = frame[1] or "cookie"
+            if frame[1] is True and frame[2] or frame[1] and frame[3]: return True
+    return False
+
+def evidence_secret(text):
+    """The kind of credential in the text, or None."""
+    if JWT.search(text): return "jwt"
+    if (any(is_credential(*match.groups()) for match in AUTHORIZATION.finditer(text))
+            or any(is_authorization(*match.groups()) for match in AUTHORIZATION_HEADER.finditer(text))): return "authorization"
+    if (any(is_cookie_secret(*pair) for match in COOKIES.finditer(text) for pair in COOKIE.findall(match[0]))
+            or any(is_cookie_secret(*pair) for pair in COOKIE_FILE.findall(text))): return "cookie"
+    if any(has_user_info(*match.groups()) for match in USER_INFO.finditer(text)): return "url-credential"
+    if (any(is_secret_field(text, match) for match in FIELD.finditer(text)) or has_split_secret(text)
+            or any(labels_credential(label) and not is_redacted(value) and is_odd_word(value) for label, value in SNAPSHOT.findall(text))):
+        return "credential-field"
+    if (any(is_secret_flag(text, match) for match in FLAG.finditer(text))
+            or any(is_curl_user(text, match) for match in USER_FLAG.finditer(text))): return "credential-flag"
+    return "typed-credential" if any(is_typed_secret(text, match) for match in TYPED.finditer(text)) else None
 
 def scan_evidence_text(text, where):
     scan_text(text, where)
-    found = ("jwt" if JWT.search(text) else
-             "authorization" if any(is_credential(*match.groups()) for match in AUTHORIZATION.finditer(text)) else
-             "cookie" if any(COOKIE_SECRET.search(name) and not is_redacted(value)
-                             for match in COOKIES.finditer(text) for name, value in COOKIE.findall(match[0])) else
-             "credential-field" if any(is_secret_field(text, match) for match in FIELD.finditer(text)) else None)
+    # A URL inside a URL is percent-encoded.
+    found = evidence_secret(text) or (evidence_secret(plain) if (plain := unquote(text)) != text else None)
     if found: raise RuntimeError(f"secret pattern {found} found in {where}")
 
 def scan_added_lines(repo):
@@ -396,10 +516,11 @@ def media_suffix(path):
 
 def is_steps_text(content):
     try:
-        text = content.decode()
+        text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
         return False
-    return bool(text.strip()) and "\0" not in text
+    # Letters, digits, punctuation or symbols; the listed ones have no glyph.
+    return "\0" not in text and any(unicodedata.category(char)[0] in "LNPS" and char not in "\u115f\u1160\u2800\u3164\uffa0" for char in text)
 
 def check_link(link):
     """Refuse a link that is not a plain web address or that carries a credential, without repeating it."""
@@ -499,20 +620,32 @@ def visual_record_intact(directory, record):
 FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 VISUAL_RECORD = re.compile(r"visual-evidence-[0-9]{8}T[0-9]{12}Z")
 
+def visual_records(root, flow_id):
+    """Record directories, newest first."""
+    return [path for path in sorted(evidence_directory(root, flow_id).glob("visual-evidence-*"), reverse=True)
+            if VISUAL_RECORD.fullmatch(path.name) and path.is_dir()]
+
 def visual_evidence(root, worktree, flow_id, head):
     """(proof from the newest record at `head`, None), or (None, why there is none and the command to run)."""
     again = (f"operate the screen at {head[:12]}, then run af gate evidence --repo {shlex.quote(str(worktree))} "
              f"--flow-id {flow_id} --media FILE [FILE ...] --steps FILE --link URL")
+    # Hashing large files takes time, and a record published meanwhile is the one that counts.
+    for _ in range(3):
+        records = visual_records(root, flow_id)
+        answer = newest_visual_evidence(records, head, again)
+        if visual_records(root, flow_id) == records: return answer
+    return None, f"the visual evidence keeps changing while it is checked: wait for af gate evidence to finish, or {again}"
+
+def newest_visual_evidence(records, head, again):
     damaged = f"the visual evidence is damaged: {again}"
     other = None
-    for directory in sorted(evidence_directory(root, flow_id).glob("visual-evidence-*"), reverse=True):
-        if not VISUAL_RECORD.fullmatch(directory.name) or not directory.is_dir(): continue
+    for directory in records:
         try:
-            record = read_run(directory / "record.json")
-        except RecursionError:
+            with open_regular(directory / "record.json") as stream: record = json.loads(stream.read().decode())
+        except (OSError, RecursionError, ValueError):
             record = None
         # An unreadable record may be the newest one of this head, so an older one does not replace it.
-        if record is None or not isinstance(record.get("head"), str) or not FULL_SHA.fullmatch(record["head"]): return None, damaged
+        if not isinstance(record, dict) or not isinstance(record.get("head"), str) or not FULL_SHA.fullmatch(record["head"]): return None, damaged
         if record["head"] == head:
             if not visual_record_intact(directory, record): return None, damaged
             return {"head": head, "link": record["link"], "path": str(directory)}, None
@@ -815,7 +948,9 @@ def has_link(text, link):
     # ASCII only: Chinese text or punctuation may follow a URL directly. A link that is not ASCII could go on with it.
     word = "A-Za-z0-9" if link.isascii() else r"\w"
     # Punctuation after the link ends a sentence, unless more of a URL follows it.
-    ends = rf"(?![.,:;!?')\]]*[{word}/#@$&(\[+=%\\_~*-])"
+    # After ASCII punctuation, as in 1?版本=2 or 1.中文, any other character may continue the URL; only closing CJK punctuation may follow.
+    ends = (rf"(?![.,:;!?')\]]*[{word}/#@$&(\[+=%\\_~*-])"
+            r"""(?![.,:;!?')\]]+[，。、；：！？”’」』）】》〉]*[^\s.,:;!?')\]，。、；：！？”’」』）】》〉"<>|`{}^])""")
     end = counted = opened = 0
     for token in LINK_TOKEN.finditer(text):
         gap, start, end = text[end:token.start()], token.start(), token.end()
@@ -834,8 +969,9 @@ def has_link(text, link):
         before = text[max(start - len(run) - 2, 0):start - len(run)]
         if re.search(r"""[A-Za-z0-9/=?&#%+@<]\Z|=["']\Z""", before): continue
         # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
-        closed = f"(?:{re.escape(run[::-1])})?"
-        if re.compile(rf"{closed}(?:\){ends}|\s)" if before.endswith("(") else closed + ends).match(text, start + len(link)): return True
+        # _ before a letter of any language closes nothing.
+        closed = rf"(?:{re.escape(run[::-1])}(?!(?<=_)\w))?"
+        if re.compile(rf"{closed}(?:{ends}\)|\s)" if before.endswith("(") else closed + ends).match(text, start + len(link)): return True
     return False
 
 def pr_link_problem(worktree, flow_id, pr, tip, link):
@@ -843,7 +979,9 @@ def pr_link_problem(worktree, flow_id, pr, tip, link):
     number = pr.get("number")
     try:
         answer = gh_json(worktree, "pr", "view", f"af/{flow_id}", "--json", "number,headRefOid,body,comments")
-        if not isinstance(answer, dict) or not isinstance(answer.get("number"), int) or not isinstance(answer.get("comments"), list):
+        # True == 1 in Python, so only the exact type proves the same number.
+        if (not isinstance(answer, dict) or type(answer.get("number")) is not int or type(number) is not int
+                or not isinstance(answer.get("comments"), list)):
             raise RuntimeError("unexpected pull request data from gh")
         texts = [answer.get("body"), *(item.get("body") if isinstance(item, dict) else None for item in answer["comments"])]
         if not all(isinstance(text, str) for text in texts): raise RuntimeError("unexpected pull request data from gh")

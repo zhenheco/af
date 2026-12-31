@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2792,6 +2794,199 @@ exit $code
                     self.assertNotIn("visual_evidence", report)
                     self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
                     self.assert_nothing_merged()
+
+    def gate_module(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        import gate
+        return gate
+
+    # Every form is one credential in ordinary step output; {} is its value.
+    LEAKS = {"names": ["DB_PASSWORD={}", "GITHUB_TOKEN={}", "NODE_AUTH_TOKEN={}", "STRIPE_SECRET_KEY={}", "AWS_SECRET_ACCESS_KEY={}", "PGPASSWORD={}",
+                       "export DB_PASSWORD='{}'", "https://x/1?api_token={}", "https://x/1?download_token={}", "https://x/1?a=b&share_token={}",
+                       "https://x/1#access_key={}", "https://x/1?X-Goog-Security-Token={}", '{"dbPassword": "{}"}', '{"stripe_secret_key":"{}"}',
+                       "DB_PASSWORD: {}", "spring.datasource.password={}", "user[password]={}", "user%5Bpassword%5D={}", "password_confirmation={}",
+                       'config["password"] = "{}"', "next=https%3A%2F%2Fy%2F%3Ftoken%3D{}", "PASSWORD_2={}", 'password := "{}"', "connect.sid={}"],
+             "unquoted": ["password: {}", "Password: {}", "password = {}", "DB_PASSWD: {}", '- textbox "Password": {}', '- textbox "Password" [ref=e12]: {}',
+                          "password:{}", "password: {}.", "**Password:** {}", "`password`: {}", "Password：{}"],
+             "authorization": ["Authorization: Token {}", "authorization: ApiKey {}", '"Authorization": "Token {}"', "-H 'Authorization: Token {}' -v",
+                               'Authorization: Digest username="ann", realm="x", response="{}"', "Authorization: Custom {}", "Authorization: Token token={}",
+                               "Authorization: AWS4-HMAC-SHA256 Credential=ann/x, SignedHeaders=host, Signature={}", "Proxy-Authorization: NTLM {}",
+                               "setRequestHeader('Authorization', 'Token {}')", '{\\"Authorization\\": \\"Token {}\\"}', "Authorization: {}"],
+             "cookie": ['{"name": "connect.sid", "value": "{}"}', '{"value": "{}", "domain": "x", "name": "sid"}', "{'name': 'PHPSESSID', 'path': '/', 'value': '{}'}",
+                        '[{"name": "theme", "value": "dark"}, {"name": "my_sid", "partitionKey": {"site": "x"}, "value": "{}"}]', "{ name: 'app_session', value: '{}' }",
+                        '{\\"name\\": \\"sid\\", \\"value\\": \\"{}\\"}', '{\n  "name": "auth",\n  "httpOnly": true,\n  "value": "{}"\n}',
+                        '{"text": "{\\"name\\": \\"sid\\", \\"value\\": \\"{}\\"}"}', "Cookie(name='sid', value='{}')", '<input name="csrf_token" value="{}">',
+                        '{"name": "Authorization", "value": "{}"}', '{"key": "refreshToken", "value": "{}"}', '{"element": "Password field", "ref": "e1", "text": "{}"}',
+                        "Cookie: my_sid={}", "Set-Cookie: PHPSESSID={}", "Set-Cookie: __Secure-3PSID={}", "cu" "rl -b laravel_session={} https://x/",
+                        "x.test\tFALSE\t/\tFALSE\t0\tapp_session\t{}"],
+             "url": ["postgres://ann:{}@db/x", "redis://:{}@cache:6379", "https://ann:{}@x/1", "https:\\/\\/ann:{}@x", "git clone https://ann:{}@x/r.git"],
+             "flags": ["login --password {}", "login --password '{}'", "login --password={}", "--db-password {}", "cu" "rl -u ann:{} https://x/", "curl -sSu 'ann:{}' x",
+                       "curl https://x/ \\\n  --user ann:{}"],
+             "browser": ["fill('#password', '{}')", 'fill("#password", "{}")', "page.type('#password', '{}')", "getByLabel('Password').fill('{}')",
+                         "getByLabel('Password', { exact: true }).fill('{}')", "getByRole('textbox', { name: 'Password' }).fill('{}')",
+                         "locator('#password').first().fill('{}')", "fill('input[name=\"password\"]', '{}')", 'fill("input[name=\\"password\\"]", "{}")',
+                         'find_element(By.ID, "password").send_keys("{}")', 'agent-browser fill "#password" "{}"', "enter('#password', '{}')",
+                         "[\"fill('#password', '{}')\", \"click\"]", "fill('#password-input', '{}')", "expect(getByLabel('Password')).toHaveValue('{}')",
+                         "fill_in 'Password', with: '{}'", "querySelector('#password').value = '{}'", '{"code": "fill(\\"#password\\", \\"{}\\")"}']}
+    OPAQUE_LEAKS = ["--token {}", "--token '{}'", "--api-key={}", "--api-key {}", "Authorization: {}", "GITHUB_TOKEN: {}", "Authorization: \"{}\""]
+
+    def test_evidence_scan_refuses_every_realistic_credential_form(self):
+        scan = self.gate_module().scan_evidence_text
+        short, opaque = "hun" + "ter2", "q7Rt" + "9Zk2" * 5
+        cases = [(form, value) for forms in self.LEAKS.values() for form in forms for value in (short, opaque)]
+        cases += [(form, opaque) for form in self.OPAQUE_LEAKS]
+        cases += [("password: {}", value) for value in ("correct" + "Horse", "correct-horse", "Hunter" + "Two", "p@ss", "123456", "hunt#er")]
+        cases += [("Authorization: Token {}", "sesame"), ("fill('#password', '{}')", "sesame"), ("https://ann:{}@x", "sesame")]
+        for form, value in cases:
+            for text in (form.replace("{}", value), "opened\n" + form.replace("{}", value) + "\nsaved it\n"):
+                with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "^secret pattern [a-z-]+ found in the text$"):
+                    scan(text, "the text")
+
+    def test_evidence_scan_passes_redacted_forms(self):
+        scan = self.gate_module().scan_evidence_text
+        for form in [form for forms in self.LEAKS.values() for form in forms] + self.OPAQUE_LEAKS:
+            for value in ("***", "<redacted>", "[REDACTED]", ""):
+                if value == "<redacted>" and form.startswith("<"): continue
+                with self.subTest(form=form, value=value): scan(form.replace("{}", value), "the text")
+
+    def test_evidence_scan_passes_ordinary_step_output(self):
+        scan = self.gate_module().scan_evidence_text
+        sha, uuid = hashlib.sha1(b"x").hexdigest(), "123e4567-e89b-42d3-a456-426614174000"
+        for text in (
+                "password: ok", "password: required", "Password: Changed", "Password: can't be blank", "Password: 8 characters or more", "Password: 已變更，請重新登入",
+                "tokens: 512", "max_tokens: 4096", "max_tokens=4096", '{"token_type": "Bearer", "token_count": "12"}', "password_hint=blue2", "token_count=12",
+                "Set-Cookie: sidebar=collapsed", "Set-Cookie: inside=yes1; aside=b2; classid=42", "Cookie: author=Ann2", "x --password-file /run/x1", "pass the --token option",
+                '{"name": "sidebar", "value": "open1"}', '[{"name": "theme", "value": "dark1"}, {"name": "sid", "value": "***"}]',
+                '{"name": "sid"}, {"value": "dark1"}', '{"name": "author", "value": "Ann2"}', '{"name": ":authority", "value": "x1.test"}', '{"name": "www-authenticate", "value": "Basic realm1"}',
+                '<input type="password" name="password">', '<input type="password" name="password" value="">', '<label for="password">Password:</label><input id="password">',
+                '<label>Password: <input type="password"></label>', 'label: "Password"', 'input[type="password"]:focus { color: #a1b2c3 }', 'input[type="password"]:focus{color:#a1b2c3}',
+                ".password:hover{color:red}", "#password:focus-visible { width: 12px }", "#token::before{content:'x1'}", "fill('#password', '***')", "fill('#password', '')",
+                "fill('#email', 'ann2@x.test')", "getByLabel('Password').click()", "expect(locator('#password')).toHaveAttribute('type', 'password')", '["password", "sha256", "oauth2"]',
+                "getByLabel('Email').fill('ann2@x.test')", "getByLabel('Password').fill(process.env.DB_PASSWORD)", '- textbox "Password" [ref=e12]', "waitFor('#password', 'visible')",
+                "authorization: request was accepted", "Authorization: header is required", "Authorization: Token expired", "Authorization: Digest realm=\"x\"",
+                "Access-Control-Allow-Headers: Authorization, Content-Type", '["Authorization", "Content-Type", "X-GitHub-Api-Version"]', "Authorization: Bearer ${accessToken}",
+                "http://localhost:3000/@vite/client", "https://x:8443/a?mail=ann@x.test", "git@github.com:ann/x.git", "ssh://git@github.com/ann/x.git", "https://ann:***@x/1",
+                "docker run -u 1000:1000 x", "git push -u origin main:main", "curl -u ann:*** https://x/", 'curl -u "$USER:$PASS" https://x/', "curl -sS -o out.json -w '%{http_code}' https://x/1",
+                f"commit {sha}\nAuthor: Ann <ann@x.test>\nDate:   Thu Dec 31 17:50:18 2026 +0800\n\n    fix: rename token field", f"index {sha[:7]}..{sha[7:14]} 100644",
+                f"{uuid} created at 2026-12-31T17:50:18.123Z", f'{{"id": "{uuid}", "name": "session list", "value": "3 items"}}',
+                "* Connected to x (127.0.0.1) port 443\n> GET /login HTTP/2\n> Accept: */*\n< HTTP/2 200\n< content-type: text/html; charset=utf-8\n< etag: \"33a64df5\"\n",
+                "Running 3 tests using 1 worker\n  ✓  1 [chromium] › login.spec.ts:12:3 › shows a wrong password message (1.2s)\n  3 passed (4.1s)\n",
+                "- heading \"Sign in\" [level=1] [ref=e2]\n- textbox \"Email\" [ref=e3]: ann2@x.test\n- textbox \"Password\" [ref=e4]\n- button \"Sign in\" [ref=e5]"):
+            with self.subTest(text=text): scan(text, "the text")
+
+    def test_evidence_scan_time_stays_linear_for_the_newer_forms(self):
+        scan = self.gate_module().scan_evidence_text
+        for part in ("authorization", "authorization: ", "authorization: a ", "authorization: digest a=\"", "'authorization', ", "://", "://a:", "://a:b", "-u ", "curl -u a", "--token ",
+                     "--password ", "-", "'", '"', "`", "'\"", "\\'", "\\\\", "fill(", "fill('", "fill('#a', ", "'password'", "'password' ", "('password',", "name='", 'name="a" ',
+                     "name", "{", "}", "{}", "<a", "<a>", "{<a", '{"name":"sid"', '{"value":"a1"', '"a" [', '"a" [b]', "\t", "a\tTRUE\t", "%25", "%", "token]=", "[", "cookie", " -b "):
+            with self.subTest(part=part):
+                started = time.process_time()
+                try: scan(part * (50_000 // len(part)), "the text")
+                except RuntimeError: pass
+                self.assertLess(time.process_time() - started, 1)
+
+    def test_newer_credential_forms_leave_no_trace_in_the_evidence_directory(self):
+        tree, _ = self.screen_flow("visual-forms")
+        self.disable_gitleaks()
+        value = "hun" + "ter2"
+        text = "\n".join(forms[0].replace("{}", value + str(number)) for number, forms in enumerate(self.LEAKS.values()))
+        for leak in (*text.split("\n"), text):
+            with self.subTest(leak=leak):
+                result = self.record_evidence(tree, "visual-forms", steps=self.evidence_file("leak", leak + "\n"))
+                self.assert_not_recorded(result, "visual-forms", "found in the --steps file")
+                self.assert_leaves_no_trace(result, "visual-forms", value)
+
+    def test_evidence_steps_of_invisible_characters_are_blank(self):
+        is_steps_text = self.gate_module().is_steps_text
+        for text in ("\ufeff", "\ufeff \n\t", "\ufeff\ufeff", "\u200b\u200c\u200d\u2060", " \u200b\n", "\u00ad\u200e\u202a", "\u3164", "\u3000\ufe0f", "\x1b\x07"):
+            with self.subTest(text=text): self.assertFalse(is_steps_text(text.encode()))
+        for text in ("\ufeffopened", "ok", "已開啟", "\u200b1", "✓", "."):
+            with self.subTest(text=text): self.assertTrue(is_steps_text(text.encode()))
+
+    def test_a_longer_url_with_other_characters_is_not_the_evidence_link(self):
+        has_link, link = self.gate_module().has_link, "https://proof.example/1"
+        for sign in "/#&=%;:@!$,.'*+-_~()[]?":
+            for more in ("版本=2", "版", "é", "，版", "」版"):
+                with self.subTest(sign=sign, more=more): self.assertFalse(has_link(f"see {link}{sign}{more}", link))
+        for text in ("({})版", "(see {})版", "_{}_版", "{}?.版", "{}??版", "{}?\u200b版", "{}?😀"):
+            with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
+        for text in ("{}?", "{}? 版本", "{}?\n版本", "{}版本", "{}，版本", "{}?」", "「{}?」 好", "{}.", "**{}**版本", "({}).", "\"{}?\"", "{}?</b>"):
+            with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
+
+    def test_the_pr_with_the_evidence_link_needs_a_whole_number(self):
+        gate = self.gate_module()
+        for number, answered, reason in ((1, True, "cannot read"), (True, 1, "cannot read"), (1, 1.0, "cannot read"), (1, 1, None)):
+            answer = {"number": answered, "headRefOid": "a" * 40, "body": self.LINK, "comments": []}
+            with self.subTest(number=number, answered=answered), mock.patch.object(gate, "gh_json", return_value=answer):
+                problem = gate.pr_link_problem(self.repo, "x", {"number": number}, "a" * 40, self.LINK)
+                self.assertIn(reason, problem) if reason else self.assertIsNone(problem)
+
+    def test_a_longer_link_in_the_pr_stops_both_kinds_of_evidence_merge(self):
+        tree, tip = self.screen_flow("visual-longer")
+        self.recorded(tree, "visual-longer")
+        self.pr_talk(tip, f"Proof: {self.LINK}?版本=2")
+        self.required_checks(contexts=["unit"])
+        for checks in ([], [self.check_run("unit", "IN_PROGRESS", None)]):
+            with self.subTest(checks=checks):
+                self.gh_pr(tip, checks)
+                self.assertIn("does not show the evidence link", self.gate_merge(tree, "visual-longer")[1]["reasons"][0])
+                self.assert_nothing_merged()
+
+    def test_a_record_json_that_is_no_regular_file_is_damaged_evidence(self):
+        tree, _ = self.screen_flow("visual-special")
+        stored = Path(self.recorded(tree, "visual-special")["path"]) / "record.json"
+        stored.rename(self.base / "record.json")
+        stored.symlink_to(self.base / "record.json")
+        self.assertIn("damaged", self.decide(tree, "visual-special")[1]["reasons"][0])
+        stored.unlink()
+        os.mkfifo(stored)
+        result = subprocess.run([str(ROOT / "bin/af"), "gate", "decide", "--repo", tree, "--flow-id", "visual-special", "--tests", "pass", "--reviews", "pass"],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertIn("damaged", json.loads(result.stdout)["reasons"][0])
+
+    def test_evidence_published_during_its_verification_stops_the_merge(self):
+        gate = self.gate_module()
+        real = gate.visual_record_intact
+        args = argparse.Namespace(tests="pass", reviews="pass", reviewed_head=None, owner_approved=False)
+        for pending in (False, True):
+            for nth in (1, 2):
+                with self.subTest(pending=pending, nth=nth):
+                    args.flow_id = flow = f"visual-race-{pending}-{nth}".lower()
+                    tree, tip = self.screen_flow(flow)
+                    if pending:
+                        self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)])
+                        self.required_checks(contexts=["unit"])
+                    stored, calls = Path(self.recorded(tree, flow)["path"]), []
+                    newer = stored.with_name("visual-evidence-99999999T000000000000Z")
+                    def verify(directory, record):
+                        calls.append(directory)
+                        intact = real(directory, record)
+                        if len(calls) == nth:
+                            shutil.copytree(stored, newer)
+                            (newer / "record.json").write_text(json.dumps({**record, "link": self.LINK + "/other"}))
+                        return intact
+                    self.gh_log.unlink(missing_ok=True)
+                    with mock.patch.object(gate, "visual_record_intact", verify), mock.patch.dict(os.environ, self.env, clear=True):
+                        result, status = gate.merge_flow(self.repo, args)
+                    self.assertTrue(newer.exists())
+                    self.assertEqual((status, result["decision"]), (2, "blocked"), result)
+                    self.assertIn("recorded again" if nth == 2 else "does not show the evidence link", result["reasons"][0])
+                    self.assert_nothing_merged()
+
+    def test_evidence_that_keeps_changing_blocks_instead_of_looping(self):
+        gate = self.gate_module()
+        tree, tip = self.screen_flow("visual-busy")
+        stored, calls = Path(self.recorded(tree, "visual-busy")["path"]), []
+        def verify(directory, record):
+            calls.append(directory)
+            shutil.copytree(stored, stored.with_name(f"visual-evidence-99999999T{len(calls):012}Z"))
+            return True
+        with mock.patch.object(gate, "visual_record_intact", verify):
+            proof, problem = gate.visual_evidence(self.repo, tree, "visual-busy", tip)
+        self.assertIsNone(proof)
+        self.assertIn("keeps changing", problem)
+        self.assertLess(len(calls), 10)
 
     def test_decide_returns_exit_two_for_failed_checks_and_zero_for_merge(self):
         worktree = self.create_flow("gate-exit-status")
