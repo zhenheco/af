@@ -34,9 +34,9 @@ Shell variables in the commands below: `R` is the repository (or the current wor
 
    The sweep removes completed flows, and closes then removes active flows whose merge is proven (an active flow only on a MERGED pull request, with its worktree clean and at the merged tip; cleanup only closes the record, the normal removal does the deleting); read `worktrees.closed` and `worktrees.skipped` and report both to the owner. It never touches dirty or unmerged flows. Skip the fetch when the repository has no `origin`.
 
-3. Create a unique flow ID. Keep the returned worktree `path` (this is `W`) and `base_sha`.
+3. Create a unique flow ID. Keep the returned worktree `path` (this is `W`) and `base_sha`. The flow starts at the remote's default branch, freshly fetched; without a remote, at the primary checkout's HEAD. When the remote cannot be used, it starts at the last fetched default branch, else at that HEAD. Read `base_from` and every `af: warning:` on stderr before you go on: they name an old start and local commits that are not included. To start elsewhere, add `--base <rev>` (resolved in `$R`, no network); a flow stacked on another needs `--base <branch>`.
 
-   In a Claude app worktree session, or any clean linked worktree that will host a single writer, reuse it. This switches it to `af/<id>` from its current HEAD, records the original branch, and sets the base of `af/<id>` to origin's default branch (`refs/remotes/origin/HEAD`, else the original branch's upstream, else none):
+   In a Claude app worktree session, or any clean linked worktree that will host a single writer, reuse it. This switches it to `af/<id>` at the same start, or at its current HEAD (with a warning) when HEAD has commits that are not in that start, records the original branch, and sets the base of `af/<id>` to the remote's default branch (else the original branch's upstream, else none). When the worktree moved forward, its dependencies may need to be installed again:
 
    ```sh
    af worktree create --repo "$R" --flow-id <id> --reuse-current
