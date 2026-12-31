@@ -2199,6 +2199,20 @@ exit $code
         names = [item["name"] for item in self.recorded(tree, "visual-kinds", media=media)["files"]]
         self.assertEqual(names, [f"media-{number}.{kind}" for number, kind in enumerate(samples, 1)] + ["steps.txt"])
 
+    def test_audio_is_no_evidence_but_every_video_brand_is(self):
+        tree, _ = self.screen_flow("visual-audio")
+        for brand in (b"M4A ", b"M4B ", b"M4P "):
+            with self.subTest(brand=brand):
+                audio = self.evidence_file("sound.mp4", b"\0\0\0\x18ftyp" + brand + b"\0\0\0\0mp42isom")
+                self.assert_not_recorded(self.record_evidence(tree, "visual-audio", media=[audio]), "visual-audio",
+                                         "--media file 1 is not a PNG, JPEG, GIF, WebP, MP4, MOV, HEIC, AVIF, Matroska or WebM file")
+        # Phones and screen recorders use many brands, also ones af does not know, and may list M4A as a compatible one.
+        brands = {b"isom": "mp4", b"mp42": "mp4", b"M4V ": "mp4", b"3gp5": "mp4", b"new1": "mp4", b"qt  ": "mov", b"avif": "avif"}
+        media = [self.evidence_file(f"video-{number}", b"\0\0\0\x18ftyp" + brand + b"\0\0\0\0M4A isom")
+                 for number, brand in enumerate(brands)]
+        names = [item["name"] for item in self.recorded(tree, "visual-audio", media=media)["files"]]
+        self.assertEqual(names, [f"media-{number}.{kind}" for number, kind in enumerate(brands.values(), 1)] + ["steps.txt"])
+
     def test_unusable_evidence_files_are_refused_and_leave_nothing_behind(self):
         tree, _ = self.screen_flow("visual-files")
         good = self.evidence_file("good.png", self.PNG)
@@ -2286,6 +2300,37 @@ exit $code
         stored = Path(self.recorded(tree, "visual-draft")["path"])
         stored.rename(stored.with_name("." + stored.name))
         self.assert_visual_blocked(tree, "visual-draft", "no visual evidence is recorded")
+
+    def test_only_directories_named_like_a_record_are_evidence(self):
+        tree, _ = self.screen_flow("visual-names-only")
+        stored = Path(self.recorded(tree, "visual-names-only")["path"])
+        for name in ("visual-evidence-notes.md", "visual-evidence-99999999T000000000000Z.md", "visual-evidence-99999999T000000000001Z"):
+            stored.with_name(name).write_text("notes\n")
+        stored.with_name("visual-evidence-old").mkdir()
+        result, report = self.decide(tree, "visual-names-only")
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"), report)
+        self.assertEqual(report["visual_evidence"]["path"], str(stored))
+        stored.with_name("visual-evidence-99999999T000000000002Z").mkdir()
+        self.assert_visual_blocked(tree, "visual-names-only", "damaged")
+
+    def test_deeply_nested_json_from_gh_blocks_the_evidence_merge(self):
+        tree, _ = self.screen_flow("visual-deep")
+        self.recorded(tree, "visual-deep")
+        (self.bin / "gh").rename(self.bin / "gh.real")
+        for query, reason in (("body,comments", "gh pr view returned invalid JSON"),
+                              ("statusCheckRollup*", "no open pull request at the tested tip")):
+            with self.subTest(query=query):
+                # Too long for an environment variable, so this gh writes it itself.
+                self.script_in_bin("gh", f"""#!/bin/sh
+case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self.bin}/gh.real' "$@";; esac
+""")
+                result = self.run_af("gate", "merge", "--repo", tree, "--flow-id", "visual-deep",
+                                     "--tests", "pass", "--reviews", "pass")
+                self.assertEqual((result.returncode, result.stderr), (2, ""))
+                report = json.loads(result.stdout)
+                self.assertEqual(report["decision"], "blocked")
+                self.assertIn(reason, report["reasons"][0])
+                self.assert_nothing_merged()
 
     def test_a_merge_needs_the_evidence_link_in_the_pr(self):
         tree, tip = self.screen_flow("visual-pr")
@@ -2412,6 +2457,17 @@ exit $code
         (self.bin / "gitleaks").unlink()
         self.disable_gitleaks()
         refused("visual-leaks", f"key {secret}\n", "secret pattern aws-access-key")
+
+    def test_steps_reach_the_evidence_directory_only_after_the_scan(self):
+        tree, _ = self.screen_flow("visual-unscanned")
+        steps, log = self.evidence_file("steps-output", "opened the page\n"), self.base / "scan"
+        directory = self.repo / ".git/.af/evidence/visual-unscanned"
+        # This scanner also changes the source, so only the scanned bytes may be stored.
+        self.script_in_bin("gitleaks", f"#!/bin/sh\n{{ echo scanned; grep -rl 'opened the page' '{directory}'; }} > '{log}'\n"
+                                       f"echo unscanned > '{steps}'\n")
+        stored = Path(self.recorded(tree, "visual-unscanned", steps=steps)["path"])
+        self.assertEqual(log.read_text(), "scanned\n")
+        self.assertEqual((stored / "steps.txt").read_text(), "opened the page\n")
 
     def test_gitleaks_scans_the_steps_and_the_link_with_the_project_rules(self):
         self.write_gate_config(**self.SCREEN)

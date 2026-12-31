@@ -329,6 +329,7 @@ def media_suffix(path):
     if start.startswith((b"GIF87a", b"GIF89a")): return "gif"
     if start[:4] == b"RIFF" and start[8:12] == b"WEBP": return "webp"
     if start[4:8] == b"ftyp":
+        if start[8:12] in (b"M4A ", b"M4B ", b"M4P "): return None  # audio only
         return {b"qt  ": "mov", b"heic": "heic", b"heix": "heic", b"mif1": "heic", b"avif": "avif"}.get(start[8:12], "mp4")
     if start.startswith(b"\x1a\x45\xdf\xa3"): return "webm" if b"webm" in start else "mkv"
     return None
@@ -344,13 +345,13 @@ def check_link(link):
         raise ValueError("the evidence link must be an http or https URL with a host, without whitespace, "
                          "control characters or user:password@")
 
-def scan_evidence(worktree, steps, text, link):
-    scan_text(text, "the --steps file")
+def scan_evidence(worktree, steps, link):
+    scan_text(steps.decode(), "the --steps file")
     scan_text(link, "the evidence link")
     if not shutil.which("gitleaks"): return
     with tempfile.TemporaryDirectory(prefix="af-evidence-scan-") as temp:
         git(temp, "init", "--template=", "-q")
-        shutil.copyfile(steps, Path(temp) / "steps.txt")
+        (Path(temp) / "steps.txt").write_bytes(steps)
         (Path(temp) / "link.txt").write_text(link + "\n")
         git(temp, "add", "-f", "--", "steps.txt", "link.txt")
         for name in (".gitleaks.toml", ".gitleaksignore"):
@@ -383,18 +384,22 @@ def record_visual_evidence(root, args):
             copy_input(source, copy, label)
             suffix = media_suffix(copy)
             if not suffix:
-                raise RuntimeError(f"{label} is not a PNG, JPEG, GIF, WebP, MP4, MOV, HEIC, Matroska or WebM file")
+                raise RuntimeError(f"{label} is not a PNG, JPEG, GIF, WebP, MP4, MOV, HEIC, AVIF, Matroska or WebM file")
             copy = copy.rename(copy.with_suffix(f".{suffix}"))
             files.append({"name": copy.name, "kind": "media", "sha256": file_sha256(copy)})
-        steps = draft / "steps.txt"
-        copy_input(args.steps, steps, "--steps file")
+        # A killed process must not leave unscanned steps in the evidence directory, so they enter it after the scan.
+        with tempfile.TemporaryDirectory(prefix="af-evidence-steps-") as temp:
+            copy_input(args.steps, Path(temp) / "steps.txt", "--steps file")
+            content = (Path(temp) / "steps.txt").read_bytes()
         try:
-            text = steps.read_bytes().decode()
+            text = content.decode()
         except UnicodeDecodeError:
             text = ""
         if not text.strip() or "\0" in text:
             raise RuntimeError("--steps file must be UTF-8 text that is not blank and has no NUL byte")
-        scan_evidence(worktree, steps, text, args.link)
+        scan_evidence(worktree, content, args.link)
+        steps = draft / "steps.txt"
+        steps.write_bytes(content)
         files.append({"name": steps.name, "kind": "steps", "sha256": file_sha256(steps)})
         write_record(draft / "record.json", {"head": head, "created_at": created.isoformat(), "link": args.link, "files": files})
         check_checkout()
@@ -415,6 +420,8 @@ def visual_record_intact(directory, record):
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         return False
 
+VISUAL_RECORD = re.compile(r"visual-evidence-[0-9]{8}T[0-9]{12}Z")
+
 def visual_evidence(root, worktree, flow_id, head):
     """(proof from the newest record at `head`, None), or (None, why there is none and the command to run)."""
     again = (f"operate the screen at {head[:12]}, then run af gate evidence --repo {shlex.quote(str(worktree))} "
@@ -422,6 +429,7 @@ def visual_evidence(root, worktree, flow_id, head):
     damaged = f"the visual evidence is damaged: {again}"
     other = None
     for directory in sorted(evidence_directory(root, flow_id).glob("visual-evidence-*"), reverse=True):
+        if not VISUAL_RECORD.fullmatch(directory.name) or not directory.is_dir(): continue
         try:
             record = read_run(directory / "record.json")
         except RecursionError:
@@ -637,7 +645,7 @@ def gh_json(worktree, *args):
     if result.returncode: raise RuntimeError(result.stderr.strip() or f"gh {' '.join(args[:2])} failed")
     try:
         return json.loads(result.stdout)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError(f"gh {' '.join(args[:2])} returned invalid JSON: {exc}") from exc
 
 def required_checks(worktree, base, repo="{owner}/{repo}"):
@@ -782,7 +790,7 @@ def merge_flow(root, args):
     view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json", PR_FIELDS)
     try:
         pr = json.loads(view.stdout) if view.returncode == 0 else None
-    except ValueError:
+    except (ValueError, RecursionError):
         pr = None
     rollup = pr.get("statusCheckRollup") or [] if isinstance(pr, dict) else None
     if (not isinstance(rollup, list) or not all(isinstance(item, dict) for item in rollup)
