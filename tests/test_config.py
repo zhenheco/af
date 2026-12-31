@@ -529,6 +529,24 @@ af.config.json""".splitlines()
         config, _ = load_config(self.write_json(self.base / "project.json", {}), env=self.env)
         self.assertNotIn("ci_evidence", config)
 
+    def test_visual_evidence_must_list_a_pattern_that_can_match(self):
+        for paths in (["ui/"], ["# screens", "ui/*.tsx", "!ui/*.test.tsx"], ["\\!odd"]):
+            config, _ = load_config(self.write_json(self.base / "v.json", {"visual_evidence": {"paths": paths}}), env=self.env)
+            self.assertEqual(config["visual_evidence"], {"paths": paths})
+        bad = [None, [], "ui/", {}, {"paths": ["ui/"], "extra": 1}]
+        bad += [{"paths": value} for value in (None, "ui/", {}, [], [""], [" "], ["ui/", " "], [1], ["ui/", None], ["a\nb"],
+                                               ["ui/\r"], ["ui/\0"], ["ui/", "a\0b"], ["!ui/"], ["# ui/"], ["#", "!x"])]
+        for value in bad:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "visual_evidence"):
+                load_config(self.write_json(self.base / "v.json", {"visual_evidence": value}), env=self.env)
+
+    def test_visual_evidence_is_not_inherited_and_its_absence_changes_nothing(self):
+        raw = {"auto_merge": True, "tests": {"full": "true"}}
+        self.write_json(self.global_config, {"visual_evidence": {"paths": ["ui/"]}})
+        config, _ = load_config(self.write_json(self.base / "project.json", raw), env=self.env)
+        self.assertEqual(config, raw)
+        self.assertEqual(config_digest(config), config_digest(raw))
+
     def test_independent_override_loads_and_changes_digest(self):
         role = lambda **extra: {"roles": {"big_review": [
             {"via": "host", "model": "claude-fable-5-2", "company": "Anthropic", **extra}]}}

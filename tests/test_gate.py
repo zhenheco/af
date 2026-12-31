@@ -1,10 +1,20 @@
+import argparse
+import contextlib
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import shutil
+import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -457,7 +467,9 @@ class GateCommandTests(unittest.TestCase):
                       "  'pr view') out=$FAKE_GH_VIEW_OUT err=$FAKE_GH_VIEW_ERR code=${FAKE_GH_VIEW_EXIT:-0}\n"
                       "    [ -z \"$FAKE_GH_VIEW_LATER\" ] || [ \"$(grep -c '^pr view' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_VIEW_LATER\n"
                       "    case \"$*\" in *' --json state') out=$FAKE_GH_STATE_OUT code=${FAKE_GH_STATE_EXIT:-0};;\n"
-                      "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};; esac;;\n"
+                      "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};;\n"
+                      "      *' --json number,headRefOid,body,comments') out=$FAKE_GH_TALK_OUT err=$FAKE_GH_TALK_ERR code=${FAKE_GH_TALK_EXIT:-0}\n"
+                      "        [ -z \"$FAKE_GH_TALK_LATER\" ] || [ \"$(grep -c 'body,comments$' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_TALK_LATER;; esac;;\n"
                       "  'api graphql') out=$FAKE_GH_GRAPHQL_OUT err=$FAKE_GH_GRAPHQL_ERR code=${FAKE_GH_GRAPHQL_EXIT:-0};;\n"
                       "  'api repos/{owner}/{repo}/branches/'*|'api repos/o/r/branches/'*) out=$FAKE_GH_BRANCH_OUT err=$FAKE_GH_BRANCH_ERR code=${FAKE_GH_BRANCH_EXIT:-0}\n"
                       "    [ -z \"$FAKE_GH_BRANCH_LATER\" ] || [ \"$(grep -c '/branches/main$' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_BRANCH_LATER;;\n"
@@ -2076,6 +2088,1242 @@ exit $code
         self.assertEqual(self.gh_calls(), [])
         result, report = self.gate_merge(worktree, "ci-no-remote")
         self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
+    LINK = "https://proof.example.invalid/1"
+    SCREEN = {"visual_evidence": {"paths": ["ui/**/*.tsx", "!ui/**/*.test.tsx"]}}
+
+    def screen_flow(self, flow_id, path="ui/home.tsx", local=False, **config):
+        """A flow with a full pass at its tip that changed `path` in a project whose screen files are ui/**/*.tsx."""
+        self.write_gate_config(**{**self.SCREEN, **config})
+        tree, tip = (self.local_flow if local else self.merge_flow)(flow_id, path)
+        self.pr_talk(tip, f"Proof: {self.LINK}")
+        return tree, tip
+
+    def pr_talk(self, tip, body="", comments=(), **extra):
+        self.env["FAKE_GH_TALK_OUT"] = json.dumps({"number": 7, "headRefOid": tip, "body": body,
+                                                   "comments": [{"body": text} for text in comments], **extra})
+
+    def evidence_file(self, name, content):
+        path = self.base / name
+        path.write_bytes(content if isinstance(content, bytes) else content.encode())
+        return path
+
+    def record_evidence(self, tree, flow_id, media=None, steps=None, link=LINK):
+        media = [self.evidence_file("shot.png", self.PNG)] if media is None else media
+        steps = self.evidence_file("steps-output", "opened the page\nsaved it\n") if steps is None else steps
+        return self.run_af("gate", "evidence", "--repo", tree, "--flow-id", flow_id,
+                           "--media", *media, "--steps", steps, "--link", link)
+
+    def recorded(self, tree, flow_id, **options):
+        result = self.record_evidence(tree, flow_id, **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def evidence_entries(self, flow_id):
+        """Everything in the flow's evidence directory that is or could become visual evidence, drafts included."""
+        directory = self.repo / ".git/.af/evidence" / flow_id
+        return [path.name for path in directory.iterdir() if "visual" in path.name] if directory.exists() else []
+
+    def assert_nothing_merged(self):
+        self.assertFalse([call for call in self.gh_calls() if call.startswith(("pr merge", "api graphql"))])
+
+    def assert_visual_blocked(self, tree, flow_id, reason, *extra):
+        """Both decide and merge refuse with the reason and the next command, and nothing is merged."""
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.gh_log.unlink(missing_ok=True)
+        for run in (lambda: self.decide(tree, flow_id), lambda: self.gate_merge(tree, flow_id, *extra)):
+            result, report = run()
+            self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+            self.assertIn(reason, report["reasons"][-1])
+            for part in ("af gate evidence --repo ", f"--flow-id {flow_id}", "--media", "--steps", "--link"):
+                self.assertIn(part, report["reasons"][-1])
+            self.assertNotIn("visual_evidence", report)
+            self.assertNotIn("merge", report)
+            self.assertEqual(result.stderr, "")
+        self.assert_nothing_merged()
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertTrue(tree.exists())
+
+    def assert_not_recorded(self, result, flow_id, reason):
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.evidence_entries(flow_id), [])
+
+    def test_a_screen_change_needs_evidence_at_the_tip(self):
+        for local in (False, True):
+            with self.subTest(local=local):
+                flow = f"visual-{local}".lower()
+                tree, tip = self.screen_flow(flow, local=local)
+                self.assert_visual_blocked(tree, flow, "no visual evidence is recorded")
+                recorded = self.recorded(tree, flow)
+                self.assertEqual((recorded["head"], recorded["link"]), (tip, self.LINK))
+                self.assertEqual([(item["name"], item["kind"]) for item in recorded["files"]],
+                                 [("media-1.png", "media"), ("steps.txt", "steps")])
+                stored = Path(recorded["path"])
+                self.assertEqual((stored / "media-1.png").read_bytes(), self.PNG)
+                self.assertEqual(sorted(path.name for path in stored.iterdir()), ["media-1.png", "record.json", "steps.txt"])
+                self.assertEqual(self.last_row(flow)[1:3] + self.last_row(flow)[4:], ["gate-evidence", "pass", tip])
+                proof = {"head": tip, "link": self.LINK, "path": recorded["path"]}
+                result, report = self.decide(tree, flow)
+                self.assertEqual((result.returncode, report["decision"], report["reasons"]), (0, "merge", []), result.stderr)
+                self.assertEqual((report["visual_evidence_paths"], report["visual_evidence"]), (["ui/home.tsx"], proof))
+                result, report = self.gate_merge(tree, flow)
+                self.assertEqual((result.returncode, report["merge"]), (0, "merged"), result.stdout)
+                self.assertEqual(report["visual_evidence"], proof)
+                talk = [call for call in self.gh_calls() if call.endswith("body,comments")]
+                self.assertEqual(len(talk), 0 if local else 2)
+
+    def test_changes_outside_the_screen_files_leave_every_answer_as_it_was(self):
+        """The same commit is judged with and without the setting; only the config digest may differ."""
+        answers = []
+        for config in ({}, self.SCREEN):
+            self.doCleanups()
+            self.setUp()
+            self.write_gate_config(**config)
+            tree, tip = self.merge_flow("visual-other")
+            result, report = self.decide(tree, "visual-other")
+            merged, merge_report = self.gate_merge(tree, "visual-other")
+            text = result.stdout + merged.stdout
+            answers.append((result.returncode, merged.returncode, self.gh_calls()[0],
+                            text.replace(tip, "TIP").replace(report["base"], "BASE")))
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(answers[0][:2], (0, 0))
+        self.assertNotIn("visual", answers[0][3])
+
+    def test_evidence_needs_the_setting_and_an_unchanged_config(self):
+        self.write_gate_config()
+        tree = self.create_flow("visual-off")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-off"), "visual-off", "visual_evidence is not configured")
+        self.write_gate_config(**self.SCREEN)
+        self.assert_not_recorded(self.record_evidence(tree, "visual-off"), "visual-off", "config changed since flow start")
+
+    def test_evidence_accepts_images_and_videos_by_their_leading_bytes(self):
+        tree, _ = self.screen_flow("visual-kinds")
+        samples = {"jpg": b"\xff\xd8\xff\xe0rest", "gif": b"GIF89arest", "webp": b"RIFF\x04\0\0\0WEBPVP8 ",
+                   "mp4": b"\0\0\0\x18ftypisom", "mov": b"\0\0\0\x14ftypqt  ", "heic": b"\0\0\0\x18ftypheic",
+                   "webm": b"\x1a\x45\xdf\xa3\x01\x42\x82\x84webm", "mkv": b"\x1a\x45\xdf\xa3\x01\x42\x82\x88matroska"}
+        media = [self.evidence_file(f"wrong-name-{kind}.txt", content) for kind, content in samples.items()]
+        names = [item["name"] for item in self.recorded(tree, "visual-kinds", media=media)["files"]]
+        self.assertEqual(names, [f"media-{number}.{kind}" for number, kind in enumerate(samples, 1)] + ["steps.txt"])
+
+    def test_audio_is_no_evidence_but_every_video_brand_is(self):
+        tree, _ = self.screen_flow("visual-audio")
+        for brand in (b"M4A ", b"M4B ", b"M4P "):
+            with self.subTest(brand=brand):
+                audio = self.evidence_file("sound.mp4", b"\0\0\0\x18ftyp" + brand + b"\0\0\0\0mp42isom")
+                self.assert_not_recorded(self.record_evidence(tree, "visual-audio", media=[audio]), "visual-audio",
+                                         "--media file 1 is not a PNG, JPEG, GIF, WebP, MP4, MOV, HEIC, AVIF, Matroska or WebM file")
+        # Phones and screen recorders use many brands, also ones af does not know, and may list M4A as a compatible one.
+        brands = {b"isom": "mp4", b"mp42": "mp4", b"M4V ": "mp4", b"3gp5": "mp4", b"new1": "mp4", b"qt  ": "mov", b"avif": "avif"}
+        media = [self.evidence_file(f"video-{number}", b"\0\0\0\x18ftyp" + brand + b"\0\0\0\0M4A isom")
+                 for number, brand in enumerate(brands)]
+        names = [item["name"] for item in self.recorded(tree, "visual-audio", media=media)["files"]]
+        self.assertEqual(names, [f"media-{number}.{kind}" for number, kind in enumerate(brands.values(), 1)] + ["steps.txt"])
+
+    def test_unusable_evidence_files_are_refused_and_leave_nothing_behind(self):
+        tree, _ = self.screen_flow("visual-files")
+        good = self.evidence_file("good.png", self.PNG)
+        empty, text = self.evidence_file("empty", b""), self.evidence_file("fake.png", "just text\n")
+        (self.base / "link").symlink_to(good)
+        fifo, folder = self.base / "fifo", self.base / "folder"
+        os.mkfifo(fifo)
+        folder.mkdir()
+        unusable = [empty, self.base / "missing", folder, self.base / "link", fifo, Path("/dev/null")]
+        cases = [{"media": [path]} for path in (*unusable, text)] + [{"media": [good, self.base / "missing"]}]
+        cases += [{"steps": path} for path in (*unusable, self.evidence_file("blank", " \n\t\n"), good,
+                                              self.evidence_file("nul", b"ok\0ok"), self.evidence_file("latin", b"caf\xe9"))]
+        for options in cases:
+            with self.subTest(options=options):
+                self.assert_not_recorded(self.record_evidence(tree, "visual-files", **options), "visual-files",
+                                         "--" + next(iter(options)))
+                self.assertEqual(self.last_row("visual-files")[1:3], ["gate-evidence", "fail"])
+        for options in (["--media", good], ["--steps", text], ["--media", good, "--steps", text]):
+            with self.subTest(options=options):
+                result = self.run_af("gate", "evidence", "--repo", tree, "--flow-id", "visual-files", *options)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("required", result.stderr)
+                self.assertEqual(self.evidence_entries("visual-files"), [])
+        self.assert_visual_blocked(tree, "visual-files", "no visual evidence is recorded")
+
+    def test_an_unusable_evidence_link_is_refused_without_repeating_it(self):
+        tree, _ = self.screen_flow("visual-link")
+        for link in ("", "x/hidden", "ftp://x/hidden", "https://", "https:///hidden", "https://x/hid den", "https://x/hidden\n",
+                     "https://x/hidden\x07", "https://me:hidden@x/1", "https://[::1/hidden", "https://x:hidden/1",
+                     "https://x/?access_token=hidden" + "a1" * 12):
+            with self.subTest(link=link):
+                result = self.record_evidence(tree, "visual-link", link=link)
+                self.assert_not_recorded(result, "visual-link", "link")
+                self.assertNotIn("hid", result.stdout + result.stderr + "".join(self.last_row("visual-link")))
+
+    def test_evidence_belongs_to_exactly_one_commit(self):
+        tree, _ = self.screen_flow("visual-commit")
+        self.recorded(tree, "visual-commit")
+        self.commit_file(tree, "visual-commit", "docs/more.md")
+        self.run_full(tree, "visual-commit")
+        self.gh_pr(git(tree, "rev-parse", "HEAD"))
+        self.assert_visual_blocked(tree, "visual-commit", "recorded for another head")
+        self.recorded(tree, "visual-commit")
+        self.assertEqual(self.decide(tree, "visual-commit")[1]["decision"], "merge")
+
+    def test_damaged_evidence_is_no_evidence(self):
+        tree, tip = self.screen_flow("visual-damage")
+        stored = Path(self.recorded(tree, "visual-damage")["path"])
+        backup = self.base / "backup"
+        shutil.copytree(stored, backup)
+        good = json.loads((stored / "record.json").read_text())
+        media, steps = good["files"]
+        def replace_with_symlink():
+            (stored / "media-1.png").unlink()
+            (stored / "media-1.png").symlink_to(backup / "media-1.png")
+        cases = {"changed": lambda: (stored / "media-1.png").write_bytes(self.PNG + b"!"),
+                 "deleted": lambda: (stored / "steps.txt").unlink(), "symlink": replace_with_symlink,
+                 "no record": lambda: (stored / "record.json").unlink(),
+                 "bytes": lambda: (stored / "record.json").write_bytes(b"\xff\xfe")}
+        texts = ["", "{", "[]", "null", "[" * 100000]
+        texts += [json.dumps({**good, **change}) for change in (
+            {"head": 5}, {"head": None}, {"link": ""}, {"link": 5}, {"link": None}, {"created_at": 1}, {"files": None},
+            {"files": {}}, {"files": []}, {"files": [1]}, {"files": [{}]}, {"files": [media]}, {"files": [steps]},
+            *({"files": [{**media, **bad}, steps]} for bad in (
+                {"name": "../" + stored.name + "/media-1.png"}, {"name": str(stored / "media-1.png")}, {"name": []},
+                {"name": ".."}, {"name": ""}, {"name": "a\0b"}, {"kind": []}, {"kind": "other"}, {"sha256": None})))]
+        cases.update({text[:300]: lambda text=text: (stored / "record.json").write_text(text) for text in texts})
+        for name, damage in cases.items():
+            with self.subTest(name=name):
+                shutil.rmtree(stored)
+                shutil.copytree(backup, stored)
+                damage()
+                result, report = self.decide(tree, "visual-damage")
+                self.assertEqual((result.returncode, report["decision"], result.stderr), (2, "blocked", ""))
+                self.assertIn("damaged", report["reasons"][0])
+        self.assert_visual_blocked(tree, "visual-damage", "damaged")
+        # An intact older record does not excuse a damaged newer one, and recording again repairs the flow.
+        shutil.copytree(backup, stored.with_name("visual-evidence-20000101T000000000000Z"))
+        self.assert_visual_blocked(tree, "visual-damage", "damaged")
+        self.recorded(tree, "visual-damage")
+        self.assertEqual(self.gate_merge(tree, "visual-damage")[1]["merge"], "merged")
+
+    def test_a_leftover_draft_is_not_evidence(self):
+        tree, _ = self.screen_flow("visual-draft")
+        stored = Path(self.recorded(tree, "visual-draft")["path"])
+        stored.rename(stored.with_name("." + stored.name))
+        self.assert_visual_blocked(tree, "visual-draft", "no visual evidence is recorded")
+
+    def test_only_directories_named_like_a_record_are_evidence(self):
+        tree, _ = self.screen_flow("visual-names-only")
+        stored = Path(self.recorded(tree, "visual-names-only")["path"])
+        for name in ("visual-evidence-notes.md", "visual-evidence-99999999T000000000000Z.md", "visual-evidence-99999999T000000000001Z"):
+            stored.with_name(name).write_text("notes\n")
+        stored.with_name("visual-evidence-old").mkdir()
+        result, report = self.decide(tree, "visual-names-only")
+        self.assertEqual((result.returncode, report["decision"]), (0, "merge"), report)
+        self.assertEqual(report["visual_evidence"]["path"], str(stored))
+        stored.with_name("visual-evidence-99999999T000000000002Z").mkdir()
+        self.assert_visual_blocked(tree, "visual-names-only", "damaged")
+
+    def test_deeply_nested_json_from_gh_blocks_the_evidence_merge(self):
+        tree, _ = self.screen_flow("visual-deep")
+        self.recorded(tree, "visual-deep")
+        (self.bin / "gh").rename(self.bin / "gh.real")
+        for query, reason in (("body,comments", "gh pr view returned invalid JSON"),
+                              ("statusCheckRollup*", "no open pull request at the tested tip")):
+            with self.subTest(query=query):
+                # Too long for an environment variable, so this gh writes it itself.
+                self.script_in_bin("gh", f"""#!/bin/sh
+case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self.bin}/gh.real' "$@";; esac
+""")
+                result = self.run_af("gate", "merge", "--repo", tree, "--flow-id", "visual-deep",
+                                     "--tests", "pass", "--reviews", "pass")
+                self.assertEqual((result.returncode, result.stderr), (2, ""))
+                report = json.loads(result.stdout)
+                self.assertEqual(report["decision"], "blocked")
+                self.assertIn(reason, report["reasons"][0])
+                self.assert_nothing_merged()
+
+    def test_a_merge_needs_the_evidence_link_in_the_pr(self):
+        tree, tip = self.screen_flow("visual-pr")
+        self.recorded(tree, "visual-pr")
+        def talk(**change):
+            return json.dumps({**json.loads(self.env["FAKE_GH_TALK_OUT"]), **change})
+        cases = [(talk(body=""), "gh pr comment 7 --body " + self.LINK), (talk(body=self.LINK + "0"), "gh pr comment 7"),
+                 (talk(number=8), "another pull request"), (talk(headRefOid="0" * 40), "another pull request"),
+                 *((text, "cannot read") for text in ("", "{", "[]", "null", talk(body=None), talk(comments=None),
+                   talk(comments={}), talk(comments=["x"]), talk(comments=[{"body": None}]), talk(number=None)))]
+        for pending in (False, True):
+            self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)] if pending else [])
+            self.required_checks(contexts=["unit"])
+            for answer, reason in cases:
+                for later in (False, True):
+                    with self.subTest(pending=pending, answer=answer, later=later):
+                        good, self.env["FAKE_GH_TALK_LATER"] = self.env["FAKE_GH_TALK_OUT"], answer if later else ""
+                        if later and not answer: continue
+                        if not later: self.env["FAKE_GH_TALK_OUT"] = answer
+                        self.gh_log.unlink(missing_ok=True)
+                        result, report = self.gate_merge(tree, "visual-pr", "--owner-approved")
+                        self.env.update(FAKE_GH_TALK_OUT=good, FAKE_GH_TALK_LATER="")
+                        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+                        self.assertIn(reason, report["reasons"][0])
+                        self.assertNotIn("merge", report)
+                        self.assert_nothing_merged()
+        self.env["FAKE_GH_TALK_EXIT"] = "1"
+        self.assertIn("cannot read", self.gate_merge(tree, "visual-pr")[1]["reasons"][0])
+        self.assert_nothing_merged()
+        self.env["FAKE_GH_TALK_EXIT"] = "0"
+        self.assertEqual(self.gate_merge(tree, "visual-pr")[1]["merge"], "auto")
+        self.gh_pr(tip)
+        self.pr_talk(tip, "no link here", ["first", f"[proof]({self.LINK})"])
+        self.assertEqual(self.gate_merge(tree, "visual-pr")[1]["merge"], "merged")
+
+    def test_failing_ci_is_reported_before_the_missing_link(self):
+        tree, tip = self.screen_flow("visual-ci")
+        self.recorded(tree, "visual-ci")
+        self.gh_pr(tip, [self.check_run(conclusion="FAILURE")])
+        self.pr_talk(tip)
+        self.assertIn("CI is failing", self.gate_merge(tree, "visual-ci")[1]["reasons"][0])
+        self.assertFalse([call for call in self.gh_calls() if call.endswith("body,comments")])
+
+    def test_the_evidence_link_must_match_whole(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import has_link
+        link = "https://x/1"
+        for text in ("{}", "[proof]({})", "[proof]({})and more", "<{}>", "see {}.", "see {}, then", "**{}**", "({}).", "`{}`",
+                     '<a href="{}">x</a>', "{}請看", "{}。", "證據：{}，完成", "{}）", "really {}?", "{}0 and {}", "|{}|", "a\n{}\nb",
+                     "_{}_", "*{}*", "~~{}~~", "證據**{}**。", "**_{}_**", "(**{}**)", "_{} is the proof_", "(see {}).", "{})",
+                     "**[proof]({})**", '[proof]({} "title")', "[proof](<{}>)", "[{}]({})", "({} and more)", "{}_ and _{}_", "_{}"):
+            with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
+        for text in ("", "{}0", "{}/2", "{}/", "{}?a=b", "{}.png", "{}#top", "{}-2", "{}_2", "{}%20", "{}&a", "{}...b", "{})b",
+                     "{}_", "{}~", "{}*", "{}**", "[proof]({}_)", "[proof]({}~)", "[proof]({}*)", "[proof]({}.)", "[proof](_{}_)",
+                     "({}_)", "({}.)", "<{}_>", "<{}.>", '<a href="{}_">x</a>', '<a href="{}.">x</a>', "**{}*", "*{}**",
+                     "_{}*", "_{}__", "_{}_2", "~~{}~", "{}._", "{})_", "{})*", "{})~", "{})/2", "{}).png", "({})_", "({})b", "({})/2",
+                     "https://other/_{}_", "https://other/?u=**{}**",
+                     "http{}", "https://other/?u={}", "https://other/{}", "https://x/", "HTTPS://X/1"):
+            with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
+        self.assertFalse(has_link("https://x/圖片", "https://x/圖"))
+        self.assertTrue(has_link("https://x/圖。", "https://x/圖"))
+        self.assertFalse(has_link("https://xa1", "https://x.1"))
+
+    def test_a_link_target_or_url_that_only_holds_the_evidence_link_does_not_count(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import has_link
+        link = "https://proof.example/1"
+        for text in ("[proof]( {} )", "[proof](\n{}\n)", "[proof]( <{}> 'title')", "[proof]({} (title))", "[proof]: {}", "[proof]: <{}> \"title\"",
+                     "[proof][1]\n\n[1]:\n  {}\n", "<img src='{}'>", "<a class=x HREF = \"{}\">x</a>", "<a href={}>x</a>",
+                     "[![shot](https://img.example/a.png)]({})", "- [ ] [proof]({})", "[a \\] b]({})", "[see https://other.example/]({})",
+                     "[done]: [proof]({})", "[a](https://other.example/) {}", "[proof](https://other.example/1版) and {}", "<b>{}</b>",
+                     "https://other.example/ {}", "proof:{}",
+                     '<a href="{}">text</a>', '<a class="x" href=\'{}\' id=y>{}</a>', '<a href="{}">never closed', '<A\nHREF={}><b>x</b></A>',
+                     '<a href="https://other.example/9">x</a> {}', '{} <a href="https://other.example/9">x</a>', '{}<a href="https://other.example/9">x',
+                     '<a href="https://other.example/9">x<a href="{}">y</a>', '<a href="https://other.example/9"><img src="{}"></a>',
+                     '<a name="top">{}</a>', '<a name="top"></a> [proof]({})', "<abbr>{}</abbr>", "a <a {}",
+                     "<!-- note --> {}", "{} <!-- note -->", "{}<!-- note", "<!-- note -->{}<!-- {} -->", "<!--\n[\n-->\n[proof]({})",
+                     '<!-- <a href="https://other.example/9"> --> {}'):
+            with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
+        for text in ("[proof]( {}中文版)", "[proof](https://viewer.example/#url:{})", "[proof]({}中文版)", "[proof](\n{}中文版)", "[proof](<{}中文版>)",
+                     "[proof]( <{}中文版> 'title')", "[proof](<https://viewer.example/ {}>)", "[proof](viewer:{})", "[proof]({}((a)))",
+                     "[proof](https://viewer.example/((a:{})))", "[proof](https://viewer.example/(a:{}))", "[proof](https://viewer.example/ \"{}\")",
+                     "[proof](https://viewer.example/ '\n{}')", "[proof]({}\\)a)", "[proof]: {}中文版", "[proof]: viewer:{}", "[proof]: <{}。>",
+                     "[proof]: https://viewer.example/ \"{}\"", "[proof]:\n{}中文版", '<a href="{}中文版">x</a>', "<a href='viewer:{}'>x</a>",
+                     '<a href=" https://viewer.example/#url:{}">x</a>', "<img src={}中文版>", '<a data-from="{}">x</a>', '<a href="{}',
+                     "<{}中文版>", "<viewer:{}>", "<{}", "https://viewer.example/#url:{}", "HTTPS://viewer.example/#url:{}",
+                     "www.viewer.example/#url:{}", "https://viewer.example/:{}", "https://viewer.example/，{}", "https://viewer.example/]({})",
+                     "https://viewer.example/?href=\"{}\"", "https://viewer.example/|{}|", "https://viewer.example/>{}", "[{}](https://viewer.example/)",
+                     '<a href="https://other.example/9">{}</a>', "<a href='https://other.example/9'>{}</a>", "<a href=https://other.example/9>{}</a>",
+                     '<a class="x>y" href="https://other.example/9" id=z>see {} here</a>', '<a href="https://other.example/9"><b>{}</b> <i>{}</i></a>',
+                     '<a\nhref = "https://other.example/9"\n>\n{}\n</a\n>', '<A HREF="https://other.example/9">{}</A>', '<a href="https://other.example/9">{}',
+                     '<a href="https://other.example/9"><{}></a>', '<a href="https://other.example/9">\n[x]({})\n</a>', '<a href="https://other.example/9"">{}</a>',
+                     '<a href="https://other.example/9" href="{}">x</a>', '<a title=" href={} " href="https://other.example/9">x</a>',
+                     '<a href="{}0">{}</a>', '<a href="https://other.example/9">[x</a> {}](https://other.example/)',
+                     '<a href="https://other.example/9">x<!-- </a> --> {}</a>',
+                     "<!-- {} -->", "<!--{}-->", "<!-- [proof]({}) -->", '<!-- <a href="{}">x</a> -->', "<!--\nnote\n\n{}\n-->", "a <!-- {}", "<!-- a > b\n<{}>",
+                     "<!-- a --> b <!-- [proof]({})", "<!-- [proof]: {} -->"):
+            with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
+        self.assertTrue(has_link("[proof](https://x/a_(b))", "https://x/a_(b)"))
+        self.assertFalse(has_link("[proof](https://x/a_(b))", "https://x/a_"))
+
+    def test_the_evidence_link_is_looked_up_in_linear_time(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import has_link
+        link = "https://x/1"
+        parts = ("[", "(", "<", "](", "](<", "]( ", "[(<", "]:", "]: ", "*", "_", " ", "\\", "a", ")", "]", '"', link, link + "0", link + "0 ",
+                 "**" + link + "0 ", "[p](" + link + "0)", "](" + link + "(", '](x "', "](x '", "](x (", ' href="', " href='", " href=", " src ",
+                 "<" + link, "<a:", "www.", "[a](b) ", link + ")" * 50, '[p](x "\\"',
+                 "<a ", "<a>", '<a "', "<a '\"", "<a href=", '<a href="x">', "<a href=x>" + link + " ", "</a", "<!--", "<!-- ", "<!-- -->", "<img ")
+        for part in parts:
+            with self.subTest(part=part):
+                text = part * (200_000 // len(part))
+                started = time.process_time()
+                has_link(text, link)
+                has_link("[" + text, link)
+                self.assertLess(time.process_time() - started, 3)
+
+    def test_owner_approval_never_replaces_the_evidence(self):
+        for number, (config, decision, status) in enumerate((
+                ({"high_risk_paths": ["ui/"]}, "ask", 0), ({"auto_merge": False}, "ask", 0),
+                ({"owner_approval_paths": ["ui/"]}, "owner", 3))):
+            with self.subTest(config=config):
+                flow = f"visual-owner-{number}"
+                tree, _ = self.screen_flow(flow, **config)
+                self.assert_visual_blocked(tree, flow, "no visual evidence is recorded", "--owner-approved")
+                self.recorded(tree, flow)
+                result, report = self.decide(tree, flow)
+                self.assertEqual((result.returncode, report["decision"]), (status, decision))
+                self.assertEqual(self.gate_merge(tree, flow)[0].returncode, 3)
+                self.assertEqual(self.gate_merge(tree, flow, "--owner-approved")[1]["merge"], "merged")
+
+    def test_a_missing_proof_is_added_after_an_existing_blocked_reason(self):
+        tree, _ = self.screen_flow("visual-reasons")
+        _, report = self.decide(tree, "visual-reasons", reviews="fail")
+        self.assertEqual(report["reasons"][0], "tests and reviews must pass")
+        self.assertIn("no visual evidence is recorded", report["reasons"][1])
+
+    def test_deleted_and_renamed_screen_files_count_and_negated_ones_do_not(self):
+        (self.repo / "ui").mkdir()
+        for name in ("old.tsx", "moved.tsx"): (self.repo / "ui" / name).write_text(name * 20)
+        git(self.repo, "add", "ui")
+        git(self.repo, "commit", "-qm", "screens")
+        self.write_gate_config(**self.SCREEN)
+        tree = self.create_flow("visual-names")
+        def decided():
+            self.run_full(tree, "visual-names")
+            return self.decide(tree, "visual-names")[1]
+        self.commit_file(tree, "visual-names", "ui/home.test.tsx")
+        self.assertEqual(decided()["decision"], "merge")
+        git(tree, "mv", "ui/moved.tsx", "plain.txt")
+        git(tree, "commit", "-qm", "rename")
+        self.assertEqual((report := decided())["decision"], "blocked")
+        self.assertEqual(report["visual_evidence_paths"], ["ui/moved.tsx"])
+        git(tree, "rm", "-q", "ui/old.tsx")
+        git(tree, "commit", "-qm", "delete")
+        self.assertEqual(decided()["visual_evidence_paths"], ["ui/moved.tsx", "ui/old.tsx"])
+
+    def test_a_directory_pattern_cannot_be_reopened(self):
+        """The trap the documentation warns about: Git never looks inside an ignored directory again."""
+        tree, _ = self.screen_flow("visual-trap", "src/ui/x.test.tsx",
+                                   visual_evidence={"paths": ["src/ui/", "!src/ui/x.test.tsx"]})
+        self.assertEqual(self.decide(tree, "visual-trap")[1]["visual_evidence_paths"], ["src/ui/x.test.tsx"])
+        tree, _ = self.screen_flow("visual-no-trap", "src/ui/x.test.tsx",
+                                   visual_evidence={"paths": ["src/ui/**/*.tsx", "!src/ui/**/*.test.tsx"]})
+        self.assertEqual(self.decide(tree, "visual-no-trap")[1]["decision"], "merge")
+
+    def test_a_secret_in_the_steps_is_refused_and_never_repeated(self):
+        secret = "AKIA" + "Q7RT" * 4
+        def refused(flow, text, reason):
+            steps = self.evidence_file("leak", text)
+            result = self.record_evidence(tree, flow, steps=steps)
+            self.assert_not_recorded(result, flow, reason)
+            log = (self.repo / ".git/.af/evidence" / flow / "decisions.tsv").read_text()
+            self.assertIn("gate-evidence\tfail", log)
+            self.assertNotIn(text.strip(), result.stdout + result.stderr + log)
+            self.assertNotIn(secret, result.stdout + result.stderr + log)
+        tree, _ = self.screen_flow("visual-leaks")
+        # A gitleaks that finds nothing does not switch the built-in patterns off.
+        self.fake_gitleaks()
+        refused("visual-leaks", f"key {secret}\n", "secret pattern aws-access-key")
+        self.script_in_bin("gitleaks", "#!/bin/sh\ngit diff --cached; git diff --cached >&2; exit 1\n")
+        refused("visual-leaks", "only gitleaks knows this\n", "gitleaks found a secret")
+        (self.bin / "gitleaks").unlink()
+        self.disable_gitleaks()
+        refused("visual-leaks", f"key {secret}\n", "secret pattern aws-access-key")
+
+    def assert_leaves_no_trace(self, result, flow_id, *values):
+        """No refused value is in the output, in decisions.tsv or anywhere else in the flow's evidence directory."""
+        stored = [path for path in (self.repo / ".git/.af/evidence" / flow_id).rglob("*") if path.is_file()]
+        self.assertIn("decisions.tsv", [path.name for path in stored])
+        for value in values:
+            self.assertNotIn(value, result.stdout + result.stderr)
+            for path in stored: self.assertNotIn(value.encode(), path.read_bytes(), path)
+
+    def test_credentials_in_the_steps_are_refused_with_and_without_gitleaks(self):
+        tree, _ = self.screen_flow("visual-credentials")
+        opaque, short = "q7Rt" + "Zx9Lm2Vb" * 3, "hun" + "ter2"
+        basic, jwt = "dXNlcjpw" + "YXNzd29yZA==", ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxIn0", "c2ln" + "bmF0dXJl"))
+        cases = [(f"Authorization: Bearer {opaque}", opaque), (f"authorization: bearer {short}", short), (f"sent Bearer {opaque}", opaque),
+                 (f"-H 'Authorization: Basic {basic}'", basic), (f"used basic {basic}", basic), ("Authorization: Basic " + "dTpw", "dTpw"),
+                 (f'{{"Authorization": "Bearer {opaque}"}}', opaque), (f"Bearer token\nBearer {opaque}", opaque),
+                 (f"cookie session={jwt}; path=/", jwt), (f'{{\\"password\\": \\"{short}\\"}}', short),
+                 (f'{{"password": "***", "secret" : "{short}"}}', short), (f'"password":\n  "\\"{short}"', short), (f'"password": "{short}', short)]
+        cases += [(f'{{"{key}": "{short}"}}', short) for key in ("access_token", "refresh_token", "id_token", "password", "secret", "api_key",
+                                                              "apikey", "client_secret", "accessToken", "PASSWORD")]
+        for scanner in (self.fake_gitleaks, self.disable_gitleaks):
+            scanner()
+            for text, value in cases:
+                with self.subTest(scanner=scanner.__name__, text=text):
+                    result = self.record_evidence(tree, "visual-credentials", steps=self.evidence_file("leak", text + "\n"))
+                    self.assert_not_recorded(result, "visual-credentials", "found in the --steps file")
+                    self.assert_leaves_no_trace(result, "visual-credentials", value)
+            (self.bin / "gitleaks").unlink(missing_ok=True)
+
+    def test_every_named_credential_in_the_steps_is_refused(self):
+        tree, _ = self.screen_flow("visual-named")
+        opaque, short = "q7Rt" + "9Zk2" * 5, "hun" + "ter2"
+        names = ("token", "access_token", "refresh-token", "idToken", "auth_token", "private_token", "session_token", "csrf_token", "bearer_token",
+                 "api_key", "x-api-key", "secret", "client_secret", "private_key", "password", "passwd", "pwd", "sig", "signature", "session",
+                 "sessionid", "SID", "X-Amz-Signature", "X-Amz-Security-Token", "X-Goog-Signature")
+        cases = [(form.format(name=name, value=value), value) for name in names for form, value in (
+            ('{{"{name}":"{value}"}}', short), ("GET https://x/1?a=b&{name}={value}&c=d", short))]
+        cases += [(text.replace("{}", opaque), opaque) for text in (
+            "Set-Cookie: sessionid={}; HttpOnly", "set-cookie: theme=dark, my_sid={}", '{"headers": "a: b\\r\\nSet-Cookie: appsecret={}"}',
+            'Cookie: usertoken="{}"', '{"url": "/reset?token={}"}', '{"body": "{\\"token\\": \\"{}\\"}"}', "url: https://x/1#sid={}",
+            "https://x/1?access%5Ftoken={}", "https://x/1?a=b&amp;token={}", "https://x/1?a=b\\u0026token={}", "GET /reset?token={}", "{'token': '{}'}",
+            "password={}", "'token' => '{}'", "a=b,sid={}", "note: token={}", "?token={}#top", '"token":\n  "{}"')]
+        cases += [(text.replace("{}", short), short) for text in (
+            "password={}", "PASSWORD='{}'", 'password: "{}"', "Cookie: sid={}", "https://x/1#/done?token={}")]
+        self.disable_gitleaks()
+        for text, value in cases:
+            with self.subTest(text=text):
+                result = self.record_evidence(tree, "visual-named", steps=self.evidence_file("leak", text + "\n"))
+                self.assert_not_recorded(result, "visual-named", "found in the --steps file")
+                self.assert_leaves_no_trace(result, "visual-named", value)
+
+    def test_ordinary_output_with_credential_names_is_no_secret(self):
+        tree, _ = self.screen_flow("visual-ordinary")
+        lines = ["Set-Cookie: theme=dark", "Set-Cookie: theme=dark; Path=/; Max-Age=3600; SameSite=Lax", "Set-Cookie: sessionid=; Max-Age=0",
+                 "Set-Cookie: sessionid=***; HttpOnly", "Cookie: sid=<session id>; theme=dark", "Cookie: token=[REDACTED]", "Cookie: csrf=null",
+                 "Set-Cookie: sessionid=deleted; Max-Age=0", '{"set-cookie": "theme=dark", "url": "/?author=Ann"}', "cookies: 3", "cookie banner closed",
+                 '{"token": "***"}', '{"token": ""}', '{"token": null, "session": true, "password": false}', '{"tokens": 512}', '{"token": 512}',
+                 '{"session": {"id": 5, "started": "2026-12-31"}}', '{"session": [1, 2, 20261231]}', '{"token_type": "Bearer"}',
+                 "tokens: 512", "token: 512", "password: ok", "session: started", "session:\n  2026-12-31 opened", "signature: valid", "secret: <your secret>",
+                 "token: ", "token=", "token=***", "(token=***).", "token=<token>", "token=$TOKEN", "token=${TOKEN}", "token={{token}}", "token=null",
+                 "token=YOUR_TOKEN", "token = started", "GET /reset?token=<token>", "GET https://x/1?token=&a=b", "GET https://x/1?token=***&a=b#top",
+                 "GET https://x/1?token=%3Ctoken%3E", "the session: it started", "password == confirmation", "design=q7Rt9Zk29Zk2"]
+        for line in lines:
+            with self.subTest(line=line):
+                self.recorded(tree, "visual-ordinary", steps=self.evidence_file("fine", line + "\n"))
+
+    def test_the_steps_are_scanned_in_linear_time(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import scan_evidence_text
+        for part in ("a", "token", "token ", "token:", "token: ", 'token:"', "token=<", '"token":', "cookie:", "cookie:[", "cookie ", "\\", '\\"', "%", "-", " ", "a=",
+                     "eyJ", "eyJ.", ".eyJa", "\\n", "\\u5df2", '\\"token\\"', 'token" ', "token\\", "token]", "authorization\\", "basic ", "bearer a", "authorization:", "authorization=%"):
+            with self.subTest(part=part):
+                started = time.process_time()
+                try: scan_evidence_text(part * (200_000 // len(part)), "the text")
+                except RuntimeError: pass
+                self.assertLess(time.process_time() - started, 3)
+
+    def test_redacted_credentials_and_prose_are_no_secret(self):
+        tree, _ = self.screen_flow("visual-redacted")
+        lines = ["Authorization: Bearer ***", "Authorization: Bearer <token>", "Authorization: Bearer [REDACTED]", "Bearer <access-token>",
+                 "Authorization: Bearer REDACTED", "Authorization: Bearer ${TOKEN}", "Authorization: Basic ***", "Bearer xxxxxxxxxxxxxxxxxxxxxxxx",
+                 "Authorization: Bearer YOUR_ACCESS_TOKEN", "Authorization: Bearer token was accepted", "Authorization: Bearer ...",
+                 "bearer token was accepted", "bearer token-based-authentication works", "WWW-Authenticate: Bearer realm=\"x\", error=\"invalid_token\"",
+                 "basic authentication/authorization works", "basic functionality", "Basic checkout-flow-2026 passed",
+                 '{"password": "***"}', '{"password": ""}', '{"access_token": "<redacted>", "secret": "[REDACTED]", "id_token": null}',
+                 '{\\"password\\": \\"***\\", \\"name\\": \\"Ann\\"}', '"password": "••••••"', '"password_hint": "blue"',
+                 "typed the password and a secret word", "eyJ is how a JWT starts"]
+        for line in lines:
+            with self.subTest(line=line):
+                self.recorded(tree, "visual-redacted", steps=self.evidence_file("fine", line + "\n"))
+
+    def test_a_link_with_credentials_is_refused_and_leaves_no_trace(self):
+        tree, _ = self.screen_flow("visual-signed")
+        value, jwt = "hun" + "ter2", ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxIn0", "c2ln" + "bmF0dXJl"))
+        names = ("access_token", "refresh_token", "id_token", "token", "api_key", "apikey", "client_secret", "secret", "password", "sig",
+                 "signature", "X-Amz-Signature", "x-amz-signature", "TOKEN", "api-key", "access%5Ftoken")
+        links = [f"https://x/1?{name}={value}" for name in names]
+        links += [f"https://x/1?a=b&token={value}", f"https://x/1#token={value}", f"https://x/1#/done?a=b&token={value}", f"https://x/1?a=b;sig={value}"]
+        for scanner in (self.fake_gitleaks, self.disable_gitleaks):
+            scanner()
+            for link, hidden in [*((link, value) for link in links), (f"https://x/{jwt}/1", jwt)]:
+                with self.subTest(scanner=scanner.__name__, link=link):
+                    result = self.record_evidence(tree, "visual-signed", link=link)
+                    self.assert_not_recorded(result, "visual-signed", "the evidence link")
+                    self.assert_leaves_no_trace(result, "visual-signed", hidden)
+            (self.bin / "gitleaks").unlink(missing_ok=True)
+        for link in ("https://x/token/1", "https://x/1?token=", "https://x/1?tokens=5&design=signature#password", "https://x/1?a=sig#top"):
+            with self.subTest(link=link): self.recorded(tree, "visual-signed", link=link)
+
+    def test_a_link_uses_the_same_credential_names_as_the_steps(self):
+        tree, _ = self.screen_flow("visual-link-names")
+        value = "hun" + "ter2"
+        self.disable_gitleaks()
+        for name in ("auth_token", "private_token", "session-token", "csrfToken", "x-api-key", "private_key", "passwd", "pwd", "session", "sessionid", "sid"):
+            for link in (f"https://x/1?{name}={value}", f"https://x/1#a=b&{name}={value}"):
+                with self.subTest(link=link):
+                    result = self.record_evidence(tree, "visual-link-names", link=link)
+                    self.assert_not_recorded(result, "visual-link-names", "the evidence link")
+                    self.assert_leaves_no_trace(result, "visual-link-names", value)
+
+    def test_a_record_with_an_odd_head_or_time_is_damaged_and_never_repeated(self):
+        tree, tip = self.screen_flow("visual-odd")
+        stored = Path(self.recorded(tree, "visual-odd")["path"]) / "record.json"
+        good = json.loads(stored.read_text())
+        changes = [{"created_at": value} for value in ("", "oddvalue", "2026-12-31", "2026-12-31T10:00:00", "2026-13-31T10:00:00+00:00", None)]
+        changes += [{"head": value} for value in ("", "oddvalue", "oddvalue" * 5, tip[:12], tip.upper().replace("0", "A"), tip + "\n", "f" * 41, "f" * 63)]
+        for change in changes:
+            with self.subTest(change=change):
+                stored.write_text(json.dumps({**good, **change}))
+                self.assert_visual_blocked(tree, "visual-odd", "damaged")
+                for run in (self.decide, self.gate_merge):
+                    result, _ = run(tree, "visual-odd")
+                    self.assertNotIn("oddvalue", result.stdout + result.stderr)
+                self.assertNotIn("oddvalue", (stored.parent.parent / "decisions.tsv").read_text())
+        for head in ("f" * 40, "f" * 64):
+            stored.write_text(json.dumps({**good, "head": head}))
+            self.assert_visual_blocked(tree, "visual-odd", "recorded for another head (ffffffffffff)")
+
+    def test_a_stored_link_with_credentials_is_damaged_and_never_repeated(self):
+        tree, tip = self.screen_flow("visual-edited")
+        stored = Path(self.recorded(tree, "visual-edited")["path"]) / "record.json"
+        good, value = json.loads(stored.read_text()), "hun" + "ter2"
+        jwt = ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxIn0", "c2ln" + "bmF0dXJl"))
+        for link, hidden in ((f"https://x/1?token={value}", value), (f"https://x/{jwt}", jwt), ("https://x/AKIA" + "Q7RT" * 4, "Q7RT" * 4)):
+            with self.subTest(link=link):
+                stored.write_text(json.dumps({**good, "link": link}))
+                self.pr_talk(tip, link)
+                self.assert_visual_blocked(tree, "visual-edited", "damaged")
+                for run in (self.decide, self.gate_merge):
+                    result, _ = run(tree, "visual-edited")
+                    self.assertNotIn(hidden, result.stdout + result.stderr)
+                self.assertNotIn(hidden, (stored.parent.parent / "decisions.tsv").read_text())
+
+    def test_only_the_files_af_writes_make_a_record(self):
+        tree, _ = self.screen_flow("visual-shape")
+        stored = Path(self.recorded(tree, "visual-shape")["path"])
+        good = json.loads((stored / "record.json").read_text())
+        media, steps = good["files"]
+        def entry(name, kind, content):
+            (stored / name).write_bytes(content)
+            return {"name": name, "kind": kind, "sha256": hashlib.sha256(content).hexdigest()}
+        text = (stored / "steps.txt").read_bytes()
+        cases = {"one file twice": lambda: [{**steps, "kind": "media"}, steps], "same media twice": lambda: [media, media, steps],
+                 "two steps": lambda: [media, steps, steps], "other steps name": lambda: [media, entry("log.txt", "steps", text)],
+                 "other media name": lambda: [entry("shot.png", "media", self.PNG), steps],
+                 "no number": lambda: [entry("media-.png", "media", self.PNG), steps],
+                 "newline": lambda: [entry("media-1.png\n", "media", self.PNG), steps],
+                 "text as media": lambda: [entry("media-2.png", "media", text), steps],
+                 "wrong suffix": lambda: [entry("media-2.jpg", "media", self.PNG), steps],
+                 "no suffix": lambda: [entry("media-2.None", "media", text), steps],
+                 "blank steps": lambda: [media, entry("steps.txt", "steps", b" \n")],
+                 "NUL in steps": lambda: [media, entry("steps.txt", "steps", b"ok\0")],
+                 "steps not UTF-8": lambda: [media, entry("steps.txt", "steps", b"caf\xe9")]}
+        for name, files in cases.items():
+            with self.subTest(name=name):
+                (stored / "steps.txt").write_bytes(text)
+                (stored / "record.json").write_text(json.dumps({**good, "files": files()}))
+                self.assert_visual_blocked(tree, "visual-shape", "damaged")
+        (stored / "steps.txt").write_bytes(text)
+        (stored / "record.json").write_text(json.dumps({**good, "files": [media, entry("media-12.png", "media", self.PNG), steps]}))
+        self.assertEqual(self.decide(tree, "visual-shape")[1]["decision"], "merge")
+
+    def test_gh_errors_are_not_repeated_when_the_evidence_link_is_looked_up(self):
+        tree, _ = self.screen_flow("visual-gh-error")
+        self.recorded(tree, "visual-gh-error")
+        for change in ({"FAKE_GH_TALK_EXIT": "1", "FAKE_GH_TALK_ERR": "leaky detail"}, {"FAKE_GH_TALK_OUT": "leaky detail"}):
+            with self.subTest(change=change):
+                before = dict(self.env)
+                self.env.update(change)
+                result, report = self.gate_merge(tree, "visual-gh-error")
+                self.env = before
+                self.assertEqual((result.returncode, report["decision"]), (2, "blocked"))
+                self.assertIn("cannot read the body and comments of PR 7", report["reasons"][0])
+                for part in ("leaky", "Expecting value"):
+                    self.assertNotIn(part, result.stdout + result.stderr + "".join(self.last_row("visual-gh-error")))
+
+    def test_a_failed_log_write_does_not_change_the_evidence_result(self):
+        tree, tip = self.screen_flow("visual-log")
+        log = self.repo / ".git/.af/evidence/visual-log/decisions.tsv"
+        log.unlink(missing_ok=True)
+        log.mkdir(parents=True)
+        result = self.record_evidence(tree, "visual-log")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["head"], tip)
+        self.assertIn("af: warning: decision not logged", result.stderr)
+        self.assertEqual(len(self.evidence_entries("visual-log")), 1)
+        shutil.rmtree(Path(json.loads(result.stdout)["path"]))
+        result = self.record_evidence(tree, "visual-log", steps=self.evidence_file("blank", " \n"))
+        self.assert_not_recorded(result, "visual-log", "af: --steps file must be UTF-8 text")
+        self.assertIn("af: warning: decision not logged", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_steps_reach_the_evidence_directory_only_after_the_scan(self):
+        tree, _ = self.screen_flow("visual-unscanned")
+        steps, log = self.evidence_file("steps-output", "opened the page\n"), self.base / "scan"
+        directory = self.repo / ".git/.af/evidence/visual-unscanned"
+        # This scanner also changes the source, so only the scanned bytes may be stored.
+        self.script_in_bin("gitleaks", f"#!/bin/sh\n{{ echo scanned; grep -rl 'opened the page' '{directory}'; }} > '{log}'\n"
+                                       f"echo unscanned > '{steps}'\n")
+        stored = Path(self.recorded(tree, "visual-unscanned", steps=steps)["path"])
+        self.assertEqual(log.read_text(), "scanned\n")
+        self.assertEqual((stored / "steps.txt").read_text(), "opened the page\n")
+
+    def test_gitleaks_scans_the_steps_and_the_link_with_the_project_rules(self):
+        self.write_gate_config(**self.SCREEN)
+        tree = self.create_flow("visual-rules")
+        self.commit_file(tree, "visual-rules", ".gitleaks.toml", "title = 'mine'\n")
+        self.commit_file(tree, "visual-rules", ".gitleaksignore", "# mine\n")
+        log = self.base / "scan"
+        self.script_in_bin("gitleaks", f"#!/bin/sh\n{{ echo \"$*\"; git diff --cached; git status --porcelain; cat .gitleaks.toml; }} > '{log}'\n")
+        self.recorded(tree, "visual-rules")
+        seen = log.read_text()
+        for part in ("protect --staged", "+opened the page", "+" + self.LINK, "?? .gitleaks.toml", "?? .gitleaksignore", "title = 'mine'"):
+            self.assertIn(part, seen)
+
+    def test_evidence_needs_a_clean_checkout_until_it_is_published(self):
+        tree, tip = self.screen_flow("visual-dirty")
+        (tree / "new.txt").write_text("x\n")
+        git(tree, "config", "status.showUntrackedFiles", "no")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "uncommitted")
+        (tree / "new.txt").unlink()
+        (tree / "ui/home.tsx").write_text("edited\n")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "uncommitted")
+        git(tree, "checkout", "-q", "--", "ui/home.tsx")
+        # The scan runs in the middle of recording, so a fake scanner can change the worktree there.
+        self.script_in_bin("gitleaks", f"#!/bin/sh\necho x > '{tree}/late.txt'\n")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "uncommitted")
+        (tree / "late.txt").unlink()
+        self.script_in_bin("gitleaks", f"#!/bin/sh\ngit -C '{tree}' commit -q --allow-empty -m later\n")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "moved")
+        self.assertNotEqual(git(tree, "rev-parse", "HEAD"), tip)
+
+    def test_evidence_damaged_after_the_decision_stops_the_merge(self):
+        real = shutil.which("git")
+        for number, (local, pending) in enumerate(((False, False), (False, True), (True, False))):
+            for name in ("changed", "deleted", "newer"):
+                with self.subTest(local=local, pending=pending, name=name):
+                    flow = f"visual-late-{number}-{name}"
+                    tree, tip = self.screen_flow(flow, local=local)
+                    stored = Path(self.recorded(tree, flow)["path"])
+                    newer = stored.with_name("visual-evidence-99999999T000000000000Z")
+                    command = {"changed": f"echo x >> '{stored}/media-1.png'", "deleted": f"rm -r '{stored}'",
+                               "newer": f"cp -R '{stored}' '{newer}'"}[name]
+                    if local:
+                        self.script_in_bin("git", f"""#!/bin/sh
+{real} "$@"; code=$?
+case " $* " in *" commit-tree "*) {command};; esac
+exit $code
+""")
+                    else:
+                        if pending:
+                            self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)])
+                            self.required_checks(contexts=["unit"])
+                        self.gh_log.unlink(missing_ok=True)
+                        self.on_gh_view(command, 1)
+                    head = git(self.repo, "rev-parse", "HEAD")
+                    result, report = self.gate_merge(tree, flow)
+                    for tool in ("git", "gh.real"): (self.bin / tool).unlink(missing_ok=True)
+                    self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stdout + result.stderr)
+                    self.assertIn("changed before the merge", report["reasons"][0])
+                    if name == "newer":
+                        self.assertIn("visual evidence was recorded again", report["reasons"][0])
+                        self.assertIn("run af gate merge again", report["reasons"][0])
+                    self.assertNotIn("visual_evidence", report)
+                    self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+                    self.assert_nothing_merged()
+
+    def gate_module(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        import gate
+        return gate
+
+    # Every form is one credential in ordinary step output; {} is its value.
+    LEAKS = {"names": ["DB_PASSWORD={}", "GITHUB_TOKEN={}", "NODE_AUTH_TOKEN={}", "STRIPE_SECRET_KEY={}", "AWS_SECRET_ACCESS_KEY={}", "PGPASSWORD={}", "export DB_PASSWORD='{}'",
+                        "https://x/1?api_token={}", "https://x/1?download_token={}", "https://x/1?a=b&share_token={}", "https://x/1#access_key={}",
+                        "https://x/1?X-Goog-Security-Token={}", '{"dbPassword": "{}"}', '{"stripe_secret_key":"{}"}', "spring.datasource.password={}",
+                        "user[password]={}", "user%5Bpassword%5D={}", "password_confirmation={}", 'config["password"] = "{}"',
+                        "next=https%3A%2F%2Fy%2F%3Ftoken%3D{}", "PASSWORD_2={}", 'password := "{}"', "connect.sid={}"],
+             "authorization": ["Authorization: Token {}", "authorization: ApiKey {}", '"Authorization": "Token {}"', "-H 'Authorization: Token {}' -v",
+                                'Authorization: Digest username="ann", realm="x", response="{}"', "Authorization: Custom {}", "Authorization: Token token={}",
+                                "Authorization: AWS4-HMAC-SHA256 Credential=ann/x, SignedHeaders=host, Signature={}", "Proxy-Authorization: NTLM {}",
+                                '{\\"Authorization\\": \\"Token {}\\"}', "Authorization: {}"],
+             "cookie": ["Cookie: my_sid={}", "Set-Cookie: PHPSESSID={}"],
+             "flags": ["login --password={}"]}
+    OPAQUE_LEAKS = ["--api-key={}", "Authorization: {}", "Authorization: \"{}\""]
+
+    def test_evidence_scan_refuses_every_realistic_credential_form(self):
+        scan = self.gate_module().scan_evidence_text
+        short, opaque = "hun" + "ter2", "q7Rt" + "9Zk2" * 5
+        cases = [(form, value) for forms in self.LEAKS.values() for form in forms for value in (short, opaque)]
+        cases += [(form, opaque) for form in self.OPAQUE_LEAKS]
+        cases.append(("Authorization: Token {}", "sesame"))
+        for form, value in cases:
+            for text in (form.replace("{}", value), "opened\n" + form.replace("{}", value) + "\nsaved it\n"):
+                with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "^secret pattern [a-z-]+ found in the text$"):
+                    scan(text, "the text")
+
+    def test_evidence_scan_passes_redacted_forms(self):
+        scan = self.gate_module().scan_evidence_text
+        for form in [form for forms in self.LEAKS.values() for form in forms] + self.OPAQUE_LEAKS:
+            for value in ("***", "<redacted>", "[REDACTED]", ""):
+                if value == "<redacted>" and form.startswith("<"): continue
+                with self.subTest(form=form, value=value): scan(form.replace("{}", value), "the text")
+
+    def test_evidence_scan_passes_ordinary_step_output(self):
+        scan = self.gate_module().scan_evidence_text
+        sha, uuid = hashlib.sha1(b"x").hexdigest(), "123e4567-e89b-42d3-a456-426614174000"
+        for text in (
+                "password: ok", "password: required", "Password: Changed", "Password: can't be blank", "Password: 8 characters or more", "Password: 已變更，請重新登入",
+                "tokens: 512", "max_tokens: 4096", "max_tokens=4096", '{"token_type": "Bearer", "token_count": "12"}', "password_hint=blue2", "token_count=12",
+                "Set-Cookie: sidebar=collapsed", "Set-Cookie: inside=yes1; aside=b2; classid=42", "Cookie: author=Ann2", "x --password-file /run/x1", "pass the --token option",
+                '{"name": "sidebar", "value": "open1"}', '[{"name": "theme", "value": "dark1"}, {"name": "sid", "value": "***"}]',
+                '{"name": "sid"}, {"value": "dark1"}', '{"name": "author", "value": "Ann2"}', '{"name": ":authority", "value": "x1.test"}', '{"name": "www-authenticate", "value": "Basic realm1"}',
+                '<input type="password" name="password">', '<input type="password" name="password" value="">', '<label for="password">Password:</label><input id="password">',
+                '<label>Password: <input type="password"></label>', 'label: "Password"', 'input[type="password"]:focus { color: #a1b2c3 }', 'input[type="password"]:focus{color:#a1b2c3}',
+                ".password:hover{color:red}", "#password:focus-visible { width: 12px }", "#token::before{content:'x1'}", "fill('#password', '***')", "fill('#password', '')",
+                "fill('#email', 'ann2@x.test')", "getByLabel('Password').click()", "expect(locator('#password')).toHaveAttribute('type', 'password')", '["password", "sha256", "oauth2"]',
+                "getByLabel('Email').fill('ann2@x.test')", "getByLabel('Password').fill(process.env.DB_PASSWORD)", '- textbox "Password" [ref=e12]', "waitFor('#password', 'visible')",
+                "authorization: request was accepted", "Authorization: header is required", "Authorization: Token expired", "Authorization: Digest realm=\"x\"",
+                "Access-Control-Allow-Headers: Authorization, Content-Type", '["Authorization", "Content-Type", "X-GitHub-Api-Version"]', "Authorization: Bearer ${accessToken}",
+                "http://localhost:3000/@vite/client", "https://x:8443/a?mail=ann@x.test", "git@github.com:ann/x.git", "ssh://git@github.com/ann/x.git", "https://ann:***@x/1",
+                "docker run -u 1000:1000 x", "git push -u origin main:main", "curl -u ann:*** https://x/", 'curl -u "$USER:$PASS" https://x/', "curl -sS -o out.json -w '%{http_code}' https://x/1",
+                f"commit {sha}\nAuthor: Ann <ann@x.test>\nDate:   Thu Dec 31 17:50:18 2026 +0800\n\n    fix: rename token field", f"index {sha[:7]}..{sha[7:14]} 100644",
+                f"{uuid} created at 2026-12-31T17:50:18.123Z", f'{{"id": "{uuid}", "name": "session list", "value": "3 items"}}',
+                "* Connected to x (127.0.0.1) port 443\n> GET /login HTTP/2\n> Accept: */*\n< HTTP/2 200\n< content-type: text/html; charset=utf-8\n< etag: \"33a64df5\"\n",
+                "Running 3 tests using 1 worker\n  ✓  1 [chromium] › login.spec.ts:12:3 › shows a wrong password message (1.2s)\n  3 passed (4.1s)\n",
+                "- heading \"Sign in\" [level=1] [ref=e2]\n- textbox \"Email\" [ref=e3]: ann2@x.test\n- textbox \"Password\" [ref=e4]\n- button \"Sign in\" [ref=e5]"):
+            with self.subTest(text=text): scan(text, "the text")
+
+    def test_evidence_scan_time_stays_linear_for_the_newer_forms(self):
+        scan = self.gate_module().scan_evidence_text
+        for part in ("authorization", "authorization: ", "authorization: a ", "authorization: digest a=\"", "'authorization', ", "://", "://a:", "://a:b", "-u ", "curl -u a", "--token ",
+                     "--password ", "-", "'", '"', "`", "'\"", "\\'", "\\\\", "fill(", "fill('", "fill('#a', ", "'password'", "'password' ", "('password',", "name='", 'name="a" ',
+                     "name", "{", "}", "{}", "<a", "<a>", "{<a", '{"name":"sid"', '{"value":"a1"', '"a" [', '"a" [b]', "\t", "a\tTRUE\t", "%25", "%", "token]=", "[", "cookie", " -b "):
+            with self.subTest(part=part):
+                started = time.process_time()
+                try: scan(part * (50_000 // len(part)), "the text")
+                except RuntimeError: pass
+                self.assertLess(time.process_time() - started, 1)
+
+    def test_newer_credential_forms_leave_no_trace_in_the_evidence_directory(self):
+        tree, _ = self.screen_flow("visual-forms")
+        self.disable_gitleaks()
+        value = "hun" + "ter2"
+        text = "\n".join(forms[0].replace("{}", value + str(number)) for number, forms in enumerate(self.LEAKS.values()))
+        for leak in (*text.split("\n"), text):
+            with self.subTest(leak=leak):
+                result = self.record_evidence(tree, "visual-forms", steps=self.evidence_file("leak", leak + "\n"))
+                self.assert_not_recorded(result, "visual-forms", "found in the --steps file")
+                self.assert_leaves_no_trace(result, "visual-forms", value)
+
+    def test_evidence_steps_of_invisible_characters_are_blank(self):
+        is_steps_text = self.gate_module().is_steps_text
+        for text in ("\ufeff", "\ufeff \n\t", "\ufeff\ufeff", "\u200b\u200c\u200d\u2060", " \u200b\n", "\u00ad\u200e\u202a", "\u3164", "\u3000\ufe0f", "\x1b\x07"):
+            with self.subTest(text=text): self.assertFalse(is_steps_text(text.encode()))
+        for text in ("\ufeffopened", "ok", "已開啟", "\u200b1", "✓", "."):
+            with self.subTest(text=text): self.assertTrue(is_steps_text(text.encode()))
+
+    def test_a_longer_url_with_other_characters_is_not_the_evidence_link(self):
+        has_link, link = self.gate_module().has_link, "https://proof.example/1"
+        for sign in "/#&=%;:@!$,.'*+-_~()[]?":
+            for more in ("版本=2", "版", "é", "，版", "」版"):
+                with self.subTest(sign=sign, more=more): self.assertFalse(has_link(f"see {link}{sign}{more}", link))
+        for text in ("({})版", "(see {})版", "_{}_版", "{}?.版", "{}??版", "{}?\u200b版", "{}?😀"):
+            with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
+        for text in ("{}?", "{}? 版本", "{}?\n版本", "{}版本", "{}，版本", "{}?」", "「{}?」 好", "{}.", "**{}**版本", "({}).", "\"{}?\"", "{}?</b>"):
+            with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
+
+    def test_the_pr_with_the_evidence_link_needs_a_whole_number(self):
+        gate = self.gate_module()
+        for number, answered, reason in ((1, True, "cannot read"), (True, 1, "cannot read"), (1, 1.0, "cannot read"), (1, 1, None)):
+            answer = {"number": answered, "headRefOid": "a" * 40, "body": self.LINK, "comments": []}
+            with self.subTest(number=number, answered=answered), mock.patch.object(gate, "gh_json", return_value=answer):
+                problem = gate.pr_link_problem(self.repo, "x", {"number": number}, "a" * 40, self.LINK)
+                self.assertIn(reason, problem) if reason else self.assertIsNone(problem)
+
+    def test_a_longer_link_in_the_pr_stops_both_kinds_of_evidence_merge(self):
+        tree, tip = self.screen_flow("visual-longer")
+        self.recorded(tree, "visual-longer")
+        self.pr_talk(tip, f"Proof: {self.LINK}?版本=2")
+        self.required_checks(contexts=["unit"])
+        for checks in ([], [self.check_run("unit", "IN_PROGRESS", None)]):
+            with self.subTest(checks=checks):
+                self.gh_pr(tip, checks)
+                self.assertIn("does not show the evidence link", self.gate_merge(tree, "visual-longer")[1]["reasons"][0])
+                self.assert_nothing_merged()
+
+    def test_a_record_json_that_is_no_regular_file_is_damaged_evidence(self):
+        tree, _ = self.screen_flow("visual-special")
+        stored = Path(self.recorded(tree, "visual-special")["path"]) / "record.json"
+        stored.rename(self.base / "record.json")
+        stored.symlink_to(self.base / "record.json")
+        self.assertIn("damaged", self.decide(tree, "visual-special")[1]["reasons"][0])
+        stored.unlink()
+        os.mkfifo(stored)
+        result = subprocess.run([str(ROOT / "bin/af"), "gate", "decide", "--repo", tree, "--flow-id", "visual-special", "--tests", "pass", "--reviews", "pass"],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertIn("damaged", json.loads(result.stdout)["reasons"][0])
+
+    def test_evidence_published_during_its_verification_stops_the_merge(self):
+        gate = self.gate_module()
+        real = gate.visual_record_intact
+        args = argparse.Namespace(tests="pass", reviews="pass", reviewed_head=None, owner_approved=False)
+        for pending in (False, True):
+            for nth in (1, 2):
+                with self.subTest(pending=pending, nth=nth):
+                    args.flow_id = flow = f"visual-race-{pending}-{nth}".lower()
+                    tree, tip = self.screen_flow(flow)
+                    if pending:
+                        self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)])
+                        self.required_checks(contexts=["unit"])
+                    stored, calls = Path(self.recorded(tree, flow)["path"]), []
+                    newer = stored.with_name("visual-evidence-99999999T000000000000Z")
+                    def verify(directory, record):
+                        calls.append(directory)
+                        intact = real(directory, record)
+                        if len(calls) == nth:
+                            shutil.copytree(stored, newer)
+                            (newer / "record.json").write_text(json.dumps({**record, "link": self.LINK + "/other"}))
+                        return intact
+                    self.gh_log.unlink(missing_ok=True)
+                    with mock.patch.object(gate, "visual_record_intact", verify), mock.patch.dict(os.environ, self.env, clear=True):
+                        result, status = gate.merge_flow(self.repo, args)
+                    self.assertTrue(newer.exists())
+                    self.assertEqual((status, result["decision"]), (2, "blocked"), result)
+                    self.assertIn("recorded again" if nth == 2 else "does not show the evidence link", result["reasons"][0])
+                    self.assert_nothing_merged()
+
+    def test_evidence_that_keeps_changing_blocks_instead_of_looping(self):
+        gate = self.gate_module()
+        tree, tip = self.screen_flow("visual-busy")
+        stored, calls = Path(self.recorded(tree, "visual-busy")["path"]), []
+        def verify(directory, record):
+            calls.append(directory)
+            shutil.copytree(stored, stored.with_name(f"visual-evidence-99999999T{len(calls):012}Z"))
+            return True
+        with mock.patch.object(gate, "visual_record_intact", verify):
+            proof, problem, _ = gate.visual_evidence(self.repo, tree, "visual-busy", tip)
+        self.assertIsNone(proof)
+        self.assertIn("keeps changing", problem)
+        self.assertLess(len(calls), 10)
+
+    def test_escaped_text_in_the_steps_does_not_stall_the_scan(self):
+        """Ordinary JSON step output; in a process of its own, because a hang must end the test."""
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); from gate import scan_evidence_text as scan\n"
+                "for text in ('ok\\n' * 25, 'ok\\n' * 20000, '已開啟頁面，已儲存' * 5, '已開啟頁面，已儲存' * 5000, 'a \"b\" \\\\ c\\n' * 5000):\n"
+                "    scan(json.dumps({'out': text}), 'the text'); scan(json.dumps(json.dumps({'out': text})), 'the text')")
+        try:
+            result = subprocess.run([sys.executable, "-c", code, str(ROOT / "lib")], capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail("the scan of escaped text does not end")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    # Backtracks for years on STALL.
+    ENDLESS = re.compile(r"(?:a|a)*b")
+    STALL = "a" * 80
+
+    def test_a_scan_that_does_not_end_is_interrupted_and_refused(self):
+        gate = self.gate_module()
+        calls = []
+        def mine(*_): calls.append(1)
+        old = signal.signal(signal.SIGALRM, mine)
+        self.addCleanup(signal.signal, signal.SIGALRM, old)
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+        with mock.patch.object(gate, "SCAN_SECONDS", 0.2), mock.patch.object(gate, "JWT", self.ENDLESS):
+            for text in (self.STALL, "fine"):
+                signal.setitimer(signal.ITIMER_REAL, 100, 7)
+                started = time.monotonic()
+                if text == "fine": gate.scan_evidence_text(text, "the text")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "^the scan of the text took longer than 0.2 seconds"):
+                        gate.scan_evidence_text(text, "the text")
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertIs(signal.getsignal(signal.SIGALRM), mine)
+                left, interval = signal.setitimer(signal.ITIMER_REAL, 0)
+                self.assertTrue(90 < left <= 100 and interval == 7, (left, interval))
+            with self.assertRaisesRegex(RuntimeError, "took longer"): gate.check_link("https://x/" + self.STALL)
+        # Other errors restore them too.
+        with self.assertRaisesRegex(RuntimeError, "aws-access-key"): gate.scan_evidence_text("AKIA" + "Q7RT" * 4, "the text")
+        self.assertIs(signal.getsignal(signal.SIGALRM), mine)
+        self.assertEqual((signal.setitimer(signal.ITIMER_REAL, 0), calls), ((0.0, 0.0), []))
+
+    def test_a_scan_without_a_timer_is_refused(self):
+        gate, errors = self.gate_module(), []
+        def scan():
+            try: gate.scan_evidence_text("fine", "the text")
+            except RuntimeError as exc: errors.append(str(exc))
+        thread = threading.Thread(target=scan)
+        thread.start()
+        thread.join()
+        with mock.patch.object(gate, "signal", argparse.Namespace()): scan()
+        self.assertEqual(len(errors), 2)
+        for error in errors: self.assertIn("cannot limit the time", error)
+
+    def test_a_stalled_scan_stores_nothing_and_blocks_the_merge(self):
+        gate = self.gate_module()
+        tree, tip = self.screen_flow("visual-stall")
+        shot, steps = self.evidence_file("shot.png", self.PNG), self.evidence_file("stall", self.STALL + "\n")
+        def evidence(path, link=self.LINK):
+            argv = ["af", "gate", "evidence", "--repo", str(tree), "--flow-id", "visual-stall", "--media", str(shot), "--steps", str(path), "--link", link]
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, self.env, clear=True), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                import af
+                code = af.main()
+            return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+        self.fake_gitleaks()
+        with mock.patch.object(gate, "SCAN_SECONDS", 0.2), mock.patch.object(gate, "JWT", self.ENDLESS):
+            for result in (evidence(steps), evidence(shot, "https://x/" + self.STALL)):
+                self.assert_not_recorded(result, "visual-stall", "took longer than 0.2 seconds")
+                self.assert_leaves_no_trace(result, "visual-stall", self.STALL)
+        self.script_in_bin("gitleaks", "#!/bin/sh\nexec sleep 5\n")
+        with mock.patch.object(gate, "SCAN_SECONDS", 0.2):
+            started = time.monotonic()
+            self.assert_not_recorded(evidence(steps), "visual-stall", "gitleaks took longer than 0.2 seconds")
+            self.assertLess(time.monotonic() - started, 3)
+        answer = {"number": 7, "headRefOid": tip, "body": self.STALL, "comments": []}
+        with mock.patch.object(gate, "SCAN_SECONDS", 0.2), mock.patch.object(gate, "LINK_TOKEN", self.ENDLESS), \
+                mock.patch.object(gate, "gh_json", return_value=answer):
+            problem = gate.pr_link_problem(tree, "visual-stall", {"number": 7}, tip, self.LINK)
+        self.assertIn("took longer than 0.2 seconds", problem)
+        self.assertNotIn(self.STALL, problem)
+        stored = Path(self.recorded_with(tree, "visual-stall")["path"])
+        with mock.patch.object(gate, "SCAN_SECONDS", 0.2), mock.patch.object(gate, "JWT", re.compile(r"(?:p|p)*b|(?:[a-z./:0-9]|[a-z./:0-9])*%")):
+            self.assertIn("damaged", gate.visual_evidence(self.repo, tree, "visual-stall", tip)[1], stored)
+
+    def recorded_with(self, tree, flow_id):
+        self.fake_gitleaks()
+        return self.recorded(tree, flow_id)
+
+    def test_working_directories_and_references_to_variables_are_no_credentials(self):
+        scan = self.gate_module().scan_evidence_text
+        for text in ("PWD=/tmp/x", "OLDPWD=/tmp/x", "PWD='/tmp/x y'", '{"PWD": "/tmp/x"}', "HOME=/x\\nPWD=/tmp/x", "token=$TOKEN2", "token=${TOKEN_2}", "token=$accessToken",
+                     '"token": "$accessToken"', "https://x/1?token=$TOKEN2&a=b", "Authorization: Bearer $TOKEN2", "Authorization: Bearer ${TOKEN_2}",
+                     "Authorization: Token $accessToken", "Authorization: $accessToken2026"):
+            with self.subTest(text=text): scan(text, "the text")
+        value = "hun" + "ter2"
+        for text in ("PWD={}", "OLDPWD={}", "Uid=ann;Pwd={}", "Pwd=/{}", "DB_PWD=/{}", "token=$a-{}", "token=${a}{}"):
+            with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "credential-field"): scan(text.replace("{}", value), "the text")
+
+    def test_a_link_with_a_preview_pass_or_nested_credentials_is_refused(self):
+        gate, value = self.gate_module(), "hun" + "ter2"
+        links = [f"https://x/1?{name}={value}" for name in (
+            "x-vercel-protection-bypass", "X_VERCEL_PROTECTION_BYPASS", "x%2Dvercel%2Dprotection%2Dbypass", "_vercel_share", "_Vercel-Share", "%5Fvercel%5Fshare",
+            "authBypass", "bypass", "authorization", "cookie")]
+        links += [f"https://x/1#/a?b=c&_vercel_share={value}", f"https://x/1?a=b;_vercel_share={value}", f"https://x/1?next=https%3A%2F%2Fy%2F%3F_vercel_share%3D{value}",
+                  f"https://x/1?next=https://ann:{value}@y/", f"https://x/1?next=https%3A%2F%2Fann%3A{value}%40y%2F", f"https://ann:{value}@x/1", f"https://{value}@x/1",
+                  f"https://x/1?q=password:{value}", f"https://x/1?token=${value}", f"https://x/1?pwd=/{value}", f"https://x/1?pwd=/{value}#top"]
+        for link in links:
+            with self.subTest(link=link):
+                with self.assertRaises((RuntimeError, ValueError)) as caught: gate.check_link(link)
+                self.assertNotIn(value, str(caught.exception))
+        for link in ("https://x/1?_vercel_share=", "https://x/bypass/1", "https://x/1?bypassed=yes", "https://x/1?share=1", "https://x/@ann/1", "https://x/1?mail=ann@x.test"):
+            with self.subTest(link=link): gate.check_link(link)
+
+    def test_a_preview_pass_is_refused_in_new_and_stored_links_without_repeating_it(self):
+        tree, tip = self.screen_flow("visual-pass")
+        value = "hun" + "ter2"
+        links = [f"https://x/1?x-vercel-protection-bypass={value}", f"https://x/1?a=b&_vercel_share={value}"]
+        for link in links:
+            result = self.record_evidence(tree, "visual-pass", link=link)
+            self.assert_not_recorded(result, "visual-pass", "the evidence link")
+            self.assert_leaves_no_trace(result, "visual-pass", value)
+        stored = Path(self.recorded(tree, "visual-pass")["path"]) / "record.json"
+        good = json.loads(stored.read_text())
+        for link in links:
+            stored.write_text(json.dumps({**good, "link": link}))
+            self.pr_talk(tip, link)
+            self.assert_visual_blocked(tree, "visual-pass", "damaged")
+            for run in (self.decide, self.gate_merge):
+                result, _ = run(tree, "visual-pass")
+                self.assertNotIn(value, result.stdout + result.stderr)
+            self.assertNotIn(value, (stored.parent.parent / "decisions.tsv").read_text())
+
+    def test_the_host_of_a_link_must_be_valid(self):
+        check = self.gate_module().check_link
+        for host in ("<invalid>", "%", ".", "..", "a..b", ".a", "-a.test", "a-.test", "a b", "a|b", "a\"b", "a\\b", "a*b", "1.2.3", "1.2.3.4.5", "256.1.1.1", "[::1", "[x]", "[]",
+                     "a" * 64 + ".test", ".".join(["a" * 60] * 5), "％", "＜a＞"):
+            with self.subTest(host=host), self.assertRaisesRegex(ValueError, "^the evidence link must be"): check(f"https://{host}/x")
+        for host in ("localhost", "localhost:3000", "127.0.0.1", "127.0.0.1:8080", "[::1]", "[2001:db8::1]:8443", "x", "a.test.", "my_app.x.test", "a--b.test",
+                     "xn--fsqu00a.test", "例子.測試", "bücher.example", "ตัวอย่าง.ไทย", "उदाहरण.भारत:8443", "1.example"):
+            with self.subTest(host=host): check(f"https://{host}/x")
+
+    def test_text_that_can_go_on_with_the_link_is_no_proof(self):
+        has_link, link = self.gate_module().has_link, "https://proof.example/1"
+        for text in ("[{}中文版.png]({}中文版.png)", "{}影片.mp4", "{}新版?lang=zh", "{}新版/2", "{}版=2", "{}版&a", "{}版#top", "{}版%20", "{}版2", "{}，版.png", "{}?」.png", "{}。png",
+                     "**{}**版.png", "({})，完成.png", "({})版", "({})b", "**({})**b", "**({})_", "({})**",
+                     "[{} proof](https://other.example/)", "[see {} here](https://other.example/)", "[a [b] {}版](https://other.example/)", "[{} x][1]", "[{} x]: https://other.example/", "[{} x]\n\n[{} x]: https://other.example/",
+                     "![{} x](https://other.example/a.png)", "[{} \\] x](https://other.example/)", "[{}版](https://other.example/) and [b](https://c.example/)"):
+            with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
+        for text in ("{}請看", "{}請看 2.png", "{}，完成。", "{}（完成）", "{}，完成\n2", "**({})**", "({})，完成", "({})。下一步", "**({})**，完成", "_({})_", "**({})**。", "({}).", "(**{}**)",
+                     "[{} proof]({})", "[{} x](https://other.example/) {}", "[a] {} [b](https://other.example/)", "- [x] {} [b](https://other.example/)", "[{}]", "[note: {} ] and (more)"):
+            with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
+
+    def test_link_text_and_longer_links_stop_the_direct_and_the_auto_merge(self):
+        tree, tip = self.screen_flow("visual-text")
+        self.recorded(tree, "visual-text")
+        self.required_checks(contexts=["unit"])
+        for checks, body in (([], f"[{self.LINK}中文版.png]({self.LINK}中文版.png)"), ([self.check_run("unit", "IN_PROGRESS", None)], f"{self.LINK}新版?lang=zh")):
+            with self.subTest(body=body):
+                self.gh_pr(tip, checks)
+                self.pr_talk(tip, body)
+                self.assertIn("does not show the evidence link", self.gate_merge(tree, "visual-text")[1]["reasons"][0])
+                self.assert_nothing_merged()
+
+    def test_a_cut_off_major_brand_is_no_video(self):
+        media_suffix = self.gate_module().media_suffix
+        for brand, suffix in ((b"", None), (b"i", None), (b"iso", None), (b"isom", "mp4"), (b"qt  ", "mov")):
+            with self.subTest(brand=brand):
+                self.assertEqual(media_suffix(self.evidence_file("clip", b"\0\0\0\x18ftyp" + brand)), suffix)
+
+    def test_a_record_file_that_changes_during_the_verification_is_noticed(self):
+        gate = self.gate_module()
+        tree, tip = self.screen_flow("visual-moving")
+        media = [self.evidence_file(f"{name}.png", self.PNG + name.encode()) for name in ("one", "two")]
+        stored = Path(self.recorded(tree, "visual-moving", media=media)["path"])
+        backup = self.base / "backup"
+        shutil.copytree(stored, backup)
+        def replace(name, content):
+            (stored / "new").write_bytes(content)
+            os.replace(stored / "new", stored / name)
+        good = json.loads((stored / "record.json").read_text())
+        first = lambda: (stored / "media-1.png").unlink()
+        steps = lambda: replace("steps.txt", b"something else\n")
+        real_hash, real_check = gate.file_sha256, gate.is_steps_text
+        for name, damage, at in (("first image", first, "media-2.png"), ("record", lambda: replace("record.json", b"{}"), "media-2.png"),
+                                 ("steps", steps, "media-2.png"), ("steps after their hash", steps, "steps.txt"), ("extra file", lambda: replace("more", b"x"), "media-2.png")):
+            with self.subTest(name=name):
+                shutil.rmtree(stored)
+                shutil.copytree(backup, stored)
+                done = []
+                def once(where):
+                    if where == at and not done:
+                        done.append(where)
+                        damage()
+                def hashed(path):
+                    digest = real_hash(path)
+                    once(path.name)
+                    return digest
+                def checked(content):
+                    result = real_check(content)
+                    once("steps.txt")
+                    return result
+                with mock.patch.object(gate, "file_sha256", hashed), mock.patch.object(gate, "is_steps_text", checked):
+                    proof, problem = gate.visual_evidence(self.repo, tree, "visual-moving", tip)[:2]
+                self.assertTrue(done)
+                if name == "extra file": self.assertIsNone(problem)
+                else: self.assertIn("damaged", problem)
+        # A record that changes every time ends in a refusal.
+        shutil.rmtree(stored)
+        shutil.copytree(backup, stored)
+        def touched(path):
+            replace("record.json", json.dumps(good).encode())
+            return real_hash(path)
+        with mock.patch.object(gate, "file_sha256", touched):
+            self.assertIn("keeps changing", gate.visual_evidence(self.repo, tree, "visual-moving", tip)[1])
+
+    def test_a_change_during_or_after_the_last_verification_stops_every_merge(self):
+        gate = self.gate_module()
+        real, real_link = gate.visual_record_intact, gate.pr_link_problem
+        args = argparse.Namespace(tests="pass", reviews="pass", reviewed_head=None, owner_approved=False)
+        for kind in ("direct", "auto", "local"):
+            args.flow_id = flow = f"visual-last-{kind}"
+            tree, tip = self.screen_flow(flow, local=kind == "local")
+            if kind == "auto":
+                self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)])
+                self.required_checks(contexts=["unit"])
+            stored, before = Path(self.recorded(tree, flow)["path"]), git(self.repo, "rev-parse", "HEAD")
+            failure, talk = stored.with_name("gate-test-99999999T000000000000Z.json"), self.env["FAKE_GH_TALK_OUT"]
+            failed = {"scope": "full", "command": "fake-test full", "head": tip, "exit_status": 1, "passed": False}
+            changes = {"failed test": (lambda: failure.write_text(json.dumps(failed)), failure.unlink, "no passing full-suite test run"),
+                       "moved head": (lambda: git(tree, "commit", "-q", "--allow-empty", "-m", "later"), lambda: git(tree, "reset", "-q", "--hard", tip), "moved after it was checked"),
+                       "damaged": (lambda: (stored / "media-1.png").write_bytes(self.PNG + b"!"), lambda: (stored / "media-1.png").write_bytes(self.PNG), "damaged"),
+                       "no link": (lambda: os.environ.update(FAKE_GH_TALK_OUT=talk.replace(self.LINK, "")), lambda: None, "does not show the evidence link"),
+                       "damaged late": (lambda: (stored / "media-1.png").write_bytes(self.PNG + b"!"), lambda: (stored / "media-1.png").write_bytes(self.PNG), "visual evidence changed")}
+            for name, (change, undo, reason) in changes.items():
+                if kind == "local" and name in ("no link", "damaged late"): continue
+                with self.subTest(kind=kind, name=name):
+                    calls = []
+                    def verify(directory, record):
+                        intact = real(directory, record)
+                        calls.append("verified")
+                        if calls.count("verified") == 2 and name != "damaged late": change()
+                        return intact
+                    def look(*values):
+                        problem = real_link(*values)
+                        calls.append("looked")
+                        if calls.count("looked") == 2 and name == "damaged late": change()
+                        return problem
+                    self.gh_log.unlink(missing_ok=True)
+                    with mock.patch.object(gate, "visual_record_intact", verify), mock.patch.object(gate, "pr_link_problem", look), \
+                            mock.patch.dict(os.environ, self.env, clear=True):
+                        result, status = gate.merge_flow(self.repo, args)
+                    undo()
+                    self.assertEqual((status, result["decision"]), (2, "blocked"), result)
+                    self.assertIn(reason, result["reasons"][0])
+                    self.assertNotIn("merge", result)
+                    self.assertEqual(git(self.repo, "rev-parse", "HEAD"), before)
+                    self.assert_nothing_merged()
+
+    def test_nothing_is_hashed_or_asked_after_the_last_check(self):
+        gate, order = self.gate_module(), []
+        args = argparse.Namespace(tests="pass", reviews="pass", reviewed_head=None, owner_approved=False, flow_id="visual-order")
+        tree, tip = self.screen_flow("visual-order")
+        self.recorded(tree, "visual-order")
+        def noted(name, real):
+            def call(*values, **options):
+                order.append(name if name != "gh" else " ".join(values[1:3]))
+                return real(*values, **options)
+            return call
+        names = {"file_sha256": "hash", "network_git": "network", "run_gh": "gh", "test_problem": "tests", "review_problem": "reviews", "flow_head": "head", "flow_remotes": "remotes"}
+        with contextlib.ExitStack() as patches:
+            for name, label in names.items(): patches.enter_context(mock.patch.object(gate, name, noted(label, getattr(gate, name))))
+            patches.enter_context(mock.patch.dict(os.environ, self.env, clear=True))
+            self.assertEqual(gate.merge_flow(self.repo, args)[0]["merge"], "merged")
+        order = order[:order.index("pr merge")]
+        self.assertEqual(order[-5:], ["pr view", "head", "remotes", "tests", "reviews"])
+        self.assertEqual(order[-6], "hash")
+
+    def test_the_steps_are_private_from_the_start(self):
+        tree, _ = self.screen_flow("visual-private")
+        steps, log = self.evidence_file("steps-output", "opened the page\n"), self.base / "modes"
+        steps.chmod(0o644)
+        self.script_in_bin("gitleaks", f"#!/bin/sh\nls -l steps.txt > '{log}'\n")
+        result = subprocess.run([str(ROOT / "bin/af"), "gate", "evidence", "--repo", tree, "--flow-id", "visual-private", "--media",
+                                 self.evidence_file("shot.png", self.PNG), "--steps", steps, "--link", self.LINK],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True, umask=0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(log.read_text().startswith("-rw-------"), log.read_text())
+        self.assertEqual((Path(json.loads(result.stdout)["path"]) / "steps.txt").stat().st_mode & 0o777, 0o600)
+        # Not even for a moment: the file is created with its final mode.
+        gate, target = self.gate_module(), self.base / "created"
+        old = os.umask(0)
+        try:
+            with mock.patch.object(gate.os, "fchmod"): gate.write_private(target, b"x")
+        finally: os.umask(old)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        old = os.umask(0o277)
+        try: gate.write_private(self.base / "narrow", b"x")
+        finally: os.umask(old)
+        self.assertEqual((self.base / "narrow").stat().st_mode & 0o777, 0o600)
+
+    def test_af_never_publishes_the_steps(self):
+        marker = "steps-marker-only-on-this-machine"
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                flow = f"visual-quiet-{pending}".lower()
+                tree, tip = self.screen_flow(flow)
+                if pending:
+                    self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)])
+                    self.required_checks(contexts=["unit"])
+                (self.bin / "gh").rename(self.bin / "gh.real")
+                sent = self.base / f"sent-{flow}"
+                self.script_in_bin("gh", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{sent}'\ncat >> '{sent}'\nexec '{self.bin}/gh.real' \"$@\"\n")
+                def run(action, *options):
+                    result = subprocess.run([str(ROOT / "bin/af"), "gate", action, "--repo", tree, "--flow-id", flow, *options],
+                                            cwd=self.repo, env=self.env, capture_output=True, text=True, input="")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertNotIn(marker, result.stdout + result.stderr)
+                    return json.loads(result.stdout)
+                stored = Path(run("evidence", "--media", self.evidence_file("shot.png", self.PNG), "--steps", self.evidence_file("steps", marker + "\n"),
+                                  "--link", self.LINK)["path"])
+                self.assertIn(marker, (stored / "steps.txt").read_text())
+                run("decide", "--tests", "pass", "--reviews", "pass")
+                self.assertEqual(run("merge", "--tests", "pass", "--reviews", "pass")["merge"], "auto" if pending else "merged")
+                self.assertIn("body,comments", sent.read_text())
+                for text in (sent.read_text(), (stored / "record.json").read_text(), (stored.parent / "decisions.tsv").read_text()):
+                    self.assertNotIn(marker, text)
+                (self.bin / "gh.real").rename(self.bin / "gh")
+
+    def test_without_patterns_no_diff_is_read(self):
+        gate = self.gate_module()
+        with mock.patch.object(gate, "git_paths", side_effect=AssertionError("read a diff")):
+            self.assertEqual(gate.high_risk_paths(self.repo, [], "HEAD"), [])
 
     def test_decide_returns_exit_two_for_failed_checks_and_zero_for_merge(self):
         worktree = self.create_flow("gate-exit-status")

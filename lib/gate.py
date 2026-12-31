@@ -1,15 +1,23 @@
 """Test, commit, and merge-decision gates for flow worktrees."""
 
+import base64
+import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from config import load_recorded_config
 from related import FILES_PLACEHOLDER, quoted, select, split_files_command, unproven
@@ -27,13 +35,47 @@ SECRET_PATTERNS = [
     ("named-secret", re.compile(r"(?i)\b(?:api[_-]?key|client[_-]?secret|access[_-]?token)\b\s*[:=]\s*[\"']?[A-Za-z0-9/+_=-]{24,}")),
 ]
 
+# Longest time in seconds for one scan of evidence or of pull request text; it is interrupted then and counts as refused.
+SCAN_SECONDS = 10
+# Only for evidence. Adding these to SECRET_PATTERNS would change `gate commit`. They find simple forms and can miss others.
+# The first part of a JWT is not searched whole: a text of many eyJ would take quadratic time.
+JWT = re.compile(r"[A-Za-z0-9_-]\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]")
+AUTHORIZATION = re.compile(r"""(?i)(\bauthorization[\\"']*\s*[:=][\s\\"']*)?\b(bearer|basic)[ \t]+([a-z0-9._~+/=-]+)""")
+REDACTED = re.compile(r"(?i)[*•….x\s-]*|(?:<[a-z _-]*>|\[[a-z _-]*\]|\$?\{+[a-z _-]*\}+|redacted|hidden|masked|removed|filtered|deleted)"
+                      r"|null|none|nil|undefined|true|false|\$[a-z_]\w*|\$\{[a-z_]\w*\}|(?-i:process\.env\.[A-Z0-9_]+)")
+# Words that follow Bearer or Basic in prose, and names such as YOUR_ACCESS_TOKEN that stand for a value.
+AUTHORIZATION_WORD = re.compile(r"(?i)(?:(?:your|my|the|access|refresh|id|api|auth)[_-]?)*(?:tokens?|key)\.?"
+                                r"|auth|authentication|authorization|credentials?|headers?|scheme")
+# Compared by the end of the name, in lower case and without separators, so DB_PASSWORD and X-Goog-Security-Token count
+# and max_tokens or token_type do not.
+CREDENTIAL_NAME = re.compile(r"(?:password(?:confirm(?:ation)?)?|passwd|pwd|passphrase|passcode|(?:db|user|smtp)pass|token|secret"
+                             r"|(?:api|secret|access|private|auth|account|encryption|signing)key|secretkeybase|signature|sess(?:ion)?id)[0-9]*\Z"
+                             r"|\A(?:sig|sid|session|csrf|xsrf|jwt)\Z")
+# name=value, or a name whose value is quoted, as in JSON. The backslashes before the quotes allow JSON inside a JSON string,
+# where \n or \u0026 (&) can stand right before a name.
+FIELD = re.compile(r"""(?<![\w%-])(?:(?<=\\)(?:u0026|[nrt]))?([\w%-]+)(?:\]?=(?![=>])"""
+                   r"""|(?:\\*["']\]?\s*(?:=>|:=|[:=])\s*|\]?[ \t]*(?:=>|:=|[:=])[ \t]*)(?=\\*["']))""")
+# The closing quote may be missing in cut-off output. A list, an object or a placeholder with spaces is no value.
+FIELD_VALUE = re.compile(r"""(\\*["'])((?:(?!\1)[^\n]){1,500})|([<\[{][^\s"'<>\[\]{},:]{1,500}[>\]}]|[^\s"'\\&;,<\[{][^\s"'\\&;,#]{0,500})""")
+# Names that only count in a link: passes for protected preview deployments, and headers given as a parameter.
+LINK_NAME = re.compile(r"(?:bypass|vercelshare|authorization)\Z|\A(?:set)?cookies?\Z")
+LINK_USER = re.compile(r":(?:\\?/){2}[^\s/?#&]*@")
+SCHEME = re.compile(r"(?i)bearer|basic|token|api-?key|key|digest|negotiate|ntlm|hawk|oauth|dpop|hmac|signature|aws4-hmac-sha256")
+AUTHORIZATION_HEADER = re.compile(r"""(?i)authorization[\\"']*[ \t]*(?:=>|[:=])[ \t\\"'`]*"""
+                                  r"""(?=([^\s"'`\\,;]{1,500})(?:[ \t]+([^\s"'`\\,;]{1,500}))?([^\n]{0,1000}))""")
+AUTHORIZATION_PARAMETER = re.compile(r"""([\w-]+)=\\*"?([^\s"',\\]*)""")
+PLAIN_PARAMETER = re.compile(r"(?i)username|credential|realm|uri|algorithm|qop|nc|nonce|opaque|charset|signedheaders|headers|version|keyid|id|ts|created|expires"
+                             r"|oauth_(?:version|nonce|timestamp|signature_method)")
+AUTHORIZATION_STATUS = re.compile(r"(?i)(?:is|was|not|expired|missing|invalid|valid|required|accepted|rejected|failed|revoked|refreshed|ok|sent|added|removed|found)\W*")
+
 def git_paths(repo, *args):
     output = git(repo, *args).stdout
     return [path for path in output.split("\0") if path]
 
 def high_risk_paths(repo, patterns, base, head="HEAD"):
+    if not patterns: return []
     changed = git_paths(repo, "diff", "--no-renames", "--name-only", "-z", f"{base}..{head}")
-    if not changed or not patterns: return []
+    if not changed: return []
     with tempfile.TemporaryDirectory(prefix="af-high-risk-") as temp:
         git(temp, "init", "--template=", "-q")
         exclude = Path(temp) / ".git" / "info" / "exclude"
@@ -231,20 +273,110 @@ def restore_index(snapshot):
     else:
         path.write_bytes(content)
 
+def scan_text(text, where):
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            raise RuntimeError(f"secret pattern {label} found in {where}")
+
+def within_limit(where, check, *args):
+    """check(*args), interrupted after SCAN_SECONDS; a clock read afterwards would not stop a pattern that backtracks forever."""
+    armed = True
+    def stop(*_):
+        if armed: raise RuntimeError(f"the scan of {where} took longer than {SCAN_SECONDS} seconds, so it counts as refused")
+    try:
+        handler = signal.signal(signal.SIGALRM, stop)
+    except (AttributeError, ValueError):  # no SIGALRM on this system, or not the main thread
+        raise RuntimeError(f"cannot limit the time of the scan of {where}, so it was not scanned and counts as refused") from None
+    started, timer = time.monotonic(), (0, 0)
+    try:
+        try:
+            timer = signal.setitimer(signal.ITIMER_REAL, SCAN_SECONDS, SCAN_SECONDS)
+            return check(*args)
+        finally:
+            armed = False  # an alarm from here on must not keep the rest from being restored
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, handler or signal.SIG_DFL)
+        if timer[0]: signal.setitimer(signal.ITIMER_REAL, max(timer[0] - (time.monotonic() - started), 0.001), timer[1])
+
+def is_redacted(value):
+    value = unquote(value)
+    return any(pattern.fullmatch(text) for text in (value, value.rstrip(").,:!?]}>")) for pattern in (REDACTED, AUTHORIZATION_WORD))
+
+def is_opaque(value):
+    return re.search(r"[A-Za-z]{20}", value) is not None or len(value) >= 8 and re.search(r"[0-9]|[a-z][A-Z]", value) is not None
+
+def is_credential(header, scheme, value):
+    if REDACTED.fullmatch(value) or AUTHORIZATION_WORD.fullmatch(value): return False
+    if header: return True
+    if scheme.lower() == "basic":  # only base64 of user:password, because "basic" is an ordinary word
+        try:
+            decoded = base64.b64decode(value + "=" * (-len(value) % 4), validate=True).decode()
+        except ValueError:
+            return False
+        return ":" in decoded and decoded.isprintable()
+    return is_opaque(value)
+
+def normalised(name):
+    return re.sub(r"[\W_]", "", unquote_plus(name)).lower()
+
+def names_credential(name):
+    return bool(CREDENTIAL_NAME.search(normalised(name)) or re.search(r"(?i)[-_.]si[dg]\Z", name))
+
+def is_secret_field(text, field):
+    if not names_credential(field[1]): return False
+    # Only the values of credential names are read here, so a value that holds another field is still searched.
+    found = FIELD_VALUE.match(text, field.end())
+    if not found or is_redacted(value := found[2] or found[3]): return False
+    return not (field[1] in ("PWD", "OLDPWD") and value.startswith("/"))  # the shell's working directories
+
+def is_authorization(scheme, value, rest):
+    """Whether what follows an Authorization header name is a credential and not prose."""
+    known = SCHEME.fullmatch(scheme)
+    if not known:
+        if is_redacted(scheme): return False
+        if is_opaque(scheme) or not value and has_letter_and_digit(scheme): return True
+    if not value or re.match(r"\$\{|\$\(|\{\{|%[s(]", value): return False
+    if (parameter := re.match(r"([\w-]+)=(?!=)", value)) and (PLAIN_PARAMETER.fullmatch(parameter[1]) or not is_opaque(parameter[1])):
+        return any(not PLAIN_PARAMETER.fullmatch(name) and not is_redacted(content)
+                   for name, content in AUTHORIZATION_PARAMETER.findall(value + rest))
+    if is_redacted(value) or AUTHORIZATION_STATUS.fullmatch(value): return False
+    # Without a digit only a known scheme with nothing but one word after it is a header.
+    return has_letter_and_digit(value) or is_opaque(value) or known is not None and not re.match(r"[ \t]+\w", rest)
+
+def has_letter_and_digit(value):
+    return re.search(r"[A-Za-z]", value) is not None and re.search(r"[0-9]", value) is not None
+
+def evidence_secret(text):
+    """The kind of credential in the text, or None."""
+    if JWT.search(text): return "jwt"
+    if (any(is_credential(*match.groups()) for match in AUTHORIZATION.finditer(text))
+            or any(is_authorization(*match.groups()) for match in AUTHORIZATION_HEADER.finditer(text))): return "authorization"
+    return "credential-field" if any(is_secret_field(text, match) for match in FIELD.finditer(text)) else None
+
+def scan_evidence_text(text, where):
+    def scan():
+        scan_text(text, where)
+        # A URL inside a URL is percent-encoded.
+        found = evidence_secret(text) or (evidence_secret(plain) if (plain := unquote(text)) != text else None)
+        if found: raise RuntimeError(f"secret pattern {found} found in {where}")
+    within_limit(where, scan)
+
 def scan_added_lines(repo):
     patch = git(repo, "--literal-pathspecs", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv",
                 "--unified=0").stdout
     added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-    for label, pattern in SECRET_PATTERNS:
-        if pattern.search(added):
-            raise RuntimeError(f"secret pattern {label} found in added lines")
+    scan_text(added, "added lines")
     return "regex"
 
-def scan_staged(repo):
+def scan_staged(repo, timeout=None):
     executable = shutil.which("gitleaks")
     if not executable: return scan_added_lines(repo)
-    result = subprocess.run([executable, "protect", "--staged"], cwd=repo, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run([executable, "protect", "--staged"], cwd=repo, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"gitleaks took longer than {timeout} seconds, so the scan counts as refused") from None
     if result.returncode:
         raise RuntimeError("gitleaks found a secret or could not scan the staged changes")
     return "gitleaks"
@@ -285,6 +417,212 @@ def flow_context(repo, flow_id):
         raise RuntimeError(f"flow worktree belongs to another repository: {path}")
     return record, path
 
+def dirty(worktree):
+    return bool(git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout)
+
+def checkout(worktree):
+    """[branch ref, commit] the worktree has checked out."""
+    return [git(worktree, *query, check=False).stdout.strip()
+            for query in (("symbolic-ref", "--quiet", "HEAD"), ("rev-parse", "HEAD"))]
+
+def open_regular(path):
+    # O_NONBLOCK: opening a FIFO without a writer would wait forever.
+    stream = open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    if stat.S_ISREG(os.fstat(stream.fileno()).st_mode): return stream
+    stream.close()
+    raise OSError(0, "not a regular file")
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open_regular(path) as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""): digest.update(block)
+    return digest.hexdigest()
+
+def write_private(path, content):
+    """Create a file that only its owner can read, whatever the umask is and from its first moment on."""
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)  # the umask may have removed more
+        stream.write(content)
+
+def open_input(source, label):
+    # Messages name the option, not the path or the content: either could hold a secret.
+    try:
+        return open_regular(source)
+    except OSError as exc:
+        raise RuntimeError(f"{label} must be an existing regular file, not a symlink ({exc.strerror})") from None
+
+def media_suffix(path):
+    """File name suffix for an image or video, recognised by its leading bytes; None for anything else."""
+    with open_regular(path) as stream: start = stream.read(64)
+    if start.startswith(b"\x89PNG\r\n\x1a\n"): return "png"
+    if start.startswith(b"\xff\xd8\xff"): return "jpg"
+    if start.startswith((b"GIF87a", b"GIF89a")): return "gif"
+    if start[:4] == b"RIFF" and start[8:12] == b"WEBP": return "webp"
+    if start[4:8] == b"ftyp":
+        if len(start) < 12 or start[8:12] in (b"M4A ", b"M4B ", b"M4P "): return None  # cut off, or audio only
+        return {b"qt  ": "mov", b"heic": "heic", b"heix": "heic", b"mif1": "heic", b"avif": "avif"}.get(start[8:12], "mp4")
+    if start.startswith(b"\x1a\x45\xdf\xa3"): return "webm" if b"webm" in start else "mkv"
+    return None
+
+def is_steps_text(content):
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+    # Letters, digits, punctuation or symbols; the listed ones have no glyph.
+    return "\0" not in text and any(unicodedata.category(char)[0] in "LNPS" and char not in "\u115f\u1160\u2800\u3164\uffa0" for char in text)
+
+def is_host(host):
+    """Whether this is an IP address or a host name, international ones included; may raise ValueError instead."""
+    if ":" in host: return "%" not in host and bool(ipaddress.IPv6Address(host))
+    name = host.encode("idna").decode()
+    labels = name.removesuffix(".").split(".")
+    if labels[-1].isdigit(): ipaddress.IPv4Address(name)
+    return len(name) <= 253 and all(re.fullmatch(r"(?!-)[A-Za-z0-9_-]{1,63}(?<!-)", label) for label in labels)
+
+def check_link(link):
+    """Refuse a link that is not a plain web address or that carries a credential, without repeating it."""
+    try:
+        parts = urlsplit(link)
+        valid = (parts.scheme in ("http", "https") and parts.hostname and "@" not in parts.netloc and is_host(parts.hostname)
+                 and ("[" in parts.netloc) == (":" in parts.hostname) and link.isprintable() and " " not in link and (parts.port or True))
+    except ValueError:  # its text would repeat the link
+        valid = False
+    if not valid:
+        raise ValueError("the evidence link must be an http or https URL with a valid host, without whitespace, "
+                         "control characters or user:password@")
+    scan_evidence_text(link, "the evidence link")
+    for text in (link, unquote(link)):  # a URL inside a URL is percent-encoded
+        # Fragments can hold a route with its own query, so every separator starts a parameter.
+        fields = [part.partition(sign)[::2] for part in re.split(r"[?#&;]", text)[1:] for sign in "=:"]
+        if LINK_USER.search(text) or any(value and (names_credential(name) or LINK_NAME.search(normalised(name))) for name, value in fields):
+            raise ValueError("the evidence link has a credential in it, such as a query or fragment parameter: "
+                             "use a link that is safe to publish")
+
+def scan_evidence(worktree, steps, link):
+    scan_evidence_text(steps.decode(), "the --steps file")
+    if not shutil.which("gitleaks"): return
+    with tempfile.TemporaryDirectory(prefix="af-evidence-scan-") as temp:
+        git(temp, "init", "--template=", "-q")
+        write_private(Path(temp) / "steps.txt", steps)
+        (Path(temp) / "link.txt").write_text(link + "\n")
+        git(temp, "add", "-f", "--", "steps.txt", "link.txt")
+        for name in (".gitleaks.toml", ".gitleaksignore"):
+            if (worktree / name).is_file(): shutil.copyfile(worktree / name, Path(temp) / name)
+        scan_staged(temp, SCAN_SECONDS)
+
+def record_visual_evidence(root, args):
+    """Store proof that the screen was operated at the flow head: all of it or nothing."""
+    record, worktree = flow_context(root, args.flow_id)
+    if "visual_evidence" not in load_recorded_config(record, root):
+        raise RuntimeError("visual_evidence is not configured for this repository")
+    head = flow_head(root, args.flow_id)
+    def check_checkout():
+        if checkout(worktree) != [f"refs/heads/af/{args.flow_id}", head]:
+            raise RuntimeError("the flow branch or checkout moved: operate the screen again at the new head")
+        if dirty(worktree):
+            raise RuntimeError("the flow worktree has uncommitted or untracked files: commit first, "
+                               "and keep the evidence files outside the worktree")
+    check_checkout()
+    check_link(args.link)
+    created = datetime.now(timezone.utc)
+    final = evidence_directory(root, args.flow_id) / f"visual-evidence-{created.strftime('%Y%m%dT%H%M%S%fZ')}"
+    final.parent.mkdir(parents=True, exist_ok=True)
+    # The leading dot keeps a draft that a killed process leaves behind from being read as evidence.
+    draft = Path(tempfile.mkdtemp(prefix=".visual-evidence-", dir=final.parent))
+    try:
+        files = []
+        for number, source in enumerate(args.media, 1):
+            label, copy = f"--media file {number}", draft / f"media-{number}"
+            with open_input(source, label) as stream, copy.open("xb") as target: shutil.copyfileobj(stream, target)
+            if not copy.stat().st_size: raise RuntimeError(f"{label} is empty")
+            suffix = media_suffix(copy)
+            if not suffix:
+                raise RuntimeError(f"{label} is not a PNG, JPEG, GIF, WebP, MP4, MOV, HEIC, AVIF, Matroska or WebM file")
+            copy = copy.rename(copy.with_suffix(f".{suffix}"))
+            files.append({"name": copy.name, "kind": "media", "sha256": file_sha256(copy)})
+        with open_input(args.steps, "--steps file") as stream: content = stream.read()
+        if not is_steps_text(content):
+            raise RuntimeError("--steps file must be UTF-8 text that is not blank and has no NUL byte")
+        # A killed process must not leave unscanned steps in the evidence directory, so they enter it after the scan.
+        scan_evidence(worktree, content, args.link)
+        write_private(draft / "steps.txt", content)
+        files.append({"name": "steps.txt", "kind": "steps", "sha256": hashlib.sha256(content).hexdigest()})
+        write_record(draft / "record.json", {"head": head, "created_at": created.isoformat(), "link": args.link, "files": files})
+        check_checkout()
+        os.rename(draft, final)
+    finally:
+        shutil.rmtree(draft, ignore_errors=True)
+    return {"head": head, "link": args.link, "path": str(final), "files": files}
+
+def visual_record_intact(directory, record):
+    try:
+        check_link(record["link"])
+        files = record["files"]
+        if datetime.fromisoformat(record["created_at"]).utcoffset() is None or directory.is_symlink(): return False
+        names = [item["name"] for item in files]
+        media = [item["name"] for item in files if item["kind"] == "media"]
+        if (not media or len(set(names)) != len(names)
+                or [item["name"] for item in files if item["kind"] != "media"] != ["steps.txt"]
+                or any(item["kind"] not in ("media", "steps") for item in files)):
+            return False
+        for name in media:
+            found = re.fullmatch(r"media-[0-9]+\.([a-z0-9]+)", name)
+            if not found or media_suffix(directory / name) != found[1]: return False
+        if any(file_sha256(directory / item["name"]) != item["sha256"] for item in files if item["kind"] == "media"): return False
+        with open_regular(directory / "steps.txt") as stream: steps = stream.read()
+        return [hashlib.sha256(steps).hexdigest()] == [item["sha256"] for item in files if item["kind"] == "steps"] and is_steps_text(steps)
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+VISUAL_RECORD = re.compile(r"visual-evidence-[0-9]{8}T[0-9]{12}Z")
+
+def visual_records(root, flow_id):
+    """Record directories, newest first."""
+    return [path for path in sorted(evidence_directory(root, flow_id).glob("visual-evidence-*"), reverse=True)
+            if VISUAL_RECORD.fullmatch(path.name) and path.is_dir()]
+
+def evidence_state(root, flow_id):
+    """Identity, size and times of every record directory and its files, without following links; None when one cannot be read."""
+    def state(path):
+        found = os.lstat(path)
+        return str(path), found.st_dev, found.st_ino, found.st_mode, found.st_size, found.st_mtime_ns, found.st_ctime_ns
+    try:
+        return [state(path) for record in visual_records(root, flow_id) for path in (record, *sorted(record.iterdir()))]
+    except OSError:
+        return None
+
+def visual_evidence(root, worktree, flow_id, head):
+    """(proof from the newest record at `head`, why there is none and the command to run, state of the records it was read from)."""
+    again = (f"operate the screen at {head[:12]}, then run af gate evidence --repo {shlex.quote(str(worktree))} "
+             f"--flow-id {flow_id} --media FILE [FILE ...] --steps FILE --link URL")
+    # Hashing large files takes time: a record published or changed meanwhile was not what was checked.
+    for _ in range(3):
+        state = evidence_state(root, flow_id)
+        answer = newest_visual_evidence(visual_records(root, flow_id), head, again)
+        if state is not None and evidence_state(root, flow_id) == state: return *answer, state
+    return None, f"the visual evidence keeps changing while it is checked: wait for af gate evidence to finish, or {again}", None
+
+def newest_visual_evidence(records, head, again):
+    damaged = f"the visual evidence is damaged: {again}"
+    other = None
+    for directory in records:
+        try:
+            with open_regular(directory / "record.json") as stream: record = json.loads(stream.read().decode())
+        except (OSError, RecursionError, ValueError):
+            record = None
+        # An unreadable record may be the newest one of this head, so an older one does not replace it.
+        if not isinstance(record, dict) or not isinstance(record.get("head"), str) or not FULL_SHA.fullmatch(record["head"]): return None, damaged
+        if record["head"] == head:
+            if not visual_record_intact(directory, record): return None, damaged
+            return {"head": head, "link": record["link"], "path": str(directory)}, None
+        other = other or record["head"]
+    if other:
+        return None, (f"visual evidence is recorded for another head ({other[:12]}); "
+                      f"new commits need operating and recording again: {again}")
+    return None, f"screen files changed, but no visual evidence is recorded: {again}"
+
 def add_gate_parser(commands):
     parser = commands.add_parser("gate", help="run test, commit, and merge gates")
     actions = parser.add_subparsers(dest="gate_action", required=True)
@@ -307,6 +645,12 @@ def add_gate_parser(commands):
         if name == "merge":
             action.add_argument("--owner-approved", action="store_true",
                                 help="the owner approved merging an ask decision or a diff that touches owner_approval_paths")
+    evidence = add_flow_args(actions.add_parser(
+        "evidence", help="record proof that the changed screen was operated at the flow head (needs visual_evidence in the config)"))
+    evidence.add_argument("--media", nargs="+", action="extend", metavar="FILE", required=True,
+                          help="screenshots or videos; af does not scan them for secrets, so look at them first")
+    evidence.add_argument("--steps", metavar="FILE", required=True, help="text output of the operated steps")
+    evidence.add_argument("--link", metavar="URL", required=True, help="where reviewers can see the evidence; gate merge needs it in the PR")
     commit = add_flow_args(actions.add_parser("commit"))
     commit.add_argument("--paths", nargs="+", required=True)
     commit.add_argument("--message", required=True)
@@ -376,7 +720,8 @@ def change_base(remotes, worktree, flow_id, recorded, head):
 def evaluate(root, args, tip=None):
     """Return (decision result, exit status, flow worktree or None, recheck); shared by gate decide and gate merge.
 
-    recheck() says what changed since, or None; gate merge calls it right before it merges."""
+    recheck(verify=True) verifies the visual evidence again in full. recheck() is quick and local, neither hashes nor uses the
+    network, and is the last thing gate merge does before it merges. Both say what changed since, or None."""
     head = tip or flow_head(root, args.flow_id)
     shas = {"head": head} if head else {}
     def blocked(reason, worktree):
@@ -399,6 +744,7 @@ def evaluate(root, args, tip=None):
     try:
         high = high_risk_paths(worktree, config.get("high_risk_paths", []), base, head)
         owner = high_risk_paths(worktree, config.get("owner_approval_paths", []), base, head)
+        screens = high_risk_paths(worktree, config.get("visual_evidence", {}).get("paths", []), base, head)
     except (RuntimeError, ValueError) as exc:
         return blocked(f"cannot check changed paths: {exc}", worktree)
     if args.tests not in ("pass", "ci") or args.reviews != "pass":
@@ -426,13 +772,26 @@ def evaluate(root, args, tip=None):
             decision, reasons = "blocked", [f"no CI evidence for the tests: {exc}"]
     if problem := review_problem(root, args, head):
         decision, reasons = "blocked", [*(reasons if decision == "blocked" else []), problem]
-    def recheck():
+    proof = verified = None
+    if screens:
+        evidence["visual_evidence_paths"] = screens
+        proof, problem, verified = visual_evidence(root, worktree, args.flow_id, head)
+        if proof: evidence["visual_evidence"] = proof
+        else: decision, reasons = "blocked", [*(reasons if decision == "blocked" else []), problem]
+    def recheck(verify=False):
+        nonlocal verified
+        if verify:
+            if not screens: return None
+            latest, problem, verified = visual_evidence(root, worktree, args.flow_id, head)
+            return problem or (None if latest == proof else "visual evidence was recorded again: run af gate merge again")
         if flow_head(root, args.flow_id) != head: return f"af/{args.flow_id} moved after it was checked"
         try:
             if flow_remotes(root, worktree) != remotes: return "the Git remotes changed after they were checked"
         except RuntimeError as exc:
             return f"cannot read the Git remotes again: {exc}"
-        return test_problem(root, args, config, head) or review_problem(root, args, head)
+        if problem := test_problem(root, args, config, head) or review_problem(root, args, head): return problem
+        if not screens or evidence_state(root, args.flow_id) == verified: return None
+        return "the visual evidence changed after it was verified: run af gate merge again"
     return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner,
              **evidence, **({"reviewed_head": head} if args.reviewed_head and decision != "blocked" else {}), **shas},
             DECISION_STATUS[decision], worktree, recheck)
@@ -468,7 +827,7 @@ def gh_json(worktree, *args):
     if result.returncode: raise RuntimeError(result.stderr.strip() or f"gh {' '.join(args[:2])} failed")
     try:
         return json.loads(result.stdout)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError(f"gh {' '.join(args[:2])} returned invalid JSON: {exc}") from exc
 
 def required_checks(worktree, base, repo="{owner}/{repo}"):
@@ -546,9 +905,112 @@ def ci_evidence(root, worktree, args, config, head, remotes):
     checks = passed_checks(worktree, repo, settings["checks"], pr, head)
     return {"repo": repo, "pr": pr["number"], "checks": checks, "local_test": settings["local_test"]}
 
+LINK_TITLE = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\))"""
+# Link targets and URLs, leftmost first. `rest` is what makes an inline target malformed; it still belongs to it.
+LINK_TOKEN = re.compile(
+    r"(?is)(?P<inline>\]\()\s*(?:<([^<>\n]*)>|((?!<)(?:[^\s()\\]|\\\S|\((?:[^\s()\\]|\\\S)*\))*))"
+    rf"(?:(?=[\s)]|\Z)(?:\s+{LINK_TITLE}\s*\))?|(?P<rest>\S+))"
+    rf"|\]:\s*(?:<([^<>\n]*)>|((?!\[)\S+))(?:\s+{LINK_TITLE})?"  # reference definition
+    r"""|(?<!\S)(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"""
+    r"|<([a-z][a-z0-9+.-]*:[^\s<>]*)>"
+    r"|(?P<url>(?:(?:https?|ftp)://|www\.)(?:(?!\]\()[^\s<])*)")
+
+HTML_COMMENT = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
+# An <a> tag with its text, up to the next <a> or </a>. A quote that is never closed ends the tag, so that no text is read twice.
+HTML_ANCHOR = re.compile(r"""(?is)<a(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)(?:(?:>|(?=["']))(?P<text>.*?)(?=</?a[\s/>]|\Z)|\Z)""")
+HTML_ATTRIBUTE = re.compile(r"""([^\s"'>/=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
+
+def shown_anchor(anchor):
+    """The anchor with only its href; its text shows any URL. Images, and brackets for the Markdown around it, stay."""
+    if anchor["text"] is None: return anchor[0]  # no complete tag, so plain text
+    href = next((value for name, value in HTML_ATTRIBUTE.findall(anchor[1]) if name.lower() == "href"), None)
+    if href is None: return "<a>" + anchor["text"]
+    return f"<a href={href}>" + "".join(re.findall(r"(?i)<(?:img|video)\s[^<>]*>|\\.|[\[\]]", anchor["text"]))
+
+CLOSING = "，。、；：！？”’」』）】》〉"
+
+def has_link(text, link):
+    """Whether text holds exactly this link, not one that merely contains it. When in doubt it does not."""
+    text = HTML_ANCHOR.sub(shown_anchor, HTML_COMMENT.sub("<>", text))  # GitHub hides comments
+    # ASCII only: Chinese text or punctuation may follow a URL directly. A link that is not ASCII could go on with it.
+    word = "A-Za-z0-9" if link.isascii() else r"\w"
+    # Punctuation after the link ends a sentence, unless more of a URL follows it.
+    # After ASCII punctuation, as in 1?版本=2 or 1.中文, any other character may continue the URL; only closing CJK punctuation may follow.
+    # Other text may follow the link only as long as no part of a URL comes after it, as in 1中文版.png.
+    ends = (rf"(?![.,:;!?')\]]*[{word}/#@$&(\[+=%\\_~*-])"
+            rf"""(?![.,:;!?')\]]+[{CLOSING}]*[^\s.,:;!?')\]{CLOSING}"<>|`{{}}^])"""
+            r"(?![.,:;!?')\]]*[^\x00-\x7f][^\s<]*[A-Za-z0-9./?=&#%+@$:~\\_-])")
+    def closed(run):
+        # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
+        # _ before a letter of any language closes nothing.
+        return rf"(?:{re.escape(run[::-1])}(?!(?<=_)\w))?"
+    end = counted = 0
+    opened, plain, labelled = [], [], False  # positions of open [ and of links in plain text
+    def close():
+        """The text of a Markdown link shows any URL, so a link in it proves nothing."""
+        start = opened.pop()
+        while plain and plain[-1] > start: plain.pop()
+    def count(stop):
+        nonlocal labelled
+        for bracket in re.compile(r"\\.|[\[\]]").finditer(text, counted, stop):
+            if bracket[0] == "[": opened.append(bracket.start())
+            elif bracket[0] == "]" and opened:
+                follows = text[bracket.end():bracket.end() + 1]
+                # The label of a reference definition: the same label elsewhere is the text of that link.
+                if follows == ":" and plain and plain[-1] > opened[-1]: labelled = True
+                if follows in ("[", ":"): close()
+                else: opened.pop()
+    for token in LINK_TOKEN.finditer(text):
+        gap, start, end = text[end:token.start()], token.start(), token.end()
+        if token["url"] is None:  # a link target: it must be this link and nothing else
+            if token["inline"]:
+                # Without an open [ this is no link, but part of the URL or text before it.
+                count(start)
+                counted = end
+                if not opened: continue
+                close()
+            if token["rest"] is None and link in token.groups(): return True
+            continue
+        if not text.startswith(link, start): continue
+        run = gap[len(gap.rstrip("*_~")):]
+        before = text[max(start - len(run) - 2, 0):start - len(run)]
+        if re.search(r"""[A-Za-z0-9/=?&#%+@<]\Z|=["']\Z""", before): continue
+        after = closed(run) + ends
+        if before.endswith("("):
+            outer = gap[:len(gap) - len(run) - 1]
+            after = rf"{closed(run)}(?:\s|\){closed(outer[len(outer.rstrip('*_~')):])}(?![^\x00-\x7f{CLOSING}]){ends})"
+        if re.compile(after).match(text, start + len(link)): plain.append(start)
+    count(len(text))
+    return bool(plain) and not labelled
+
+def pr_link_problem(worktree, flow_id, pr, tip, link):
+    """Why the PR being merged does not show the evidence link in its body or a comment, or None."""
+    number = pr.get("number")
+    try:
+        answer = gh_json(worktree, "pr", "view", f"af/{flow_id}", "--json", "number,headRefOid,body,comments")
+        # True == 1 in Python, so only the exact type proves the same number.
+        if (not isinstance(answer, dict) or type(answer.get("number")) is not int or type(number) is not int
+                or not isinstance(answer.get("comments"), list)):
+            raise RuntimeError("unexpected pull request data from gh")
+        texts = [answer.get("body"), *(item.get("body") if isinstance(item, dict) else None for item in answer["comments"])]
+        if not all(isinstance(text, str) for text in texts): raise RuntimeError("unexpected pull request data from gh")
+    except (RuntimeError, ValueError):
+        # Fixed text: what gh or the parser says could repeat a secret from the pull request.
+        return (f"cannot read the body and comments of PR {number} for the evidence link: "
+                "gh pr view returned invalid JSON, unexpected data or an error")
+    if answer["number"] != number or answer.get("headRefOid") != tip:
+        return f"the evidence link was looked up on another pull request or head than PR {number} at {tip[:12]}"
+    try:
+        if within_limit(f"PR {number} for the evidence link", lambda: any(has_link(text, link) for text in texts)): return None
+    except RuntimeError as exc:
+        return str(exc)
+    return (f"PR {number} does not show the evidence link: add it to the PR body or run "
+            f"gh pr comment {number} --body {shlex.quote(link)}")
+
 def evidence_notes(result):
-    ci, reviewed = result.get("ci_evidence"), result.get("reviewed_head")
-    return ([f"tests proven by CI on PR {ci['pr']}: {', '.join(ci['checks'])}"] if ci else []) + (
+    ci, reviewed, visual = result.get("ci_evidence"), result.get("reviewed_head"), result.get("visual_evidence")
+    return ([f"visual evidence {visual['link']} in {visual['path']}"] if visual else []) + (
+        [f"tests proven by CI on PR {ci['pr']}: {', '.join(ci['checks'])}"] if ci else []) + (
         [f"reviewed head (host statement) {reviewed}"] if reviewed else [])
 
 def merge_flow(root, args):
@@ -566,12 +1028,18 @@ def merge_flow(root, args):
 
     def blocked(reason):
         return {**result, "decision": "blocked", "reasons": [reason]}, 2
-    def changed():
+    def changed(verify=False):
         """A blocked answer when what evaluate accepted no longer holds, or None."""
-        problem = recheck()
+        problem = recheck(verify)
         if not problem: return None
-        for key in ("ci_evidence", "reviewed_head"): result.pop(key, None)
+        for key in ("ci_evidence", "reviewed_head", "visual_evidence"): result.pop(key, None)
         return blocked(f"changed before the merge: {problem}")
+
+    def unlinked():
+        """A blocked answer when screen files changed and the PR does not show the evidence link, or None."""
+        proof = result.get("visual_evidence")
+        problem = pr_link_problem(worktree, args.flow_id, pr, tip, proof["link"]) if proof else None
+        return blocked(problem) if problem else None
 
     # A remote in either the primary checkout's or the flow worktree's config means the PR path.
     if not flow_remotes(root, worktree):
@@ -580,7 +1048,7 @@ def merge_flow(root, args):
     view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json", PR_FIELDS)
     try:
         pr = json.loads(view.stdout) if view.returncode == 0 else None
-    except ValueError:
+    except (ValueError, RecursionError):
         pr = None
     rollup = pr.get("statusCheckRollup") or [] if isinstance(pr, dict) else None
     if (not isinstance(rollup, list) or not all(isinstance(item, dict) for item in rollup)
@@ -601,6 +1069,7 @@ def merge_flow(root, args):
 
     failing, pending = classify_checks(rollup)
     if failing: return blocked(f"CI is failing: {', '.join(failing)}")
+    if stop := unlinked(): return stop
     # An empty rollup with workflow files means CI may not have registered on the PR yet.
     unregistered = not rollup and bool(git(worktree, "ls-tree", "-r", "--name-only", tip, "--",
                                            ".github/workflows/").stdout.strip())
@@ -622,13 +1091,13 @@ def merge_flow(root, args):
             return waiting(f"GitHub auto-merge would not wait for these non-required checks: {', '.join(unrequired)}")
         if unregistered and not required:
             return waiting("CI has not registered checks and none are required")
-        if stop := changed(): return stop
+        if stop := changed(verify=True) or unlinked() or changed(): return stop
         enabled = run_gh(worktree, "api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}",
                          "-f", f"id={pr.get('id')}", "-f", f"oid={tip}")
         if enabled.returncode:
             return waiting(enabled.stderr.strip() or "could not enable auto-merge")
         return {**result, "merge": "auto"}, 0
-    if stop := changed(): return stop
+    if stop := changed(verify=True) or unlinked() or changed(): return stop
     merged = run_gh(worktree, "pr", "merge", str(pr.get("number")), "--squash", "--match-head-commit", tip)
     if merged.returncode:
         return blocked(merged.stderr.strip() or "gh pr merge failed")
@@ -717,7 +1186,7 @@ def merge_locally(root, args, result, tip, changed):
     commit = git(primary, "commit-tree", f"{tip}^{{tree}}", "-p", base, "-m", message.strip()).stdout.strip()
     if on_base() != base_ref:
         return blocked(f"base checkout switched away from {name}; switch it back and merge again")
-    if stop := changed(): return stop
+    if stop := changed(verify=True) or changed(): return stop
     # Compare-and-swap on the ref alone: nothing in the checkout changes unless the base still sits at base_sha.
     moved = git(primary, "update-ref", "-m", f"af gate merge af/{args.flow_id}", base_ref, commit, base, check=False)
     if moved.returncode:
@@ -746,6 +1215,13 @@ def log_evaluated(target, kind, outcome, reasons, result):
     if target: target = target[0], result.get("head") or target[1]
     append_decision(target, kind, outcome, "; ".join(reasons))
 
+def log_evidence(root, flow_id, outcome, reason):
+    """Log a `gate evidence` result; a failed write only warns, because the record or the refusal already stands."""
+    try:
+        log_decision(root, flow_id, "gate-evidence", outcome, reason)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"af: warning: decision not logged: {exc}", file=sys.stderr)
+
 def run_gate(args):
     root = repository_root(args.repo)
     if args.gate_action == "commit":
@@ -764,18 +1240,21 @@ def run_gate(args):
         log_evaluated(target, "gate-merge", result.get("merge", result["decision"]),
                       [f"decision {result['decision']}", *result.get("reasons", []), *evidence_notes(result)], result)
         return emit(result, status)
+    if args.gate_action == "evidence":
+        try:
+            result = record_visual_evidence(root, args)
+        except (OSError, RuntimeError, ValueError) as exc:
+            log_evidence(root, args.flow_id, "fail", str(exc))
+            raise
+        log_evidence(root, args.flow_id, "pass", f"{len(args.media)} media and the steps in {result['path']}")
+        return emit(result)
 
     try:
         record, worktree = flow_context(root, args.flow_id)
         config = load_recorded_config(record, root)
         start = flow_head(root, args.flow_id)
-        def dirty():
-            return bool(git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout)
-        def checkout():
-            return [git(worktree, *query, check=False).stdout.strip()
-                    for query in (("symbolic-ref", "--quiet", "HEAD"), ("rev-parse", "HEAD"))]
         expected = [f"refs/heads/af/{args.flow_id}", start]
-        was_dirty, moved = dirty(), checkout() != expected
+        was_dirty, moved = dirty(worktree), checkout(worktree) != expected
         begun = new_record(root, args.flow_id)
         def begin(command):
             # Until the run ends, its record says it did not pass: a run that dies must not leave an older pass standing.
@@ -788,10 +1267,10 @@ def run_gate(args):
             code, result, run = run_related_suite(worktree, config, record["base_sha"], begin)
         else:
             code, result, run = run_test_suite(worktree, config, args.suite, args.files, begin)
-        if moved or checkout() != expected or flow_head(root, args.flow_id) != start:
+        if moved or checkout(worktree) != expected or flow_head(root, args.flow_id) != start:
             # The result belongs to the start head; a branch or checkout moved mid-run never inherits a pass.
             result, code = {**result, "passed": False, "head_moved": True}, code or 2
-        evidence, clean = result, not (was_dirty or dirty())
+        evidence, clean = result, not (was_dirty or dirty(worktree))
         if not clean:
             # Evidence is recorded against the commit, so files outside it never count as a pass there.
             # af runs suites on the writer's uncommitted work before `gate commit`, so the run keeps its own result.
