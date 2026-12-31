@@ -315,9 +315,9 @@ def validate_config(config):
     if "visual_evidence" in config:
         paths = require_object(config["visual_evidence"], "visual_evidence", {"paths"}).get("paths")
         if (not isinstance(paths, list)
-                or any(not isinstance(path, str) or not path.strip() or re.search(r"[\r\n]", path) for path in paths)
+                or any(not isinstance(path, str) or not path.strip() or re.search(r"[\r\n\0]", path) for path in paths)
                 or all(path.startswith(("!", "#")) for path in paths)):
-            raise ValueError("visual_evidence.paths must be a nonempty array of nonblank one-line Git ignore patterns, "
+            raise ValueError("visual_evidence.paths must be a nonempty array of nonblank one-line Git ignore patterns without NUL, "
                              "at least one of them not a negation (!) or a comment (#)")
     retention = require_object(config.get("record_retention", {}), "record_retention",
                                {"archive_after_days", "archive_dir", "delete_after_days"})

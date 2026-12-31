@@ -535,7 +535,7 @@ af.config.json""".splitlines()
             self.assertEqual(config["visual_evidence"], {"paths": paths})
         bad = [None, [], "ui/", {}, {"paths": ["ui/"], "extra": 1}]
         bad += [{"paths": value} for value in (None, "ui/", {}, [], [""], [" "], ["ui/", " "], [1], ["ui/", None], ["a\nb"],
-                                               ["ui/\r"], ["!ui/"], ["# ui/"], ["#", "!x"])]
+                                               ["ui/\r"], ["ui/\0"], ["ui/", "a\0b"], ["!ui/"], ["# ui/"], ["#", "!x"])]
         for value in bad:
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "visual_evidence"):
                 load_config(self.write_json(self.base / "v.json", {"visual_evidence": value}), env=self.env)

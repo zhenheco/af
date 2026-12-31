@@ -289,7 +289,7 @@ A project with `visual_evidence` in its config also needs proof that the screen 
 af gate evidence --repo "$W" --flow-id <id> --media <file>... --steps <file> --link <url>
 ```
 
-af does not scan screenshots or videos for secrets, so look at them before publishing them at the link. Put the link in the PR body before `gate merge`. After any new commit, repairs included, operate the screen and record again, and add the new link to the PR if it changed. af proves that files were recorded for this commit, not that they show the right screen, and it does not open the link.
+af does not scan screenshots or videos for secrets, and its scan of the steps and the link is pattern based, so look at all of them before publishing them at the link. Redact credentials as `***`, and use a link without a token or signature in it. Put the link in the PR body before `gate merge`. After any new commit, repairs included, operate the screen and record again, and add the new link to the PR if it changed. af proves that files were recorded for this commit, not that they show the right screen, and it does not open the link.
 
 If tests or CI failed at an earlier head of this flow, both `gate decide` and `gate merge` are `blocked` until you add `--reviewed-head <full SHA of the current HEAD>` (a shortened SHA is refused). Add it only after the tier's review of that HEAD is done (HIGH: one review; MEDIUM: one `medium_review` of the repair diff; LOW: the host reads it), and take the SHA from the review you ran, not from the error message. af cannot verify the statement; it only stops a forgotten review. CI failures that `gate decide` or `gate merge` never reported are not recorded, so apply the same rule yourself.
 

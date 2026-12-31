@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -2380,9 +2381,15 @@ case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self
         from gate import has_link
         link = "https://x/1"
         for text in ("{}", "[proof]({})", "[proof]({})and more", "<{}>", "see {}.", "see {}, then", "**{}**", "({}).", "`{}`",
-                     '<a href="{}">x</a>', "{}請看", "{}。", "證據：{}，完成", "{}）", "really {}?", "{}0 and {}", "|{}|", "a\n{}\nb"):
+                     '<a href="{}">x</a>', "{}請看", "{}。", "證據：{}，完成", "{}）", "really {}?", "{}0 and {}", "|{}|", "a\n{}\nb",
+                     "_{}_", "*{}*", "~~{}~~", "證據**{}**。", "**_{}_**", "(**{}**)", "_{} is the proof_", "(see {}).", "{})",
+                     "**[proof]({})**", '[proof]({} "title")', "[proof](<{}>)", "[{}]({})", "({} and more)", "{}_ and _{}_", "_{}"):
             with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
         for text in ("", "{}0", "{}/2", "{}/", "{}?a=b", "{}.png", "{}#top", "{}-2", "{}_2", "{}%20", "{}&a", "{}...b", "{})b",
+                     "{}_", "{}~", "{}*", "{}**", "[proof]({}_)", "[proof]({}~)", "[proof]({}*)", "[proof]({}.)", "[proof](_{}_)",
+                     "({}_)", "({}.)", "<{}_>", "<{}.>", '<a href="{}_">x</a>', '<a href="{}.">x</a>', "**{}*", "*{}**",
+                     "_{}*", "_{}__", "_{}_2", "~~{}~", "{}._", "{})_", "{})*", "{})~", "{})/2", "{}).png", "({})_", "({})b", "({})/2",
+                     "https://other/_{}_", "https://other/?u=**{}**",
                      "http{}", "https://other/?u={}", "https://other/{}", "https://x/", "HTTPS://X/1"):
             with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
         self.assertFalse(has_link("https://x/圖片", "https://x/圖"))
@@ -2458,6 +2465,140 @@ case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self
         self.disable_gitleaks()
         refused("visual-leaks", f"key {secret}\n", "secret pattern aws-access-key")
 
+    def assert_leaves_no_trace(self, result, flow_id, *values):
+        """No refused value is in the output, in decisions.tsv or anywhere else in the flow's evidence directory."""
+        stored = [path for path in (self.repo / ".git/.af/evidence" / flow_id).rglob("*") if path.is_file()]
+        self.assertIn("decisions.tsv", [path.name for path in stored])
+        for value in values:
+            self.assertNotIn(value, result.stdout + result.stderr)
+            for path in stored: self.assertNotIn(value.encode(), path.read_bytes(), path)
+
+    def test_credentials_in_the_steps_are_refused_with_and_without_gitleaks(self):
+        tree, _ = self.screen_flow("visual-credentials")
+        opaque, short = "q7Rt" + "Zx9Lm2Vb" * 3, "hun" + "ter2"
+        basic, jwt = "dXNlcjpw" + "YXNzd29yZA==", ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxIn0", "c2ln" + "bmF0dXJl"))
+        cases = [(f"Authorization: Bearer {opaque}", opaque), (f"authorization: bearer {short}", short), (f"sent Bearer {opaque}", opaque),
+                 (f"-H 'Authorization: Basic {basic}'", basic), (f"used basic {basic}", basic), ("Authorization: Basic " + "dTpw", "dTpw"),
+                 (f'{{"Authorization": "Bearer {opaque}"}}', opaque), (f"Bearer token\nBearer {opaque}", opaque),
+                 (f"cookie session={jwt}; path=/", jwt), (f'{{\\"password\\": \\"{short}\\"}}', short),
+                 (f'{{"password": "***", "secret" : "{short}"}}', short), (f'"password":\n  "\\"{short}"', short), (f'"password": "{short}', short)]
+        cases += [(f'{{"{key}": "{short}"}}', short) for key in ("access_token", "refresh_token", "id_token", "password", "secret", "api_key",
+                                                              "apikey", "client_secret", "accessToken", "PASSWORD")]
+        for scanner in (self.fake_gitleaks, self.disable_gitleaks):
+            scanner()
+            for text, value in cases:
+                with self.subTest(scanner=scanner.__name__, text=text):
+                    result = self.record_evidence(tree, "visual-credentials", steps=self.evidence_file("leak", text + "\n"))
+                    self.assert_not_recorded(result, "visual-credentials", "found in the --steps file")
+                    self.assert_leaves_no_trace(result, "visual-credentials", value)
+            (self.bin / "gitleaks").unlink(missing_ok=True)
+
+    def test_redacted_credentials_and_prose_are_no_secret(self):
+        tree, _ = self.screen_flow("visual-redacted")
+        lines = ["Authorization: Bearer ***", "Authorization: Bearer <token>", "Authorization: Bearer [REDACTED]", "Bearer <access-token>",
+                 "Authorization: Bearer REDACTED", "Authorization: Bearer ${TOKEN}", "Authorization: Basic ***", "Bearer xxxxxxxxxxxxxxxxxxxxxxxx",
+                 "Authorization: Bearer YOUR_ACCESS_TOKEN", "Authorization: Bearer token was accepted", "Authorization: Bearer ...",
+                 "bearer token was accepted", "bearer token-based-authentication works", "WWW-Authenticate: Bearer realm=\"x\", error=\"invalid_token\"",
+                 "basic authentication/authorization works", "basic functionality", "Basic checkout-flow-2026 passed",
+                 '{"password": "***"}', '{"password": ""}', '{"access_token": "<redacted>", "secret": "[REDACTED]", "id_token": null}',
+                 '{\\"password\\": \\"***\\", \\"name\\": \\"Ann\\"}', '"password": "••••••"', '"password_hint": "blue"',
+                 "typed the password and a secret word", "eyJ is how a JWT starts"]
+        for line in lines:
+            with self.subTest(line=line):
+                self.recorded(tree, "visual-redacted", steps=self.evidence_file("fine", line + "\n"))
+
+    def test_a_link_with_credentials_is_refused_and_leaves_no_trace(self):
+        tree, _ = self.screen_flow("visual-signed")
+        value, jwt = "hun" + "ter2", ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxIn0", "c2ln" + "bmF0dXJl"))
+        names = ("access_token", "refresh_token", "id_token", "token", "api_key", "apikey", "client_secret", "secret", "password", "sig",
+                 "signature", "X-Amz-Signature", "x-amz-signature", "TOKEN", "api-key", "access%5Ftoken")
+        links = [f"https://x/1?{name}={value}" for name in names]
+        links += [f"https://x/1?a=b&token={value}", f"https://x/1#token={value}", f"https://x/1#/done?a=b&token={value}", f"https://x/1?a=b;sig={value}"]
+        for scanner in (self.fake_gitleaks, self.disable_gitleaks):
+            scanner()
+            for link, hidden in [*((link, value) for link in links), (f"https://x/{jwt}/1", jwt)]:
+                with self.subTest(scanner=scanner.__name__, link=link):
+                    result = self.record_evidence(tree, "visual-signed", link=link)
+                    self.assert_not_recorded(result, "visual-signed", "the evidence link")
+                    self.assert_leaves_no_trace(result, "visual-signed", hidden)
+            (self.bin / "gitleaks").unlink(missing_ok=True)
+        for link in ("https://x/token/1", "https://x/1?token=", "https://x/1?tokens=5&design=signature#password", "https://x/1?a=sig#top"):
+            with self.subTest(link=link): self.recorded(tree, "visual-signed", link=link)
+
+    def test_a_stored_link_with_credentials_is_damaged_and_never_repeated(self):
+        tree, tip = self.screen_flow("visual-edited")
+        stored = Path(self.recorded(tree, "visual-edited")["path"]) / "record.json"
+        good, value = json.loads(stored.read_text()), "hun" + "ter2"
+        jwt = ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxIn0", "c2ln" + "bmF0dXJl"))
+        for link, hidden in ((f"https://x/1?token={value}", value), (f"https://x/{jwt}", jwt), ("https://x/AKIA" + "Q7RT" * 4, "Q7RT" * 4)):
+            with self.subTest(link=link):
+                stored.write_text(json.dumps({**good, "link": link}))
+                self.pr_talk(tip, link)
+                self.assert_visual_blocked(tree, "visual-edited", "damaged")
+                for run in (self.decide, self.gate_merge):
+                    result, _ = run(tree, "visual-edited")
+                    self.assertNotIn(hidden, result.stdout + result.stderr)
+                self.assertNotIn(hidden, (stored.parent.parent / "decisions.tsv").read_text())
+
+    def test_only_the_files_af_writes_make_a_record(self):
+        tree, _ = self.screen_flow("visual-shape")
+        stored = Path(self.recorded(tree, "visual-shape")["path"])
+        good = json.loads((stored / "record.json").read_text())
+        media, steps = good["files"]
+        def entry(name, kind, content):
+            (stored / name).write_bytes(content)
+            return {"name": name, "kind": kind, "sha256": hashlib.sha256(content).hexdigest()}
+        text = (stored / "steps.txt").read_bytes()
+        cases = {"one file twice": lambda: [{**steps, "kind": "media"}, steps], "same media twice": lambda: [media, media, steps],
+                 "two steps": lambda: [media, steps, steps], "other steps name": lambda: [media, entry("log.txt", "steps", text)],
+                 "other media name": lambda: [entry("shot.png", "media", self.PNG), steps],
+                 "no number": lambda: [entry("media-.png", "media", self.PNG), steps],
+                 "newline": lambda: [entry("media-1.png\n", "media", self.PNG), steps],
+                 "text as media": lambda: [entry("media-2.png", "media", text), steps],
+                 "wrong suffix": lambda: [entry("media-2.jpg", "media", self.PNG), steps],
+                 "no suffix": lambda: [entry("media-2.None", "media", text), steps],
+                 "blank steps": lambda: [media, entry("steps.txt", "steps", b" \n")],
+                 "NUL in steps": lambda: [media, entry("steps.txt", "steps", b"ok\0")],
+                 "steps not UTF-8": lambda: [media, entry("steps.txt", "steps", b"caf\xe9")]}
+        for name, files in cases.items():
+            with self.subTest(name=name):
+                (stored / "steps.txt").write_bytes(text)
+                (stored / "record.json").write_text(json.dumps({**good, "files": files()}))
+                self.assert_visual_blocked(tree, "visual-shape", "damaged")
+        (stored / "steps.txt").write_bytes(text)
+        (stored / "record.json").write_text(json.dumps({**good, "files": [media, entry("media-12.png", "media", self.PNG), steps]}))
+        self.assertEqual(self.decide(tree, "visual-shape")[1]["decision"], "merge")
+
+    def test_gh_errors_are_not_repeated_when_the_evidence_link_is_looked_up(self):
+        tree, _ = self.screen_flow("visual-gh-error")
+        self.recorded(tree, "visual-gh-error")
+        for change in ({"FAKE_GH_TALK_EXIT": "1", "FAKE_GH_TALK_ERR": "leaky detail"}, {"FAKE_GH_TALK_OUT": "leaky detail"}):
+            with self.subTest(change=change):
+                before = dict(self.env)
+                self.env.update(change)
+                result, report = self.gate_merge(tree, "visual-gh-error")
+                self.env = before
+                self.assertEqual((result.returncode, report["decision"]), (2, "blocked"))
+                self.assertIn("cannot read the body and comments of PR 7", report["reasons"][0])
+                for part in ("leaky", "Expecting value"):
+                    self.assertNotIn(part, result.stdout + result.stderr + "".join(self.last_row("visual-gh-error")))
+
+    def test_a_failed_log_write_does_not_change_the_evidence_result(self):
+        tree, tip = self.screen_flow("visual-log")
+        log = self.repo / ".git/.af/evidence/visual-log/decisions.tsv"
+        log.unlink(missing_ok=True)
+        log.mkdir(parents=True)
+        result = self.record_evidence(tree, "visual-log")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["head"], tip)
+        self.assertIn("af: warning: decision not logged", result.stderr)
+        self.assertEqual(len(self.evidence_entries("visual-log")), 1)
+        shutil.rmtree(Path(json.loads(result.stdout)["path"]))
+        result = self.record_evidence(tree, "visual-log", steps=self.evidence_file("blank", " \n"))
+        self.assert_not_recorded(result, "visual-log", "af: --steps file must be UTF-8 text")
+        self.assertIn("af: warning: decision not logged", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_steps_reach_the_evidence_directory_only_after_the_scan(self):
         tree, _ = self.screen_flow("visual-unscanned")
         steps, log = self.evidence_file("steps-output", "opened the page\n"), self.base / "scan"
@@ -2526,6 +2667,9 @@ exit $code
                     for tool in ("git", "gh.real"): (self.bin / tool).unlink(missing_ok=True)
                     self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stdout + result.stderr)
                     self.assertIn("changed before the merge", report["reasons"][0])
+                    if name == "newer":
+                        self.assertIn("visual evidence was recorded again", report["reasons"][0])
+                        self.assertIn("run af gate merge again", report["reasons"][0])
                     self.assertNotIn("visual_evidence", report)
                     self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
                     self.assert_nothing_merged()

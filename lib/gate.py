@@ -1,5 +1,6 @@
 """Test, commit, and merge-decision gates for flow worktrees."""
 
+import base64
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from config import load_recorded_config
 from related import FILES_PLACEHOLDER, quoted, select, split_files_command, unproven
@@ -30,6 +31,20 @@ SECRET_PATTERNS = [
     ("openai-key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
     ("named-secret", re.compile(r"(?i)\b(?:api[_-]?key|client[_-]?secret|access[_-]?token)\b\s*[:=]\s*[\"']?[A-Za-z0-9/+_=-]{24,}")),
 ]
+
+# Evidence is published, so it gets stricter checks than a commit. Adding these to SECRET_PATTERNS would change `gate commit`.
+JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+AUTHORIZATION = re.compile(r"""(?i)(\bauthorization[\\"']*\s*[:=][\s\\"']*)?\b(bearer|basic)[ \t]+([a-z0-9._~+/=-]+)""")
+# The backslashes before the quotes allow JSON inside a JSON string. The closing quote may be missing in cut-off output.
+JSON_SECRET = re.compile(r"""(?i)(?<!\\)(\\*)"(?:(?:access|refresh|id)[_-]?token|api[_-]?key|client[_-]?secret|password|secret)\1\""""
+                         r"""\s*:\s*\1"((?:(?!\1")[^\n])+)""")
+REDACTED = re.compile(r"(?i)[*•.x\s-]*|(?:<[a-z _-]*>|\[[a-z _-]*\]|\$?\{+[a-z _-]*\}+|redacted|hidden|masked|removed|filtered)")
+# Words that follow Bearer or Basic in prose, and names such as YOUR_ACCESS_TOKEN that stand for a value.
+AUTHORIZATION_WORD = re.compile(r"(?i)(?:(?:your|my|the|access|refresh|id|api|auth)[_-]?)*(?:tokens?|key)\.?"
+                                r"|auth|authentication|authorization|credentials?|headers?|scheme")
+# Compared without - and _, in lower case.
+LINK_SECRETS = {"accesstoken", "refreshtoken", "idtoken", "token", "apikey", "clientsecret", "secret", "password", "sig",
+                "signature", "xamzsignature", "xamzsecuritytoken", "xgoogsignature"}
 
 def git_paths(repo, *args):
     output = git(repo, *args).stdout
@@ -240,6 +255,24 @@ def scan_text(text, where):
         if pattern.search(text):
             raise RuntimeError(f"secret pattern {label} found in {where}")
 
+def is_credential(header, scheme, value):
+    if REDACTED.fullmatch(value) or AUTHORIZATION_WORD.fullmatch(value): return False
+    if header: return True
+    if scheme.lower() == "basic":  # only base64 of user:password, because "basic" is an ordinary word
+        try:
+            decoded = base64.b64decode(value + "=" * (-len(value) % 4), validate=True).decode()
+        except ValueError:
+            return False
+        return ":" in decoded and decoded.isprintable()
+    return re.search(r"[A-Za-z]{20}", value) is not None or len(value) >= 8 and re.search(r"[0-9]|[a-z][A-Z]", value) is not None
+
+def scan_evidence_text(text, where):
+    scan_text(text, where)
+    found = ("jwt" if JWT.search(text) else
+             "authorization" if any(is_credential(*match.groups()) for match in AUTHORIZATION.finditer(text)) else
+             "json-secret" if any(not REDACTED.fullmatch(match[2]) for match in JSON_SECRET.finditer(text)) else None)
+    if found: raise RuntimeError(f"secret pattern {found} found in {where}")
+
 def scan_added_lines(repo):
     patch = git(repo, "--literal-pathspecs", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv",
                 "--unified=0").stdout
@@ -323,7 +356,7 @@ def copy_input(source, target, label):
 
 def media_suffix(path):
     """File name suffix for an image or video, recognised by its leading bytes; None for anything else."""
-    with path.open("rb") as stream: start = stream.read(64)
+    with open_regular(path) as stream: start = stream.read(64)
     if start.startswith(b"\x89PNG\r\n\x1a\n"): return "png"
     if start.startswith(b"\xff\xd8\xff"): return "jpg"
     if start.startswith((b"GIF87a", b"GIF89a")): return "gif"
@@ -334,7 +367,15 @@ def media_suffix(path):
     if start.startswith(b"\x1a\x45\xdf\xa3"): return "webm" if b"webm" in start else "mkv"
     return None
 
+def is_steps_text(content):
+    try:
+        text = content.decode()
+    except UnicodeDecodeError:
+        return False
+    return bool(text.strip()) and "\0" not in text
+
 def check_link(link):
+    """Refuse a link that is not a plain web address or that carries a credential, without repeating it."""
     try:
         parts = urlsplit(link)
         valid = (parts.scheme in ("http", "https") and parts.hostname and "@" not in parts.netloc
@@ -344,10 +385,15 @@ def check_link(link):
     if not valid:
         raise ValueError("the evidence link must be an http or https URL with a host, without whitespace, "
                          "control characters or user:password@")
+    scan_evidence_text(link, "the evidence link")
+    # Fragments can hold a route with its own query, so every separator starts a parameter.
+    for part in re.split(r"[?#&;]", link)[1:]:
+        name, _, value = part.partition("=")
+        if value and re.sub(r"[-_\s/!]", "", unquote_plus(name)).lower() in LINK_SECRETS:
+            raise ValueError("the evidence link has a credential in its query or fragment: use a link that is safe to publish")
 
 def scan_evidence(worktree, steps, link):
-    scan_text(steps.decode(), "the --steps file")
-    scan_text(link, "the evidence link")
+    scan_evidence_text(steps.decode(), "the --steps file")
     if not shutil.which("gitleaks"): return
     with tempfile.TemporaryDirectory(prefix="af-evidence-scan-") as temp:
         git(temp, "init", "--template=", "-q")
@@ -391,11 +437,7 @@ def record_visual_evidence(root, args):
         with tempfile.TemporaryDirectory(prefix="af-evidence-steps-") as temp:
             copy_input(args.steps, Path(temp) / "steps.txt", "--steps file")
             content = (Path(temp) / "steps.txt").read_bytes()
-        try:
-            text = content.decode()
-        except UnicodeDecodeError:
-            text = ""
-        if not text.strip() or "\0" in text:
+        if not is_steps_text(content):
             raise RuntimeError("--steps file must be UTF-8 text that is not blank and has no NUL byte")
         scan_evidence(worktree, content, args.link)
         steps = draft / "steps.txt"
@@ -412,12 +454,19 @@ def visual_record_intact(directory, record):
     try:
         check_link(record["link"])
         files = record["files"]
-        kinds = [item["kind"] for item in files]
-        return (isinstance(record["created_at"], str) and not directory.is_symlink()
-                and "media" in kinds and "steps" in kinds and all(kind in ("media", "steps") for kind in kinds)
-                and all(Path(item["name"]).name == item["name"] and file_sha256(directory / item["name"]) == item["sha256"]
-                        for item in files))
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        if not isinstance(record["created_at"], str) or directory.is_symlink(): return False
+        names = [item["name"] for item in files]
+        media = [item["name"] for item in files if item["kind"] == "media"]
+        if (not media or len(set(names)) != len(names)
+                or [item["name"] for item in files if item["kind"] != "media"] != ["steps.txt"]
+                or any(item["kind"] not in ("media", "steps") for item in files)):
+            return False
+        for name in media:
+            found = re.fullmatch(r"media-[0-9]+\.([a-z0-9]+)", name)
+            if not found or media_suffix(directory / name) != found[1]: return False
+        if any(file_sha256(directory / item["name"]) != item["sha256"] for item in files): return False
+        with open_regular(directory / "steps.txt") as stream: return is_steps_text(stream.read())
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
 VISUAL_RECORD = re.compile(r"visual-evidence-[0-9]{8}T[0-9]{12}Z")
@@ -602,7 +651,7 @@ def evaluate(root, args, tip=None):
     def recheck_visual():
         if not screens: return None
         latest, problem = visual_evidence(root, worktree, args.flow_id, head)
-        return problem or (None if latest == proof else "visual evidence was recorded again")
+        return problem or (None if latest == proof else "visual evidence was recorded again: run af gate merge again")
     def recheck():
         if flow_head(root, args.flow_id) != head: return f"af/{args.flow_id} moved after it was checked"
         try:
@@ -727,10 +776,22 @@ def has_link(text, link):
     """Whether text holds exactly this link, not one that merely contains it."""
     # ASCII only: Chinese text or punctuation may follow a URL directly. A link that is not ASCII could go on with it.
     word = "A-Za-z0-9" if link.isascii() else r"\w"
-    whole = re.escape(link)
-    # Punctuation after the link ends a sentence or markup, unless more of a URL follows it.
-    return re.search(rf"(?<![A-Za-z0-9/=?&#%+@~])(?:(?<=\(){whole}\)|{whole}(?![.,:;!?'*_~)\]]*[{word}/#@$&(\[+=%\\-]))",
-                     text) is not None
+    # Punctuation after the link ends a sentence, unless more of a URL follows it.
+    ends = rf"(?![.,:;!?')\]]*[{word}/#@$&(\[+=%\\_~*-])"
+    for match in re.finditer(re.escape(link), text):
+        before = text[:match.start()].rstrip("*_~")
+        run = text[len(before):match.start()]
+        if re.fullmatch(r"[A-Za-z0-9/=?&#%+@]", before[-1:]): continue
+        target = re.search(r"""\]\(\Z|<\Z|=["']\Z""", before[-2:])
+        if target:  # a Markdown or HTML link target: it must be this link and nothing else
+            if run: continue
+            end = {"](": r"[)\s]", "<": ">"}.get(target[0], target[0][-1])
+        else:
+            # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
+            closed = f"(?:{re.escape(run[::-1])})?"
+            end = rf"{closed}(?:\){ends}|\s)" if before.endswith("(") else closed + ends
+        if re.compile(end).match(text, match.end()): return True
+    return False
 
 def pr_link_problem(worktree, flow_id, pr, tip, link):
     """Why the PR being merged does not show the evidence link in its body or a comment, or None."""
@@ -741,8 +802,10 @@ def pr_link_problem(worktree, flow_id, pr, tip, link):
             raise RuntimeError("unexpected pull request data from gh")
         texts = [answer.get("body"), *(item.get("body") if isinstance(item, dict) else None for item in answer["comments"])]
         if not all(isinstance(text, str) for text in texts): raise RuntimeError("unexpected pull request data from gh")
-    except (RuntimeError, ValueError) as exc:
-        return f"cannot read the body and comments of PR {number} for the evidence link: {exc}"
+    except (RuntimeError, ValueError):
+        # Fixed text: what gh or the parser says could repeat a secret from the pull request.
+        return (f"cannot read the body and comments of PR {number} for the evidence link: "
+                "gh pr view returned invalid JSON, unexpected data or an error")
     if answer["number"] != number or answer.get("headRefOid") != tip:
         return f"the evidence link was looked up on another pull request or head than PR {number} at {tip[:12]}"
     if any(has_link(text, link) for text in texts): return None
@@ -957,6 +1020,13 @@ def log_evaluated(target, kind, outcome, reasons, result):
     if target: target = target[0], result.get("head") or target[1]
     append_decision(target, kind, outcome, "; ".join(reasons))
 
+def log_evidence(root, flow_id, outcome, reason):
+    """Log a `gate evidence` result; a failed write only warns, because the record or the refusal already stands."""
+    try:
+        log_decision(root, flow_id, "gate-evidence", outcome, reason)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"af: warning: decision not logged: {exc}", file=sys.stderr)
+
 def run_gate(args):
     root = repository_root(args.repo)
     if args.gate_action == "commit":
@@ -979,9 +1049,9 @@ def run_gate(args):
         try:
             result = record_visual_evidence(root, args)
         except (OSError, RuntimeError, ValueError) as exc:
-            log_decision(root, args.flow_id, "gate-evidence", "fail", str(exc))
+            log_evidence(root, args.flow_id, "fail", str(exc))
             raise
-        log_decision(root, args.flow_id, "gate-evidence", "pass", f"{len(args.media)} media and the steps in {result['path']}")
+        log_evidence(root, args.flow_id, "pass", f"{len(args.media)} media and the steps in {result['path']}")
         return emit(result)
 
     try:
