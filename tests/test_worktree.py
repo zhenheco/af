@@ -774,6 +774,25 @@ class WorktreeCommandTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "claude/app"), stacked)
         self.assertFalse(log.exists())
 
+    def test_reuse_current_base_refuses_to_leave_commits_that_no_ref_holds(self):
+        self.origin_on_main()
+        app, other = self.app_worktree(), self.app_worktree("other")
+        for worktree in (app, other): git(worktree, "switch", "-q", "--detach")
+        orphan, other_orphan = self.commit_in(app, "orphan.txt"), self.commit_in(other, "other.txt")
+        result = self.create_flow("orphan", "--reuse-current", "--base", "main", repo=app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"detached HEAD {self.short(orphan)} has commits on no branch", result.stderr)
+        self.assertIn("git branch <name>", result.stderr)
+        self.assertEqual((git(app, "rev-parse", "HEAD"), git(app, "branch", "--show-current")), (orphan, ""))
+        self.assert_nothing_created("orphan")
+
+        git(app, "branch", "keep")
+        record, _ = self.created("orphan", "--reuse-current", "--base", "main", repo=app)
+        self.assertEqual((record["base_sha"], git(app, "rev-parse", "keep")), (self.checkout_sha, orphan))
+        # A base that contains HEAD keeps its commits in the flow, so no other ref is needed.
+        record, _ = self.created("other", "--reuse-current", "--base", "HEAD", repo=other)
+        self.assertEqual(record["base_sha"], other_orphan)
+
     def test_an_unknown_base_fails_before_anything_is_created(self):
         self.origin_on_main()
         app = self.app_worktree()

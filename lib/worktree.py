@@ -190,6 +190,11 @@ def reuse_current(repo_arg, flow_id, base=None):
     if git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
         raise RuntimeError(f"branch already exists: {branch}")
     base_sha, base_from, base_branch, warnings = choose_start(root, repo_arg, base, reuse=True)
+    if (not original and git(root, "merge-base", "--is-ancestor", "HEAD", base_sha, check=False).returncode
+            and not git_output(root, "for-each-ref", "--count=1", "--contains", "HEAD")):
+        # Switching away would leave these commits only in the reflog.
+        raise RuntimeError(f"detached HEAD {git_output(root, 'rev-parse', '--short', 'HEAD')} has commits on no branch; "
+                           "run git branch <name> first")
     upstream = git_output(root, "rev-parse", "--symbolic-full-name", f"{original}@{{upstream}}",
                           check=False) if original and not base_branch else ""
     # Never let the start commit overwrite an ignored file such as .env; git refuses and nothing changes.
