@@ -13,7 +13,7 @@ FIELDS = {"roles", "quota_stop", "quota_ceiling_percent", "quota_retry_minutes",
           "worker_timeout_minutes", "test_timeout_minutes", "stale_after_minutes",
           "skill_dirs", "auto_merge", "high_risk_paths", "owner_approval_paths", "tests", "record_retention",
           "max_repair_attempts", "max_escalations", "max_dispatches", "require_reflection", "lessons_path",
-          "ci_evidence"}
+          "ci_evidence", "visual_evidence"}
 
 # Global lists of gitignore-style globs that every project config inherits.
 PATH_BASELINES = ("high_risk_paths", "owner_approval_paths")
@@ -312,6 +312,13 @@ def validate_config(config):
             raise ValueError("ci_evidence.checks must be a nonempty array of check names")
         if not isinstance(ci["local_test"], str) or (ci["local_test"] and not ci["local_test"].strip()):
             raise ValueError('ci_evidence.local_test must be a command, or "" when CI runs every test')
+    if "visual_evidence" in config:
+        paths = require_object(config["visual_evidence"], "visual_evidence", {"paths"}).get("paths")
+        if (not isinstance(paths, list)
+                or any(not isinstance(path, str) or not path.strip() or re.search(r"[\r\n]", path) for path in paths)
+                or all(path.startswith(("!", "#")) for path in paths)):
+            raise ValueError("visual_evidence.paths must be a nonempty array of nonblank one-line Git ignore patterns, "
+                             "at least one of them not a negation (!) or a comment (#)")
     retention = require_object(config.get("record_retention", {}), "record_retention",
                                {"archive_after_days", "archive_dir", "delete_after_days"})
     for field in ("archive_after_days", "delete_after_days"):

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -457,7 +458,9 @@ class GateCommandTests(unittest.TestCase):
                       "  'pr view') out=$FAKE_GH_VIEW_OUT err=$FAKE_GH_VIEW_ERR code=${FAKE_GH_VIEW_EXIT:-0}\n"
                       "    [ -z \"$FAKE_GH_VIEW_LATER\" ] || [ \"$(grep -c '^pr view' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_VIEW_LATER\n"
                       "    case \"$*\" in *' --json state') out=$FAKE_GH_STATE_OUT code=${FAKE_GH_STATE_EXIT:-0};;\n"
-                      "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};; esac;;\n"
+                      "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};;\n"
+                      "      *' --json number,headRefOid,body,comments') out=$FAKE_GH_TALK_OUT err=$FAKE_GH_TALK_ERR code=${FAKE_GH_TALK_EXIT:-0}\n"
+                      "        [ -z \"$FAKE_GH_TALK_LATER\" ] || [ \"$(grep -c 'body,comments$' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_TALK_LATER;; esac;;\n"
                       "  'api graphql') out=$FAKE_GH_GRAPHQL_OUT err=$FAKE_GH_GRAPHQL_ERR code=${FAKE_GH_GRAPHQL_EXIT:-0};;\n"
                       "  'api repos/{owner}/{repo}/branches/'*|'api repos/o/r/branches/'*) out=$FAKE_GH_BRANCH_OUT err=$FAKE_GH_BRANCH_ERR code=${FAKE_GH_BRANCH_EXIT:-0}\n"
                       "    [ -z \"$FAKE_GH_BRANCH_LATER\" ] || [ \"$(grep -c '/branches/main$' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_BRANCH_LATER;;\n"
@@ -2076,6 +2079,400 @@ exit $code
         self.assertEqual(self.gh_calls(), [])
         result, report = self.gate_merge(worktree, "ci-no-remote")
         self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
+    LINK = "https://proof.example.invalid/1"
+    SCREEN = {"visual_evidence": {"paths": ["ui/**/*.tsx", "!ui/**/*.test.tsx"]}}
+
+    def screen_flow(self, flow_id, path="ui/home.tsx", local=False, **config):
+        """A flow with a full pass at its tip that changed `path` in a project whose screen files are ui/**/*.tsx."""
+        self.write_gate_config(**{**self.SCREEN, **config})
+        tree, tip = (self.local_flow if local else self.merge_flow)(flow_id, path)
+        self.pr_talk(tip, f"Proof: {self.LINK}")
+        return tree, tip
+
+    def pr_talk(self, tip, body="", comments=(), **extra):
+        self.env["FAKE_GH_TALK_OUT"] = json.dumps({"number": 7, "headRefOid": tip, "body": body,
+                                                   "comments": [{"body": text} for text in comments], **extra})
+
+    def evidence_file(self, name, content):
+        path = self.base / name
+        path.write_bytes(content if isinstance(content, bytes) else content.encode())
+        return path
+
+    def record_evidence(self, tree, flow_id, media=None, steps=None, link=LINK):
+        media = [self.evidence_file("shot.png", self.PNG)] if media is None else media
+        steps = self.evidence_file("steps-output", "opened the page\nsaved it\n") if steps is None else steps
+        return self.run_af("gate", "evidence", "--repo", tree, "--flow-id", flow_id,
+                           "--media", *media, "--steps", steps, "--link", link)
+
+    def recorded(self, tree, flow_id, **options):
+        result = self.record_evidence(tree, flow_id, **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def evidence_entries(self, flow_id):
+        """Everything in the flow's evidence directory that is or could become visual evidence, drafts included."""
+        directory = self.repo / ".git/.af/evidence" / flow_id
+        return [path.name for path in directory.iterdir() if "visual" in path.name] if directory.exists() else []
+
+    def assert_nothing_merged(self):
+        self.assertFalse([call for call in self.gh_calls() if call.startswith(("pr merge", "api graphql"))])
+
+    def assert_visual_blocked(self, tree, flow_id, reason, *extra):
+        """Both decide and merge refuse with the reason and the next command, and nothing is merged."""
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.gh_log.unlink(missing_ok=True)
+        for run in (lambda: self.decide(tree, flow_id), lambda: self.gate_merge(tree, flow_id, *extra)):
+            result, report = run()
+            self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+            self.assertIn(reason, report["reasons"][-1])
+            for part in ("af gate evidence --repo ", f"--flow-id {flow_id}", "--media", "--steps", "--link"):
+                self.assertIn(part, report["reasons"][-1])
+            self.assertNotIn("visual_evidence", report)
+            self.assertNotIn("merge", report)
+            self.assertEqual(result.stderr, "")
+        self.assert_nothing_merged()
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertTrue(tree.exists())
+
+    def assert_not_recorded(self, result, flow_id, reason):
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.evidence_entries(flow_id), [])
+
+    def test_a_screen_change_needs_evidence_at_the_tip(self):
+        for local in (False, True):
+            with self.subTest(local=local):
+                flow = f"visual-{local}".lower()
+                tree, tip = self.screen_flow(flow, local=local)
+                self.assert_visual_blocked(tree, flow, "no visual evidence is recorded")
+                recorded = self.recorded(tree, flow)
+                self.assertEqual((recorded["head"], recorded["link"]), (tip, self.LINK))
+                self.assertEqual([(item["name"], item["kind"]) for item in recorded["files"]],
+                                 [("media-1.png", "media"), ("steps.txt", "steps")])
+                stored = Path(recorded["path"])
+                self.assertEqual((stored / "media-1.png").read_bytes(), self.PNG)
+                self.assertEqual(sorted(path.name for path in stored.iterdir()), ["media-1.png", "record.json", "steps.txt"])
+                self.assertEqual(self.last_row(flow)[1:3] + self.last_row(flow)[4:], ["gate-evidence", "pass", tip])
+                proof = {"head": tip, "link": self.LINK, "path": recorded["path"]}
+                result, report = self.decide(tree, flow)
+                self.assertEqual((result.returncode, report["decision"], report["reasons"]), (0, "merge", []), result.stderr)
+                self.assertEqual((report["visual_evidence_paths"], report["visual_evidence"]), (["ui/home.tsx"], proof))
+                result, report = self.gate_merge(tree, flow)
+                self.assertEqual((result.returncode, report["merge"]), (0, "merged"), result.stdout)
+                self.assertEqual(report["visual_evidence"], proof)
+                talk = [call for call in self.gh_calls() if call.endswith("body,comments")]
+                self.assertEqual(len(talk), 0 if local else 2)
+
+    def test_changes_outside_the_screen_files_leave_every_answer_as_it_was(self):
+        """The same commit is judged with and without the setting; only the config digest may differ."""
+        answers = []
+        for config in ({}, self.SCREEN):
+            self.doCleanups()
+            self.setUp()
+            self.write_gate_config(**config)
+            tree, tip = self.merge_flow("visual-other")
+            result, report = self.decide(tree, "visual-other")
+            merged, merge_report = self.gate_merge(tree, "visual-other")
+            text = result.stdout + merged.stdout
+            answers.append((result.returncode, merged.returncode, self.gh_calls()[0],
+                            text.replace(tip, "TIP").replace(report["base"], "BASE")))
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(answers[0][:2], (0, 0))
+        self.assertNotIn("visual", answers[0][3])
+
+    def test_evidence_needs_the_setting_and_an_unchanged_config(self):
+        self.write_gate_config()
+        tree = self.create_flow("visual-off")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-off"), "visual-off", "visual_evidence is not configured")
+        self.write_gate_config(**self.SCREEN)
+        self.assert_not_recorded(self.record_evidence(tree, "visual-off"), "visual-off", "config changed since flow start")
+
+    def test_evidence_accepts_images_and_videos_by_their_leading_bytes(self):
+        tree, _ = self.screen_flow("visual-kinds")
+        samples = {"jpg": b"\xff\xd8\xff\xe0rest", "gif": b"GIF89arest", "webp": b"RIFF\x04\0\0\0WEBPVP8 ",
+                   "mp4": b"\0\0\0\x18ftypisom", "mov": b"\0\0\0\x14ftypqt  ", "heic": b"\0\0\0\x18ftypheic",
+                   "webm": b"\x1a\x45\xdf\xa3\x01\x42\x82\x84webm", "mkv": b"\x1a\x45\xdf\xa3\x01\x42\x82\x88matroska"}
+        media = [self.evidence_file(f"wrong-name-{kind}.txt", content) for kind, content in samples.items()]
+        names = [item["name"] for item in self.recorded(tree, "visual-kinds", media=media)["files"]]
+        self.assertEqual(names, [f"media-{number}.{kind}" for number, kind in enumerate(samples, 1)] + ["steps.txt"])
+
+    def test_unusable_evidence_files_are_refused_and_leave_nothing_behind(self):
+        tree, _ = self.screen_flow("visual-files")
+        good = self.evidence_file("good.png", self.PNG)
+        empty, text = self.evidence_file("empty", b""), self.evidence_file("fake.png", "just text\n")
+        (self.base / "link").symlink_to(good)
+        fifo, folder = self.base / "fifo", self.base / "folder"
+        os.mkfifo(fifo)
+        folder.mkdir()
+        unusable = [empty, self.base / "missing", folder, self.base / "link", fifo, Path("/dev/null")]
+        cases = [{"media": [path]} for path in (*unusable, text)] + [{"media": [good, self.base / "missing"]}]
+        cases += [{"steps": path} for path in (*unusable, self.evidence_file("blank", " \n\t\n"), good,
+                                              self.evidence_file("nul", b"ok\0ok"), self.evidence_file("latin", b"caf\xe9"))]
+        for options in cases:
+            with self.subTest(options=options):
+                self.assert_not_recorded(self.record_evidence(tree, "visual-files", **options), "visual-files",
+                                         "--" + next(iter(options)))
+                self.assertEqual(self.last_row("visual-files")[1:3], ["gate-evidence", "fail"])
+        for options in (["--media", good], ["--steps", text], ["--media", good, "--steps", text]):
+            with self.subTest(options=options):
+                result = self.run_af("gate", "evidence", "--repo", tree, "--flow-id", "visual-files", *options)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("required", result.stderr)
+                self.assertEqual(self.evidence_entries("visual-files"), [])
+        self.assert_visual_blocked(tree, "visual-files", "no visual evidence is recorded")
+
+    def test_an_unusable_evidence_link_is_refused_without_repeating_it(self):
+        tree, _ = self.screen_flow("visual-link")
+        for link in ("", "x/hidden", "ftp://x/hidden", "https://", "https:///hidden", "https://x/hid den", "https://x/hidden\n",
+                     "https://x/hidden\x07", "https://me:hidden@x/1", "https://[::1/hidden", "https://x:hidden/1",
+                     "https://x/?access_token=hidden" + "a1" * 12):
+            with self.subTest(link=link):
+                result = self.record_evidence(tree, "visual-link", link=link)
+                self.assert_not_recorded(result, "visual-link", "link")
+                self.assertNotIn("hid", result.stdout + result.stderr + "".join(self.last_row("visual-link")))
+
+    def test_evidence_belongs_to_exactly_one_commit(self):
+        tree, _ = self.screen_flow("visual-commit")
+        self.recorded(tree, "visual-commit")
+        self.commit_file(tree, "visual-commit", "docs/more.md")
+        self.run_full(tree, "visual-commit")
+        self.gh_pr(git(tree, "rev-parse", "HEAD"))
+        self.assert_visual_blocked(tree, "visual-commit", "recorded for another head")
+        self.recorded(tree, "visual-commit")
+        self.assertEqual(self.decide(tree, "visual-commit")[1]["decision"], "merge")
+
+    def test_damaged_evidence_is_no_evidence(self):
+        tree, tip = self.screen_flow("visual-damage")
+        stored = Path(self.recorded(tree, "visual-damage")["path"])
+        backup = self.base / "backup"
+        shutil.copytree(stored, backup)
+        good = json.loads((stored / "record.json").read_text())
+        media, steps = good["files"]
+        def replace_with_symlink():
+            (stored / "media-1.png").unlink()
+            (stored / "media-1.png").symlink_to(backup / "media-1.png")
+        cases = {"changed": lambda: (stored / "media-1.png").write_bytes(self.PNG + b"!"),
+                 "deleted": lambda: (stored / "steps.txt").unlink(), "symlink": replace_with_symlink,
+                 "no record": lambda: (stored / "record.json").unlink(),
+                 "bytes": lambda: (stored / "record.json").write_bytes(b"\xff\xfe")}
+        texts = ["", "{", "[]", "null", "[" * 100000]
+        texts += [json.dumps({**good, **change}) for change in (
+            {"head": 5}, {"head": None}, {"link": ""}, {"link": 5}, {"link": None}, {"created_at": 1}, {"files": None},
+            {"files": {}}, {"files": []}, {"files": [1]}, {"files": [{}]}, {"files": [media]}, {"files": [steps]},
+            *({"files": [{**media, **bad}, steps]} for bad in (
+                {"name": "../" + stored.name + "/media-1.png"}, {"name": str(stored / "media-1.png")}, {"name": []},
+                {"name": ".."}, {"name": ""}, {"name": "a\0b"}, {"kind": []}, {"kind": "other"}, {"sha256": None})))]
+        cases.update({text[:300]: lambda text=text: (stored / "record.json").write_text(text) for text in texts})
+        for name, damage in cases.items():
+            with self.subTest(name=name):
+                shutil.rmtree(stored)
+                shutil.copytree(backup, stored)
+                damage()
+                result, report = self.decide(tree, "visual-damage")
+                self.assertEqual((result.returncode, report["decision"], result.stderr), (2, "blocked", ""))
+                self.assertIn("damaged", report["reasons"][0])
+        self.assert_visual_blocked(tree, "visual-damage", "damaged")
+        # An intact older record does not excuse a damaged newer one, and recording again repairs the flow.
+        shutil.copytree(backup, stored.with_name("visual-evidence-20000101T000000000000Z"))
+        self.assert_visual_blocked(tree, "visual-damage", "damaged")
+        self.recorded(tree, "visual-damage")
+        self.assertEqual(self.gate_merge(tree, "visual-damage")[1]["merge"], "merged")
+
+    def test_a_leftover_draft_is_not_evidence(self):
+        tree, _ = self.screen_flow("visual-draft")
+        stored = Path(self.recorded(tree, "visual-draft")["path"])
+        stored.rename(stored.with_name("." + stored.name))
+        self.assert_visual_blocked(tree, "visual-draft", "no visual evidence is recorded")
+
+    def test_a_merge_needs_the_evidence_link_in_the_pr(self):
+        tree, tip = self.screen_flow("visual-pr")
+        self.recorded(tree, "visual-pr")
+        def talk(**change):
+            return json.dumps({**json.loads(self.env["FAKE_GH_TALK_OUT"]), **change})
+        cases = [(talk(body=""), "gh pr comment 7 --body " + self.LINK), (talk(body=self.LINK + "0"), "gh pr comment 7"),
+                 (talk(number=8), "another pull request"), (talk(headRefOid="0" * 40), "another pull request"),
+                 *((text, "cannot read") for text in ("", "{", "[]", "null", talk(body=None), talk(comments=None),
+                   talk(comments={}), talk(comments=["x"]), talk(comments=[{"body": None}]), talk(number=None)))]
+        for pending in (False, True):
+            self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)] if pending else [])
+            self.required_checks(contexts=["unit"])
+            for answer, reason in cases:
+                for later in (False, True):
+                    with self.subTest(pending=pending, answer=answer, later=later):
+                        good, self.env["FAKE_GH_TALK_LATER"] = self.env["FAKE_GH_TALK_OUT"], answer if later else ""
+                        if later and not answer: continue
+                        if not later: self.env["FAKE_GH_TALK_OUT"] = answer
+                        self.gh_log.unlink(missing_ok=True)
+                        result, report = self.gate_merge(tree, "visual-pr", "--owner-approved")
+                        self.env.update(FAKE_GH_TALK_OUT=good, FAKE_GH_TALK_LATER="")
+                        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+                        self.assertIn(reason, report["reasons"][0])
+                        self.assertNotIn("merge", report)
+                        self.assert_nothing_merged()
+        self.env["FAKE_GH_TALK_EXIT"] = "1"
+        self.assertIn("cannot read", self.gate_merge(tree, "visual-pr")[1]["reasons"][0])
+        self.assert_nothing_merged()
+        self.env["FAKE_GH_TALK_EXIT"] = "0"
+        self.assertEqual(self.gate_merge(tree, "visual-pr")[1]["merge"], "auto")
+        self.gh_pr(tip)
+        self.pr_talk(tip, "no link here", ["first", f"[proof]({self.LINK})"])
+        self.assertEqual(self.gate_merge(tree, "visual-pr")[1]["merge"], "merged")
+
+    def test_failing_ci_is_reported_before_the_missing_link(self):
+        tree, tip = self.screen_flow("visual-ci")
+        self.recorded(tree, "visual-ci")
+        self.gh_pr(tip, [self.check_run(conclusion="FAILURE")])
+        self.pr_talk(tip)
+        self.assertIn("CI is failing", self.gate_merge(tree, "visual-ci")[1]["reasons"][0])
+        self.assertFalse([call for call in self.gh_calls() if call.endswith("body,comments")])
+
+    def test_the_evidence_link_must_match_whole(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import has_link
+        link = "https://x/1"
+        for text in ("{}", "[proof]({})", "[proof]({})and more", "<{}>", "see {}.", "see {}, then", "**{}**", "({}).", "`{}`",
+                     '<a href="{}">x</a>', "{}請看", "{}。", "證據：{}，完成", "{}）", "really {}?", "{}0 and {}", "|{}|", "a\n{}\nb"):
+            with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
+        for text in ("", "{}0", "{}/2", "{}/", "{}?a=b", "{}.png", "{}#top", "{}-2", "{}_2", "{}%20", "{}&a", "{}...b", "{})b",
+                     "http{}", "https://other/?u={}", "https://other/{}", "https://x/", "HTTPS://X/1"):
+            with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
+        self.assertFalse(has_link("https://x/圖片", "https://x/圖"))
+        self.assertTrue(has_link("https://x/圖。", "https://x/圖"))
+        self.assertFalse(has_link("https://xa1", "https://x.1"))
+
+    def test_owner_approval_never_replaces_the_evidence(self):
+        for number, (config, decision, status) in enumerate((
+                ({"high_risk_paths": ["ui/"]}, "ask", 0), ({"auto_merge": False}, "ask", 0),
+                ({"owner_approval_paths": ["ui/"]}, "owner", 3))):
+            with self.subTest(config=config):
+                flow = f"visual-owner-{number}"
+                tree, _ = self.screen_flow(flow, **config)
+                self.assert_visual_blocked(tree, flow, "no visual evidence is recorded", "--owner-approved")
+                self.recorded(tree, flow)
+                result, report = self.decide(tree, flow)
+                self.assertEqual((result.returncode, report["decision"]), (status, decision))
+                self.assertEqual(self.gate_merge(tree, flow)[0].returncode, 3)
+                self.assertEqual(self.gate_merge(tree, flow, "--owner-approved")[1]["merge"], "merged")
+
+    def test_a_missing_proof_is_added_after_an_existing_blocked_reason(self):
+        tree, _ = self.screen_flow("visual-reasons")
+        _, report = self.decide(tree, "visual-reasons", reviews="fail")
+        self.assertEqual(report["reasons"][0], "tests and reviews must pass")
+        self.assertIn("no visual evidence is recorded", report["reasons"][1])
+
+    def test_deleted_and_renamed_screen_files_count_and_negated_ones_do_not(self):
+        (self.repo / "ui").mkdir()
+        for name in ("old.tsx", "moved.tsx"): (self.repo / "ui" / name).write_text(name * 20)
+        git(self.repo, "add", "ui")
+        git(self.repo, "commit", "-qm", "screens")
+        self.write_gate_config(**self.SCREEN)
+        tree = self.create_flow("visual-names")
+        def decided():
+            self.run_full(tree, "visual-names")
+            return self.decide(tree, "visual-names")[1]
+        self.commit_file(tree, "visual-names", "ui/home.test.tsx")
+        self.assertEqual(decided()["decision"], "merge")
+        git(tree, "mv", "ui/moved.tsx", "plain.txt")
+        git(tree, "commit", "-qm", "rename")
+        self.assertEqual((report := decided())["decision"], "blocked")
+        self.assertEqual(report["visual_evidence_paths"], ["ui/moved.tsx"])
+        git(tree, "rm", "-q", "ui/old.tsx")
+        git(tree, "commit", "-qm", "delete")
+        self.assertEqual(decided()["visual_evidence_paths"], ["ui/moved.tsx", "ui/old.tsx"])
+
+    def test_a_directory_pattern_cannot_be_reopened(self):
+        """The trap the documentation warns about: Git never looks inside an ignored directory again."""
+        tree, _ = self.screen_flow("visual-trap", "src/ui/x.test.tsx",
+                                   visual_evidence={"paths": ["src/ui/", "!src/ui/x.test.tsx"]})
+        self.assertEqual(self.decide(tree, "visual-trap")[1]["visual_evidence_paths"], ["src/ui/x.test.tsx"])
+        tree, _ = self.screen_flow("visual-no-trap", "src/ui/x.test.tsx",
+                                   visual_evidence={"paths": ["src/ui/**/*.tsx", "!src/ui/**/*.test.tsx"]})
+        self.assertEqual(self.decide(tree, "visual-no-trap")[1]["decision"], "merge")
+
+    def test_a_secret_in_the_steps_is_refused_and_never_repeated(self):
+        secret = "AKIA" + "Q7RT" * 4
+        def refused(flow, text, reason):
+            steps = self.evidence_file("leak", text)
+            result = self.record_evidence(tree, flow, steps=steps)
+            self.assert_not_recorded(result, flow, reason)
+            log = (self.repo / ".git/.af/evidence" / flow / "decisions.tsv").read_text()
+            self.assertIn("gate-evidence\tfail", log)
+            self.assertNotIn(text.strip(), result.stdout + result.stderr + log)
+            self.assertNotIn(secret, result.stdout + result.stderr + log)
+        tree, _ = self.screen_flow("visual-leaks")
+        # A gitleaks that finds nothing does not switch the built-in patterns off.
+        self.fake_gitleaks()
+        refused("visual-leaks", f"key {secret}\n", "secret pattern aws-access-key")
+        self.script_in_bin("gitleaks", "#!/bin/sh\ngit diff --cached; git diff --cached >&2; exit 1\n")
+        refused("visual-leaks", "only gitleaks knows this\n", "gitleaks found a secret")
+        (self.bin / "gitleaks").unlink()
+        self.disable_gitleaks()
+        refused("visual-leaks", f"key {secret}\n", "secret pattern aws-access-key")
+
+    def test_gitleaks_scans_the_steps_and_the_link_with_the_project_rules(self):
+        self.write_gate_config(**self.SCREEN)
+        tree = self.create_flow("visual-rules")
+        self.commit_file(tree, "visual-rules", ".gitleaks.toml", "title = 'mine'\n")
+        self.commit_file(tree, "visual-rules", ".gitleaksignore", "# mine\n")
+        log = self.base / "scan"
+        self.script_in_bin("gitleaks", f"#!/bin/sh\n{{ echo \"$*\"; git diff --cached; git status --porcelain; cat .gitleaks.toml; }} > '{log}'\n")
+        self.recorded(tree, "visual-rules")
+        seen = log.read_text()
+        for part in ("protect --staged", "+opened the page", "+" + self.LINK, "?? .gitleaks.toml", "?? .gitleaksignore", "title = 'mine'"):
+            self.assertIn(part, seen)
+
+    def test_evidence_needs_a_clean_checkout_until_it_is_published(self):
+        tree, tip = self.screen_flow("visual-dirty")
+        (tree / "new.txt").write_text("x\n")
+        git(tree, "config", "status.showUntrackedFiles", "no")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "uncommitted")
+        (tree / "new.txt").unlink()
+        (tree / "ui/home.tsx").write_text("edited\n")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "uncommitted")
+        git(tree, "checkout", "-q", "--", "ui/home.tsx")
+        # The scan runs in the middle of recording, so a fake scanner can change the worktree there.
+        self.script_in_bin("gitleaks", f"#!/bin/sh\necho x > '{tree}/late.txt'\n")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "uncommitted")
+        (tree / "late.txt").unlink()
+        self.script_in_bin("gitleaks", f"#!/bin/sh\ngit -C '{tree}' commit -q --allow-empty -m later\n")
+        self.assert_not_recorded(self.record_evidence(tree, "visual-dirty"), "visual-dirty", "moved")
+        self.assertNotEqual(git(tree, "rev-parse", "HEAD"), tip)
+
+    def test_evidence_damaged_after_the_decision_stops_the_merge(self):
+        real = shutil.which("git")
+        for number, (local, pending) in enumerate(((False, False), (False, True), (True, False))):
+            for name in ("changed", "deleted", "newer"):
+                with self.subTest(local=local, pending=pending, name=name):
+                    flow = f"visual-late-{number}-{name}"
+                    tree, tip = self.screen_flow(flow, local=local)
+                    stored = Path(self.recorded(tree, flow)["path"])
+                    newer = stored.with_name("visual-evidence-99999999T000000000000Z")
+                    command = {"changed": f"echo x >> '{stored}/media-1.png'", "deleted": f"rm -r '{stored}'",
+                               "newer": f"cp -R '{stored}' '{newer}'"}[name]
+                    if local:
+                        self.script_in_bin("git", f"""#!/bin/sh
+{real} "$@"; code=$?
+case " $* " in *" commit-tree "*) {command};; esac
+exit $code
+""")
+                    else:
+                        if pending:
+                            self.gh_pr(tip, [self.check_run("unit", "IN_PROGRESS", None)])
+                            self.required_checks(contexts=["unit"])
+                        self.gh_log.unlink(missing_ok=True)
+                        self.on_gh_view(command, 1)
+                    head = git(self.repo, "rev-parse", "HEAD")
+                    result, report = self.gate_merge(tree, flow)
+                    for tool in ("git", "gh.real"): (self.bin / tool).unlink(missing_ok=True)
+                    self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stdout + result.stderr)
+                    self.assertIn("changed before the merge", report["reasons"][0])
+                    self.assertNotIn("visual_evidence", report)
+                    self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+                    self.assert_nothing_merged()
 
     def test_decide_returns_exit_two_for_failed_checks_and_zero_for_merge(self):
         worktree = self.create_flow("gate-exit-status")

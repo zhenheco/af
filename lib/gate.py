@@ -1,15 +1,19 @@
 """Test, commit, and merge-decision gates for flow worktrees."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from config import load_recorded_config
 from related import FILES_PLACEHOLDER, quoted, select, split_files_command, unproven
@@ -231,13 +235,16 @@ def restore_index(snapshot):
     else:
         path.write_bytes(content)
 
+def scan_text(text, where):
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            raise RuntimeError(f"secret pattern {label} found in {where}")
+
 def scan_added_lines(repo):
     patch = git(repo, "--literal-pathspecs", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv",
                 "--unified=0").stdout
     added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-    for label, pattern in SECRET_PATTERNS:
-        if pattern.search(added):
-            raise RuntimeError(f"secret pattern {label} found in added lines")
+    scan_text(added, "added lines")
     return "regex"
 
 def scan_staged(repo):
@@ -285,6 +292,151 @@ def flow_context(repo, flow_id):
         raise RuntimeError(f"flow worktree belongs to another repository: {path}")
     return record, path
 
+def dirty(worktree):
+    return bool(git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout)
+
+def checkout(worktree):
+    """[branch ref, commit] the worktree has checked out."""
+    return [git(worktree, *query, check=False).stdout.strip()
+            for query in (("symbolic-ref", "--quiet", "HEAD"), ("rev-parse", "HEAD"))]
+
+def open_regular(path):
+    # O_NONBLOCK: opening a FIFO without a writer would wait forever.
+    stream = open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    if stat.S_ISREG(os.fstat(stream.fileno()).st_mode): return stream
+    stream.close()
+    raise OSError(0, "not a regular file")
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open_regular(path) as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""): digest.update(block)
+    return digest.hexdigest()
+
+def copy_input(source, target, label):
+    # Messages name the option, not the path or the content: either could hold a secret.
+    try:
+        with open_regular(source) as stream, target.open("xb") as copy: shutil.copyfileobj(stream, copy)
+    except OSError as exc:
+        raise RuntimeError(f"{label} must be an existing regular file, not a symlink ({exc.strerror})") from None
+    if not target.stat().st_size: raise RuntimeError(f"{label} is empty")
+
+def media_suffix(path):
+    """File name suffix for an image or video, recognised by its leading bytes; None for anything else."""
+    with path.open("rb") as stream: start = stream.read(64)
+    if start.startswith(b"\x89PNG\r\n\x1a\n"): return "png"
+    if start.startswith(b"\xff\xd8\xff"): return "jpg"
+    if start.startswith((b"GIF87a", b"GIF89a")): return "gif"
+    if start[:4] == b"RIFF" and start[8:12] == b"WEBP": return "webp"
+    if start[4:8] == b"ftyp":
+        return {b"qt  ": "mov", b"heic": "heic", b"heix": "heic", b"mif1": "heic", b"avif": "avif"}.get(start[8:12], "mp4")
+    if start.startswith(b"\x1a\x45\xdf\xa3"): return "webm" if b"webm" in start else "mkv"
+    return None
+
+def check_link(link):
+    try:
+        parts = urlsplit(link)
+        valid = (parts.scheme in ("http", "https") and parts.hostname and "@" not in parts.netloc
+                 and link.isprintable() and " " not in link and (parts.port or True))
+    except ValueError:  # its text would repeat the link
+        valid = False
+    if not valid:
+        raise ValueError("the evidence link must be an http or https URL with a host, without whitespace, "
+                         "control characters or user:password@")
+
+def scan_evidence(worktree, steps, text, link):
+    scan_text(text, "the --steps file")
+    scan_text(link, "the evidence link")
+    if not shutil.which("gitleaks"): return
+    with tempfile.TemporaryDirectory(prefix="af-evidence-scan-") as temp:
+        git(temp, "init", "--template=", "-q")
+        shutil.copyfile(steps, Path(temp) / "steps.txt")
+        (Path(temp) / "link.txt").write_text(link + "\n")
+        git(temp, "add", "-f", "--", "steps.txt", "link.txt")
+        for name in (".gitleaks.toml", ".gitleaksignore"):
+            if (worktree / name).is_file(): shutil.copyfile(worktree / name, Path(temp) / name)
+        scan_staged(temp)
+
+def record_visual_evidence(root, args):
+    """Store proof that the screen was operated at the flow head: all of it or nothing."""
+    record, worktree = flow_context(root, args.flow_id)
+    if "visual_evidence" not in load_recorded_config(record, root):
+        raise RuntimeError("visual_evidence is not configured for this repository")
+    head = flow_head(root, args.flow_id)
+    def check_checkout():
+        if checkout(worktree) != [f"refs/heads/af/{args.flow_id}", head]:
+            raise RuntimeError("the flow branch or checkout moved: operate the screen again at the new head")
+        if dirty(worktree):
+            raise RuntimeError("the flow worktree has uncommitted or untracked files: commit first, "
+                               "and keep the evidence files outside the worktree")
+    check_checkout()
+    check_link(args.link)
+    created = datetime.now(timezone.utc)
+    final = evidence_directory(root, args.flow_id) / f"visual-evidence-{created.strftime('%Y%m%dT%H%M%S%fZ')}"
+    final.parent.mkdir(parents=True, exist_ok=True)
+    # The leading dot keeps a draft that a killed process leaves behind from being read as evidence.
+    draft = Path(tempfile.mkdtemp(prefix=".visual-evidence-", dir=final.parent))
+    try:
+        files = []
+        for number, source in enumerate(args.media, 1):
+            label, copy = f"--media file {number}", draft / f"media-{number}"
+            copy_input(source, copy, label)
+            suffix = media_suffix(copy)
+            if not suffix:
+                raise RuntimeError(f"{label} is not a PNG, JPEG, GIF, WebP, MP4, MOV, HEIC, Matroska or WebM file")
+            copy = copy.rename(copy.with_suffix(f".{suffix}"))
+            files.append({"name": copy.name, "kind": "media", "sha256": file_sha256(copy)})
+        steps = draft / "steps.txt"
+        copy_input(args.steps, steps, "--steps file")
+        try:
+            text = steps.read_bytes().decode()
+        except UnicodeDecodeError:
+            text = ""
+        if not text.strip() or "\0" in text:
+            raise RuntimeError("--steps file must be UTF-8 text that is not blank and has no NUL byte")
+        scan_evidence(worktree, steps, text, args.link)
+        files.append({"name": steps.name, "kind": "steps", "sha256": file_sha256(steps)})
+        write_record(draft / "record.json", {"head": head, "created_at": created.isoformat(), "link": args.link, "files": files})
+        check_checkout()
+        os.rename(draft, final)
+    finally:
+        shutil.rmtree(draft, ignore_errors=True)
+    return {"head": head, "link": args.link, "path": str(final), "files": files}
+
+def visual_record_intact(directory, record):
+    try:
+        check_link(record["link"])
+        files = record["files"]
+        kinds = [item["kind"] for item in files]
+        return (isinstance(record["created_at"], str) and not directory.is_symlink()
+                and "media" in kinds and "steps" in kinds and all(kind in ("media", "steps") for kind in kinds)
+                and all(Path(item["name"]).name == item["name"] and file_sha256(directory / item["name"]) == item["sha256"]
+                        for item in files))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+def visual_evidence(root, worktree, flow_id, head):
+    """(proof from the newest record at `head`, None), or (None, why there is none and the command to run)."""
+    again = (f"operate the screen at {head[:12]}, then run af gate evidence --repo {shlex.quote(str(worktree))} "
+             f"--flow-id {flow_id} --media FILE [FILE ...] --steps FILE --link URL")
+    damaged = f"the visual evidence is damaged: {again}"
+    other = None
+    for directory in sorted(evidence_directory(root, flow_id).glob("visual-evidence-*"), reverse=True):
+        try:
+            record = read_run(directory / "record.json")
+        except RecursionError:
+            record = None
+        # An unreadable record may be the newest one of this head, so an older one does not replace it.
+        if record is None or not isinstance(record.get("head"), str): return None, damaged
+        if record["head"] == head:
+            if not visual_record_intact(directory, record): return None, damaged
+            return {"head": head, "link": record["link"], "path": str(directory)}, None
+        other = other or record["head"]
+    if other:
+        return None, (f"visual evidence is recorded for another head ({other[:12]}); "
+                      f"new commits need operating and recording again: {again}")
+    return None, f"screen files changed, but no visual evidence is recorded: {again}"
+
 def add_gate_parser(commands):
     parser = commands.add_parser("gate", help="run test, commit, and merge gates")
     actions = parser.add_subparsers(dest="gate_action", required=True)
@@ -307,6 +459,12 @@ def add_gate_parser(commands):
         if name == "merge":
             action.add_argument("--owner-approved", action="store_true",
                                 help="the owner approved merging an ask decision or a diff that touches owner_approval_paths")
+    evidence = add_flow_args(actions.add_parser(
+        "evidence", help="record proof that the changed screen was operated at the flow head (needs visual_evidence in the config)"))
+    evidence.add_argument("--media", nargs="+", action="extend", metavar="FILE", required=True,
+                          help="screenshots or videos; af does not scan them for secrets, so look at them first")
+    evidence.add_argument("--steps", metavar="FILE", required=True, help="text output of the operated steps")
+    evidence.add_argument("--link", metavar="URL", required=True, help="where reviewers can see the evidence; gate merge needs it in the PR")
     commit = add_flow_args(actions.add_parser("commit"))
     commit.add_argument("--paths", nargs="+", required=True)
     commit.add_argument("--message", required=True)
@@ -399,6 +557,7 @@ def evaluate(root, args, tip=None):
     try:
         high = high_risk_paths(worktree, config.get("high_risk_paths", []), base, head)
         owner = high_risk_paths(worktree, config.get("owner_approval_paths", []), base, head)
+        screens = high_risk_paths(worktree, config.get("visual_evidence", {}).get("paths", []), base, head)
     except (RuntimeError, ValueError) as exc:
         return blocked(f"cannot check changed paths: {exc}", worktree)
     if args.tests not in ("pass", "ci") or args.reviews != "pass":
@@ -426,13 +585,23 @@ def evaluate(root, args, tip=None):
             decision, reasons = "blocked", [f"no CI evidence for the tests: {exc}"]
     if problem := review_problem(root, args, head):
         decision, reasons = "blocked", [*(reasons if decision == "blocked" else []), problem]
+    proof = None
+    if screens:
+        evidence["visual_evidence_paths"] = screens
+        proof, problem = visual_evidence(root, worktree, args.flow_id, head)
+        if proof: evidence["visual_evidence"] = proof
+        else: decision, reasons = "blocked", [*(reasons if decision == "blocked" else []), problem]
+    def recheck_visual():
+        if not screens: return None
+        latest, problem = visual_evidence(root, worktree, args.flow_id, head)
+        return problem or (None if latest == proof else "visual evidence was recorded again")
     def recheck():
         if flow_head(root, args.flow_id) != head: return f"af/{args.flow_id} moved after it was checked"
         try:
             if flow_remotes(root, worktree) != remotes: return "the Git remotes changed after they were checked"
         except RuntimeError as exc:
             return f"cannot read the Git remotes again: {exc}"
-        return test_problem(root, args, config, head) or review_problem(root, args, head)
+        return test_problem(root, args, config, head) or review_problem(root, args, head) or recheck_visual()
     return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner,
              **evidence, **({"reviewed_head": head} if args.reviewed_head and decision != "blocked" else {}), **shas},
             DECISION_STATUS[decision], worktree, recheck)
@@ -546,9 +715,36 @@ def ci_evidence(root, worktree, args, config, head, remotes):
     checks = passed_checks(worktree, repo, settings["checks"], pr, head)
     return {"repo": repo, "pr": pr["number"], "checks": checks, "local_test": settings["local_test"]}
 
+def has_link(text, link):
+    """Whether text holds exactly this link, not one that merely contains it."""
+    # ASCII only: Chinese text or punctuation may follow a URL directly. A link that is not ASCII could go on with it.
+    word = "A-Za-z0-9" if link.isascii() else r"\w"
+    whole = re.escape(link)
+    # Punctuation after the link ends a sentence or markup, unless more of a URL follows it.
+    return re.search(rf"(?<![A-Za-z0-9/=?&#%+@~])(?:(?<=\(){whole}\)|{whole}(?![.,:;!?'*_~)\]]*[{word}/#@$&(\[+=%\\-]))",
+                     text) is not None
+
+def pr_link_problem(worktree, flow_id, pr, tip, link):
+    """Why the PR being merged does not show the evidence link in its body or a comment, or None."""
+    number = pr.get("number")
+    try:
+        answer = gh_json(worktree, "pr", "view", f"af/{flow_id}", "--json", "number,headRefOid,body,comments")
+        if not isinstance(answer, dict) or not isinstance(answer.get("number"), int) or not isinstance(answer.get("comments"), list):
+            raise RuntimeError("unexpected pull request data from gh")
+        texts = [answer.get("body"), *(item.get("body") if isinstance(item, dict) else None for item in answer["comments"])]
+        if not all(isinstance(text, str) for text in texts): raise RuntimeError("unexpected pull request data from gh")
+    except (RuntimeError, ValueError) as exc:
+        return f"cannot read the body and comments of PR {number} for the evidence link: {exc}"
+    if answer["number"] != number or answer.get("headRefOid") != tip:
+        return f"the evidence link was looked up on another pull request or head than PR {number} at {tip[:12]}"
+    if any(has_link(text, link) for text in texts): return None
+    return (f"PR {number} does not show the evidence link: add it to the PR body or run "
+            f"gh pr comment {number} --body {shlex.quote(link)}")
+
 def evidence_notes(result):
-    ci, reviewed = result.get("ci_evidence"), result.get("reviewed_head")
-    return ([f"tests proven by CI on PR {ci['pr']}: {', '.join(ci['checks'])}"] if ci else []) + (
+    ci, reviewed, visual = result.get("ci_evidence"), result.get("reviewed_head"), result.get("visual_evidence")
+    return ([f"visual evidence {visual['link']} in {visual['path']}"] if visual else []) + (
+        [f"tests proven by CI on PR {ci['pr']}: {', '.join(ci['checks'])}"] if ci else []) + (
         [f"reviewed head (host statement) {reviewed}"] if reviewed else [])
 
 def merge_flow(root, args):
@@ -570,8 +766,14 @@ def merge_flow(root, args):
         """A blocked answer when what evaluate accepted no longer holds, or None."""
         problem = recheck()
         if not problem: return None
-        for key in ("ci_evidence", "reviewed_head"): result.pop(key, None)
+        for key in ("ci_evidence", "reviewed_head", "visual_evidence"): result.pop(key, None)
         return blocked(f"changed before the merge: {problem}")
+
+    def unlinked():
+        """A blocked answer when screen files changed and the PR does not show the evidence link, or None."""
+        proof = result.get("visual_evidence")
+        problem = pr_link_problem(worktree, args.flow_id, pr, tip, proof["link"]) if proof else None
+        return blocked(problem) if problem else None
 
     # A remote in either the primary checkout's or the flow worktree's config means the PR path.
     if not flow_remotes(root, worktree):
@@ -601,6 +803,7 @@ def merge_flow(root, args):
 
     failing, pending = classify_checks(rollup)
     if failing: return blocked(f"CI is failing: {', '.join(failing)}")
+    if stop := unlinked(): return stop
     # An empty rollup with workflow files means CI may not have registered on the PR yet.
     unregistered = not rollup and bool(git(worktree, "ls-tree", "-r", "--name-only", tip, "--",
                                            ".github/workflows/").stdout.strip())
@@ -622,13 +825,13 @@ def merge_flow(root, args):
             return waiting(f"GitHub auto-merge would not wait for these non-required checks: {', '.join(unrequired)}")
         if unregistered and not required:
             return waiting("CI has not registered checks and none are required")
-        if stop := changed(): return stop
+        if stop := unlinked() or changed(): return stop
         enabled = run_gh(worktree, "api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}",
                          "-f", f"id={pr.get('id')}", "-f", f"oid={tip}")
         if enabled.returncode:
             return waiting(enabled.stderr.strip() or "could not enable auto-merge")
         return {**result, "merge": "auto"}, 0
-    if stop := changed(): return stop
+    if stop := unlinked() or changed(): return stop
     merged = run_gh(worktree, "pr", "merge", str(pr.get("number")), "--squash", "--match-head-commit", tip)
     if merged.returncode:
         return blocked(merged.stderr.strip() or "gh pr merge failed")
@@ -764,18 +967,21 @@ def run_gate(args):
         log_evaluated(target, "gate-merge", result.get("merge", result["decision"]),
                       [f"decision {result['decision']}", *result.get("reasons", []), *evidence_notes(result)], result)
         return emit(result, status)
+    if args.gate_action == "evidence":
+        try:
+            result = record_visual_evidence(root, args)
+        except (OSError, RuntimeError, ValueError) as exc:
+            log_decision(root, args.flow_id, "gate-evidence", "fail", str(exc))
+            raise
+        log_decision(root, args.flow_id, "gate-evidence", "pass", f"{len(args.media)} media and the steps in {result['path']}")
+        return emit(result)
 
     try:
         record, worktree = flow_context(root, args.flow_id)
         config = load_recorded_config(record, root)
         start = flow_head(root, args.flow_id)
-        def dirty():
-            return bool(git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout)
-        def checkout():
-            return [git(worktree, *query, check=False).stdout.strip()
-                    for query in (("symbolic-ref", "--quiet", "HEAD"), ("rev-parse", "HEAD"))]
         expected = [f"refs/heads/af/{args.flow_id}", start]
-        was_dirty, moved = dirty(), checkout() != expected
+        was_dirty, moved = dirty(worktree), checkout(worktree) != expected
         begun = new_record(root, args.flow_id)
         def begin(command):
             # Until the run ends, its record says it did not pass: a run that dies must not leave an older pass standing.
@@ -788,10 +994,10 @@ def run_gate(args):
             code, result, run = run_related_suite(worktree, config, record["base_sha"], begin)
         else:
             code, result, run = run_test_suite(worktree, config, args.suite, args.files, begin)
-        if moved or checkout() != expected or flow_head(root, args.flow_id) != start:
+        if moved or checkout(worktree) != expected or flow_head(root, args.flow_id) != start:
             # The result belongs to the start head; a branch or checkout moved mid-run never inherits a pass.
             result, code = {**result, "passed": False, "head_moved": True}, code or 2
-        evidence, clean = result, not (was_dirty or dirty())
+        evidence, clean = result, not (was_dirty or dirty(worktree))
         if not clean:
             # Evidence is recorded against the commit, so files outside it never count as a pass there.
             # af runs suites on the writer's uncommitted work before `gate commit`, so the run keeps its own result.

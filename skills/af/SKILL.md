@@ -283,6 +283,14 @@ af gate decide --repo "$W" --flow-id <id> --tests ci --reviews pass
 af gate merge --repo "$W" --flow-id <id> --tests ci --reviews pass
 ```
 
+A project with `visual_evidence` in its config also needs proof that the screen was operated whenever the flow changed one of its screen files; without it both commands are `blocked`, with `--owner-approved` too. On the final commit, before `gate decide`, operate the screen, save screenshots or a recording and the text output of the steps outside `W`, and record them:
+
+```sh
+af gate evidence --repo "$W" --flow-id <id> --media <file>... --steps <file> --link <url>
+```
+
+af does not scan screenshots or videos for secrets, so look at them before publishing them at the link. Put the link in the PR body before `gate merge`. After any new commit, repairs included, operate the screen and record again, and add the new link to the PR if it changed. af proves that files were recorded for this commit, not that they show the right screen, and it does not open the link.
+
 If tests or CI failed at an earlier head of this flow, both `gate decide` and `gate merge` are `blocked` until you add `--reviewed-head <full SHA of the current HEAD>` (a shortened SHA is refused). Add it only after the tier's review of that HEAD is done (HIGH: one review; MEDIUM: one `medium_review` of the repair diff; LOW: the host reads it), and take the SHA from the review you ran, not from the error message. af cannot verify the statement; it only stops a forgotten review. CI failures that `gate decide` or `gate merge` never reported are not recorded, so apply the same rule yourself.
 
 | Decision | Exit | What to do |
@@ -295,7 +303,7 @@ If tests or CI failed at an earlier head of this flow, both `gate decide` and `g
 For `merge`, and for `ask` or `owner` with `--owner-approved` added in step 3, steps 1-3 and the clean-up are mandatory and run in the same turn, without asking: for `ask`, step 3 needs no owner reply once the conditions in its table row are met; for `owner`, stop after step 2 and run step 3 only after the owner's OK. The only other stop reasons are in `rules/authorization-scope.md`:
 
 1. Push the branch: `git -C "$W" push origin "af/<id>"`. Do not use `-u`: af never treats a branch as merged because it matches its own remote copy.
-2. Open the PR with the `pr` skill (`gh pr create --base <default> --head af/<id>`). In the Claude desktop app, bind it with the `ccd_pr` tool `bind_pr`. Do not poll CI in a loop and do not schedule CI checks or wake-ups; the only allowed wait is the one defined under "The CI wait" below.
+2. Open the PR with the `pr` skill (`gh pr create --base <default> --head af/<id>`). If `gate decide` returned `visual_evidence`, put its `link` in the PR body. In the Claude desktop app, bind it with the `ccd_pr` tool `bind_pr`. Do not poll CI in a loop and do not schedule CI checks or wake-ups; the only allowed wait is the one defined under "The CI wait" below.
 3. Merge through the gate, the only af command that merges:
 
    ```sh
@@ -366,7 +374,7 @@ Reviewer selection prefers a different company when the role has any configured 
 
 ### Config
 
-Config resolves from `--config`, `$AF_CONFIG`, the primary checkout's `af.config.json`, then `~/.config/af/af.config.json`. Any resolved config path inside a worktree on an `af/*` branch, including the primary checkout, is refused. `state start` records the resolved config path and the SHA-256 of the effective config, including inherited global `roles`, `quota_ceiling_percent`, `high_risk_paths` and `owner_approval_paths`; `state advance`/`resume`, `select --flow-id`, `dispatch`, and `gate test`/`commit`/`decide`/`merge` fail closed with `config changed since flow start` if it changes during the flow.
+Config resolves from `--config`, `$AF_CONFIG`, the primary checkout's `af.config.json`, then `~/.config/af/af.config.json`. Any resolved config path inside a worktree on an `af/*` branch, including the primary checkout, is refused. `state start` records the resolved config path and the SHA-256 of the effective config, including inherited global `roles`, `quota_ceiling_percent`, `high_risk_paths` and `owner_approval_paths`; `state advance`/`resume`, `select --flow-id`, `dispatch`, and `gate test`/`evidence`/`commit`/`decide`/`merge` fail closed with `config changed since flow start` if it changes during the flow.
 
 When a project config is selected, it inherits `roles` from `$HOME/.config/af/af.config.json` only when the project omits the `roles` key; a project `roles` map replaces it entirely, with no per-role merge. An invalid inherited role map fails closed as an invalid global config, and selecting a role absent from the resolved map reports `role not configured: <role>`. The global `high_risk_paths` and `owner_approval_paths` baselines are prepended to the project's lists; duplicates keep their last occurrence. The global `quota_ceiling_percent` is likewise inherited only when the project omits that key. Other global fields are not inherited.
 
