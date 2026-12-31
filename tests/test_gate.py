@@ -2519,13 +2519,15 @@ case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self
         parts = ("[", "(", "<", "](", "](<", "]( ", "[(<", "]:", "]: ", "*", "_", " ", "\\", "a", ")", "]", '"', link, link + "0", link + "0 ",
                  "**" + link + "0 ", "[p](" + link + "0)", "](" + link + "(", '](x "', "](x '", "](x (", ' href="', " href='", " href=", " src ",
                  "<" + link, "<a:", "www.", "[a](b) ", link + ")" * 50, '[p](x "\\"',
-                 "<a ", "<a>", '<a "', "<a '\"", "<a href=", '<a href="x">', "<a href=x>" + link + " ", "</a", "<!--", "<!-- ", "<!-- -->", "<img ")
+                 "<a ", "<a>", '<a "', "<a '\"", "<a href=", '<a href="x">', "<a href=x>" + link + " ", "</a", "<!--", "<!-- ", "<!-- -->", "<img ",
+                 *(part for sign in "\">|`{}^" for part in (sign, link + sign, sign + link + sign, link + sign * 50 + " ", link + sign + "*_.", link + sign + "版")))
         for part in parts:
             with self.subTest(part=part):
                 text = part * (200_000 // len(part))
                 started = time.process_time()
                 has_link(text, link)
                 has_link("[" + text, link)
+                has_link(link + text, link)
                 self.assertLess(time.process_time() - started, 3)
 
     def test_owner_approval_never_replaces_the_evidence(self):
@@ -3142,7 +3144,7 @@ exit $code
         self.assertNotIn(self.STALL, problem)
         stored = Path(self.recorded_with(tree, "visual-stall")["path"])
         with mock.patch.object(gate, "SCAN_SECONDS", 0.2), mock.patch.object(gate, "JWT", re.compile(r"(?:p|p)*b|(?:[a-z./:0-9]|[a-z./:0-9])*%")):
-            self.assertIn("damaged", gate.visual_evidence(self.repo, tree, "visual-stall", tip)[1], stored)
+            self.assertIn("the stored evidence link could not be checked", gate.visual_evidence(self.repo, tree, "visual-stall", tip)[1], stored)
 
     def recorded_with(self, tree, flow_id):
         self.fake_gitleaks()
@@ -3222,6 +3224,172 @@ exit $code
                 self.pr_talk(tip, body)
                 self.assertIn("does not show the evidence link", self.gate_merge(tree, "visual-text")[1]["reasons"][0])
                 self.assert_nothing_merged()
+
+    def test_a_url_that_goes_on_after_a_quote_bracket_or_bar_is_not_the_evidence_link(self):
+        has_link, link = self.gate_module().has_link, "https://proof.example/1"
+        def check(expected, sign, *texts):
+            for text in texts:
+                text = text.replace("{}", link).replace("Q", sign)
+                with self.subTest(sign=sign, text=text): self.assertEqual(has_link(text, link), expected)
+        for sign in "\">|`{}^":
+            check(False, sign, *(f"see {{}}{more}" for more in (
+                "Qx", "Q2", "Q/x", "Q?a=b", "Q#top", "Q%20", "Q&a", "Q=1", "Q-2", "QQv2", "?Qx", ".Qx", "Q.x", "Q_x", "Q*x", "Q~x", "Q_Qx", "Q**.x",
+                "Q中文版.png", "Q版?lang=zh", "Q?版本=2", "?Q版", "?」Q版", "Q_版", "Q**版.png", "_Qx", "**Q")))
+            check(True, sign, "{}Q", "{}Q.", "{}Q, then text", "(see {}Q)", "{}Q**", "{}Q_", "{}Q請看", "{}Q請看 2.png", "{}Q，完成", "{}Q通過Q", "{}Q。", "{}?Q", "{}QQ", "{}Q\nx", "{}Q</b>")
+        check(True, "", "<{}>", '"{}"', "'{}'", "|{}|", "`{}`", '"{}".', '("{}")', '"{}", then text', '**"{}"**', '_"{}"_', '"{}"**', '"{}"請看', "|{}|通過|", "{{}}",
+              "**`{}`**", "| {} | ok |", "**{}**\"")
+        check(False, "", "{}?，*", "{};」_", "{}?」|*")
+        # A link that is not ASCII could go on with any letter.
+        for text, expected in (("https://x/圖|片", False), ("https://x/圖|", True), ("|https://x/圖| 片", True)):
+            with self.subTest(text=text): self.assertEqual(has_link(text, "https://x/圖"), expected)
+
+    # Names that count only in a link, and only when they are the whole name.
+    LINK_ONLY = ("auth", "code", "key", "pass", "resourcekey")
+
+    def link_only_links(self, name, value):
+        encoded = "".join(f"%{ord(char):02X}" for char in name)
+        return (f"https://x/1?{name}={value}", f"https://x/1?a=b&{name.upper()}={value}", f"https://x/1#{name}={value}", f"https://x/1#/a?b=c&{name}={value}",
+                f"https://x/1?{encoded}={value}", f"https://x/1#{encoded}={value}", f"https://x/1?next=https%3A%2F%2Fy%2F%3F{name}%3D{value}",
+                f"https://x/1?next=https%3A%2F%2Fy%2F%23{name}%3D{value}")
+
+    def test_a_link_with_a_whole_credential_name_of_its_own_is_refused(self):
+        tree, _ = self.screen_flow("visual-whole-names")
+        value = "hun" + "ter2"
+        self.disable_gitleaks()
+        for name in self.LINK_ONLY:
+            for link in self.link_only_links(name, value):
+                with self.subTest(link=link):
+                    result = self.record_evidence(tree, "visual-whole-names", link=link)
+                    self.assert_not_recorded(result, "visual-whole-names", "the evidence link has a credential in it")
+                    self.assert_leaves_no_trace(result, "visual-whole-names", value)
+        gate = self.gate_module()
+        with self.assertRaises(ValueError): gate.check_link(f"https://x/1?resource_key={value}")
+        for name in ("keyword", "keywords", "postcode", "zipcode", "passenger", "author", "authors", "keys", "codes", "encode", "encoded", "monkey",
+                     "bypassed", "passed", "compass", "oauth", "resourcekeys", "code2", "hotkey"):
+            for link in self.link_only_links(name, value):
+                with self.subTest(link=link): gate.check_link(link)
+        for name in self.LINK_ONLY:
+            with self.subTest(name=name):
+                for link in (f"https://x/1?{name}=", f"https://x/1?{name}", f"https://x/{name}/1", f"https://x/1#{name}"): gate.check_link(link)
+                gate.scan_evidence_text(f"{name}={value}", "the text")  # only a link is checked for these names
+
+    def test_a_stored_link_with_a_whole_credential_name_is_damaged_and_never_repeated(self):
+        tree, tip = self.screen_flow("visual-edited-names")
+        stored = Path(self.recorded(tree, "visual-edited-names")["path"]) / "record.json"
+        good, value = json.loads(stored.read_text()), "hun" + "ter2"
+        for name in self.LINK_ONLY:
+            link = f"https://x/1?{name}={value}"
+            with self.subTest(link=link):
+                stored.write_text(json.dumps({**good, "link": link}))
+                self.pr_talk(tip, link)
+                self.assert_visual_blocked(tree, "visual-edited-names", "damaged")
+                for run in (self.decide, self.gate_merge):
+                    result, _ = run(tree, "visual-edited-names")
+                    self.assertNotIn(value, result.stdout + result.stderr)
+                self.assertNotIn(value, (stored.parent.parent / "decisions.tsv").read_text())
+
+    def test_a_stored_link_that_cannot_be_scanned_in_time_is_not_called_damaged(self):
+        gate = self.gate_module()
+        tree, tip = self.screen_flow("visual-slow")
+        stored = Path(self.recorded(tree, "visual-slow")["path"]) / "record.json"
+        link = "https://x/" + self.STALL
+        stored.write_text(json.dumps({**json.loads(stored.read_text()), "link": link}))
+        self.pr_talk(tip, link)
+        args = argparse.Namespace(tests="pass", reviews="pass", reviewed_head=None, owner_approved=True, flow_id="visual-slow")
+        no_timer = argparse.Namespace(**{name: getattr(signal, name) for name in ("SIGINT", "SIGTERM")})
+        again = ("run the same gate command again", "another link", "af gate evidence --repo ", "--link URL")
+        elsewhere = ("run af gate from its command line on a system with SIGALRM, such as macOS or Linux",)
+        cases = (("took longer than 0.2 seconds", {"SCAN_SECONDS": 0.2, "JWT": self.ENDLESS}, again, elsewhere),
+                 ("cannot limit the time", {"signal": no_timer}, elsewhere, again))
+        for cause, changes, present, absent in cases:
+            with self.subTest(cause=cause), mock.patch.multiple(gate, **changes), mock.patch.dict(os.environ, self.env, clear=True):
+                for result, status in (gate.evaluate(self.repo, args)[:2], gate.merge_flow(self.repo, args)):
+                    self.assertEqual((status, result["decision"]), (2, "blocked"))
+                    reason = result["reasons"][-1]
+                    for part in ("the stored evidence link could not be checked: ", cause, *present): self.assertIn(part, reason)
+                    for part in ("damaged", *absent): self.assertNotIn(part, reason)
+                    self.assertNotIn(self.STALL, json.dumps(result))
+                self.assert_nothing_merged()
+        # A credential stays damage, and so does the limit's plain error stay a RuntimeError for the other callers.
+        stored.write_text(json.dumps({**json.loads(stored.read_text()), "link": "https://x/AKIA" + "Q7RT" * 4}))
+        self.assert_visual_blocked(tree, "visual-slow", "damaged")
+
+    def locked(self, path, mode=0):
+        """Take the permissions of path away until the end of the test, or until the returned function is called."""
+        before = os.stat(path).st_mode & 0o7777
+        restore = lambda: os.chmod(path, before) if os.path.exists(path) else None
+        self.addCleanup(restore)
+        os.chmod(path, mode)
+        return restore
+
+    def assert_unreadable(self, path, result, report):
+        self.assertEqual((result.returncode, report["decision"], result.stderr), (2, "blocked", ""))
+        reason = report["reasons"][-1]
+        for part in ("the visual evidence cannot be read", str(path), "Permission denied", "make it readable for you, then run the same gate command again"):
+            self.assertIn(part, reason)
+        for part in ("damaged", "keeps changing", "no visual evidence is recorded"): self.assertNotIn(part, reason)
+        self.assertNotIn("visual_evidence", report)
+        self.assert_nothing_merged()
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_evidence_without_permissions_is_reported_as_unreadable(self):
+        tree, _ = self.screen_flow("visual-locked")
+        stored = Path(self.recorded(tree, "visual-locked")["path"])
+        for name, mode in (("", 0), ("", 0o100), ("", 0o400), ("record.json", 0), ("media-1.png", 0), ("steps.txt", 0), ("..", 0o300)):
+            path = stored / name if name != ".." else stored.parent
+            with self.subTest(name=name, mode=mode):
+                restore = self.locked(path, mode)
+                try:
+                    for run in (self.decide, self.gate_merge): self.assert_unreadable(path, *run(tree, "visual-locked"))
+                finally:
+                    restore()
+        # Other kinds of files stay damage, whatever their permissions are.
+        (stored / "media-1.png").unlink()
+        for make in (os.mkfifo, os.mkdir):
+            with self.subTest(make=make.__name__):
+                make(stored / "media-1.png")
+                restore = self.locked(stored / "media-1.png")
+                self.assert_visual_blocked(tree, "visual-locked", "damaged")
+                restore()
+                (os.rmdir if make is os.mkdir else os.unlink)(stored / "media-1.png")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_evidence_that_becomes_unreadable_before_the_merge_stops_it(self):
+        for nth in (1, 2, 3):  # after the evaluation, and after the first and the last look at the link
+            for name in ("", "record.json"):
+                with self.subTest(nth=nth, name=name):
+                    flow = f"visual-lock-{nth}-{name[:6]}".strip("-")
+                    tree, _ = self.screen_flow(flow)
+                    path = Path(self.recorded(tree, flow)["path"]) / name
+                    self.addCleanup(lambda path=path: path.exists() and path.chmod(0o700))
+                    self.gh_log.unlink(missing_ok=True)
+                    self.on_gh_view(f"chmod 000 '{path}'", nth)
+                    result, report = self.gate_merge(tree, flow)
+                    (self.bin / "gh.real").unlink()
+                    path.chmod(0o700)
+                    self.assertEqual((result.returncode, report["decision"], result.stderr), (2, "blocked", ""), report)
+                    self.assertIn("changed before the merge: ", report["reasons"][0])
+                    if nth < 3 or not name: self.assert_unreadable(path, result, report)
+                    self.assertNotIn("visual_evidence", report)
+                    self.assert_nothing_merged()
+
+    def test_a_failing_diff_blocks_without_any_configured_pattern(self):
+        self.write_gate_config()
+        tree, _ = self.merge_flow("diff-fails")
+        real = shutil.which("git")
+        self.script_in_bin("git", f"""#!/bin/sh
+case " $* " in *" diff --no-renames --name-only -z "*..*) echo 'fatal: cannot read the tree' >&2; exit 128;; esac
+exec {real} "$@"
+""")
+        for run in (self.decide, self.gate_merge):
+            result, report = run(tree, "diff-fails")
+            self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), result.stderr)
+            self.assertIn("cannot check changed paths: ", report["reasons"][0])
+        self.assert_nothing_merged()
+        gate = self.gate_module()
+        (self.bin / "git").unlink()
+        with mock.patch.object(gate.tempfile, "TemporaryDirectory", side_effect=AssertionError("no throwaway repository")):
+            self.assertEqual(gate.high_risk_paths(tree, [], "HEAD~1"), [])
 
     def test_a_cut_off_major_brand_is_no_video(self):
         media_suffix = self.gate_module().media_suffix
@@ -3390,11 +3558,6 @@ exit $code
                 for text in (sent.read_text(), (stored / "record.json").read_text(), (stored.parent / "decisions.tsv").read_text()):
                     self.assertNotIn(marker, text)
                 (self.bin / "gh.real").rename(self.bin / "gh")
-
-    def test_without_patterns_no_diff_is_read(self):
-        gate = self.gate_module()
-        with mock.patch.object(gate, "git_paths", side_effect=AssertionError("read a diff")):
-            self.assertEqual(gate.high_risk_paths(self.repo, [], "HEAD"), [])
 
     def test_decide_returns_exit_two_for_failed_checks_and_zero_for_merge(self):
         worktree = self.create_flow("gate-exit-status")

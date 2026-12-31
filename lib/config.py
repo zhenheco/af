@@ -319,6 +319,10 @@ def validate_config(config):
                 or all(path.startswith(("!", "#")) for path in paths)):
             raise ValueError("visual_evidence.paths must be a nonempty array of nonblank one-line Git ignore patterns without NUL, "
                              "at least one of them not a negation (!) or a comment (#)")
+        for path in paths:
+            if re.fullmatch(r"!?(?:\./.*|/ *)", path):  # Git strips trailing spaces
+                raise ValueError(f"visual_evidence.paths: the pattern {path!r} can never match: Git compares patterns with paths "
+                                 "such as src/ui/a.tsx, which do not start with ./ and are not empty")
     retention = require_object(config.get("record_retention", {}), "record_retention",
                                {"archive_after_days", "archive_dir", "delete_after_days"})
     for field in ("archive_after_days", "delete_after_days"):

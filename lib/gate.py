@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import errno
 import hashlib
 import ipaddress
 import json
@@ -62,8 +63,9 @@ FIELD = re.compile(r"""(?<![\w%-])(?:(?<=\\)(?:u0026|[nrt]))?([\w%-]+)(?:\]?=(?!
                    r"""|(?:\\*["']\]?\s*(?:=>|:=|[:=])\s*|\]?[ \t]*(?:=>|:=|[:=])[ \t]*)(?=\\*["']))""")
 # The closing quote may be missing in cut-off output. A list, an object or a placeholder with spaces is no value.
 FIELD_VALUE = re.compile(r"""(\\*["'])((?:(?!\1)[^\n]){1,500})|([<\[{][^\s"'<>\[\]{},:]{1,500}[>\]}]|[^\s"'\\&;,<\[{][^\s"'\\&;,#]{0,500})""")
-# Names that only count in a link: passes for protected preview deployments, and headers given as a parameter.
-LINK_NAME = re.compile(r"(?:bypass|vercelshare|authorization)\Z|\A(?:set)?cookies?\Z")
+# Names that only count in a link: passes for protected preview deployments, headers given as a parameter,
+# and short names that in the steps are mostly ordinary words.
+LINK_NAME = re.compile(r"(?:bypass|vercelshare|authorization)\Z|\A(?:(?:set)?cookies?|auth|code|key|pass|resourcekey)\Z")
 LINK_USER = re.compile(r":(?:\\?/){2}[^\s/?#&]*@")
 SCHEME = re.compile(r"(?i)bearer|basic|token|api-?key|key|digest|negotiate|ntlm|hawk|oauth|dpop|hmac|signature|aws4-hmac-sha256")
 AUTHORIZATION_HEADER = re.compile(r"""(?i)authorization[\\"']*[ \t]*(?:=>|[:=])[ \t\\"'`]*"""
@@ -78,9 +80,9 @@ def git_paths(repo, *args):
     return [path for path in output.split("\0") if path]
 
 def high_risk_paths(repo, patterns, base, head="HEAD"):
-    if not patterns: return []
+    # Before the check for patterns, so that a diff that fails is reported without any pattern too.
     changed = git_paths(repo, "diff", "--no-renames", "--name-only", "-z", f"{base}..{head}")
-    if not changed: return []
+    if not patterns or not changed: return []
     with tempfile.TemporaryDirectory(prefix="af-high-risk-") as temp:
         git(temp, "init", "--template=", "-q")
         exclude = Path(temp) / ".git" / "info" / "exclude"
@@ -314,15 +316,21 @@ def scan_text(text, where):
         if pattern.search(text):
             raise RuntimeError(f"secret pattern {label} found in {where}")
 
+class ScanLimit(RuntimeError):
+    """A scan that took too long or could not be limited, so it says nothing about the text."""
+
+class NoScanTimer(ScanLimit):
+    """No timer can be set here, so the same scan fails again whatever the text is."""
+
 def within_limit(where, check, *args):
     """check(*args), interrupted after SCAN_SECONDS; a clock read afterwards would not stop a pattern that backtracks forever."""
     armed = True
     def stop(*_):
-        if armed: raise RuntimeError(f"the scan of {where} took longer than {SCAN_SECONDS} seconds, so it counts as refused")
+        if armed: raise ScanLimit(f"the scan of {where} took longer than {SCAN_SECONDS} seconds, so it counts as refused")
     try:
         handler = signal.signal(signal.SIGALRM, stop)
     except (AttributeError, ValueError):  # no SIGALRM on this system, or not the main thread
-        raise RuntimeError(f"cannot limit the time of the scan of {where}, so it was not scanned and counts as refused") from None
+        raise NoScanTimer(f"cannot limit the time of the scan of {where}, so it was not scanned and counts as refused") from None
     started, timer = time.monotonic(), (0, 0)
     try:
         try:
@@ -591,6 +599,22 @@ def record_visual_evidence(root, args):
         shutil.rmtree(draft, ignore_errors=True)
     return {"head": head, "link": args.link, "path": str(final), "files": files}
 
+class Unreadable(Exception):
+    """Evidence that is there but cannot be read. Neither OSError nor RuntimeError, so that it is never taken for damage."""
+
+# The file is gone or is no regular file, which is no question of access.
+NO_ACCESS_PROBLEM = {0, None, errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, errno.ENAMETOOLONG, errno.ENXIO, errno.EOPNOTSUPP}
+
+def raise_unreadable(exc, path, file=False):
+    """Raise Unreadable when the error means that evidence cannot be read; `file`: only a regular file counts as evidence."""
+    if exc.errno in NO_ACCESS_PROBLEM: return
+    path = exc.filename or path
+    if file:
+        with contextlib.suppress(OSError):
+            if not stat.S_ISREG(os.lstat(path).st_mode): return
+    raise Unreadable(f"the visual evidence cannot be read: {path} ({exc.strerror}): "
+                     "make it readable for you, then run the same gate command again") from None
+
 def visual_record_intact(directory, record):
     try:
         check_link(record["link"])
@@ -608,7 +632,12 @@ def visual_record_intact(directory, record):
         if any(file_sha256(directory / item["name"]) != item["sha256"] for item in files if item["kind"] == "media"): return False
         with open_regular(directory / "steps.txt") as stream: steps = stream.read()
         return [hashlib.sha256(steps).hexdigest()] == [item["sha256"] for item in files if item["kind"] == "steps"] and is_steps_text(steps)
-    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+    except ScanLimit:
+        raise
+    except OSError as exc:
+        raise_unreadable(exc, directory, file=True)
+        return False
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return False
 
 FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -616,17 +645,31 @@ VISUAL_RECORD = re.compile(r"visual-evidence-[0-9]{8}T[0-9]{12}Z")
 
 def visual_records(root, flow_id):
     """Record directories, newest first."""
-    return [path for path in sorted(evidence_directory(root, flow_id).glob("visual-evidence-*"), reverse=True)
-            if VISUAL_RECORD.fullmatch(path.name) and path.is_dir()]
+    directory = evidence_directory(root, flow_id)
+    def is_directory(path):
+        try:
+            return stat.S_ISDIR(os.stat(path).st_mode)
+        except OSError as exc:  # Path.is_dir() may hide that a record cannot be read
+            raise_unreadable(exc, path)
+            return False
+    try:
+        paths = sorted(directory.iterdir(), reverse=True)  # glob() would hide it too
+    except OSError as exc:
+        raise_unreadable(exc, directory)
+        return []
+    return [path for path in paths if VISUAL_RECORD.fullmatch(path.name) and is_directory(path)]
 
 def evidence_state(root, flow_id):
-    """Identity, size and times of every record directory and its files, without following links; None when one cannot be read."""
+    """Identity, size and times of every record directory and its files, without following links; None when one vanished.
+
+    Raises Unreadable, so that evidence that cannot be read never equals a verified state."""
     def state(path):
         found = os.lstat(path)
         return str(path), found.st_dev, found.st_ino, found.st_mode, found.st_size, found.st_mtime_ns, found.st_ctime_ns
     try:
         return [state(path) for record in visual_records(root, flow_id) for path in (record, *sorted(record.iterdir()))]
-    except OSError:
+    except OSError as exc:
+        raise_unreadable(exc, evidence_directory(root, flow_id))
         return None
 
 def visual_evidence(root, worktree, flow_id, head):
@@ -635,9 +678,12 @@ def visual_evidence(root, worktree, flow_id, head):
              f"--flow-id {flow_id} --media FILE [FILE ...] --steps FILE --link URL")
     # Hashing large files takes time: a record published or changed meanwhile was not what was checked.
     for _ in range(3):
-        state = evidence_state(root, flow_id)
-        answer = newest_visual_evidence(visual_records(root, flow_id), head, again)
-        if state is not None and evidence_state(root, flow_id) == state: return *answer, state
+        try:
+            state = evidence_state(root, flow_id)
+            answer = newest_visual_evidence(visual_records(root, flow_id), head, again)
+            if state is not None and evidence_state(root, flow_id) == state: return *answer, state
+        except Unreadable as exc:
+            return None, str(exc), None
     return None, f"the visual evidence keeps changing while it is checked: wait for af gate evidence to finish, or {again}", None
 
 def newest_visual_evidence(records, head, again):
@@ -646,12 +692,20 @@ def newest_visual_evidence(records, head, again):
     for directory in records:
         try:
             with open_regular(directory / "record.json") as stream: record = json.loads(stream.read().decode())
-        except (OSError, RecursionError, ValueError):
+        except (OSError, RecursionError, ValueError) as exc:
+            if isinstance(exc, OSError): raise_unreadable(exc, directory / "record.json", file=True)
             record = None
-        # An unreadable record may be the newest one of this head, so an older one does not replace it.
+        # A damaged record may be the newest one of this head, so an older one does not replace it.
         if not isinstance(record, dict) or not isinstance(record.get("head"), str) or not FULL_SHA.fullmatch(record["head"]): return None, damaged
         if record["head"] == head:
-            if not visual_record_intact(directory, record): return None, damaged
+            try:
+                if not visual_record_intact(directory, record): return None, damaged
+            except NoScanTimer as exc:
+                return None, (f"the stored evidence link could not be checked: {exc}; "
+                              "run af gate from its command line on a system with SIGALRM, such as macOS or Linux")
+            except ScanLimit as exc:
+                return None, (f"the stored evidence link could not be checked: {exc}; run the same gate command again; "
+                              f"if it happens again, record the evidence again with another link: {again}")
             return {"head": head, "link": record["link"], "path": str(directory)}, None
         other = other or record["head"]
     if other:
@@ -795,7 +849,10 @@ def evaluate(root, args, tip=None):
         except RuntimeError as exc:
             return f"cannot read the Git remotes again: {exc}"
         if problem := test_problem(root, args, config, head) or review_problem(root, args, head): return problem
-        if not screens or evidence_state(root, args.flow_id) == verified: return None
+        try:
+            if not screens or evidence_state(root, args.flow_id) == verified: return None
+        except Unreadable as exc:
+            return str(exc)
         return "the visual evidence changed after it was verified: run af gate merge again"
     return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner,
              **evidence, **({"reviewed_head": head} if args.reviewed_head and decision != "blocked" else {}), **shas},
@@ -939,12 +996,15 @@ def has_link(text, link):
     text = HTML_ANCHOR.sub(shown_anchor, HTML_COMMENT.sub("<>", text))  # GitHub hides comments
     # ASCII only: Chinese text or punctuation may follow a URL directly. A link that is not ASCII could go on with it.
     word = "A-Za-z0-9" if link.isascii() else r"\w"
-    # Punctuation after the link ends a sentence, unless more of a URL follows it.
-    # After ASCII punctuation, as in 1?版本=2 or 1.中文, any other character may continue the URL; only closing CJK punctuation may follow.
-    # Other text may follow the link only as long as no part of a URL comes after it, as in 1中文版.png.
-    ends = (rf"(?![.,:;!?')\]]*[{word}/#@$&(\[+=%\\_~*-])"
-            rf"""(?![.,:;!?')\]]+[{CLOSING}]*[^\s.,:;!?')\]{CLOSING}"<>|`{{}}^])"""
-            r"(?![.,:;!?')\]]*[^\x00-\x7f][^\s<]*[A-Za-z0-9./?=&#%+@$:~\\_-])")
+    # Punctuation after the link ends a sentence, unless more of a URL follows it. GitHub keeps the wrapping characters
+    # " > | ` { } ^ in a longer URL, as in 1|v2, so they are skipped like punctuation; * _ ~ may close markup only after one of them.
+    # After ASCII punctuation or such markup, as in 1?版本=2 or 1.中文, any other character may continue the URL; only closing CJK punctuation may follow.
+    # Other text may follow the link, also after a wrapping character, only as long as no part of a URL comes after it, as in 1中文版.png.
+    mark, wrap = r".,:;!?')\]", '">|`{}^'
+    ends = (rf"(?![{mark}]*[*_~])"
+            rf"(?![{mark}{wrap}*_~]*[{word}/#@$&(\[+=%\\-])"
+            rf"(?![{wrap}]*[{mark}*_~][{mark}{wrap}*_~]*(?:[{CLOSING}][{wrap}{CLOSING}]*[^\s<{mark}{wrap}{CLOSING}]|[^\s<{mark}{wrap}*_~{CLOSING}]))"
+            rf"(?![{mark}{wrap}*_~]*[^\x00-\x7f][^\s<]*[A-Za-z0-9./?=&#%+@$:~\\_-])")
     def closed(run):
         # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
         # _ before a letter of any language closes nothing.
