@@ -9,7 +9,7 @@
 
 ### 做法
 
-- af 專案測試約定：離線 unittest 套件以 `bash tests/run.sh` 執行（包裝 tests/run.py，用暫時 HOME 跑 python -m unittest discover）；測試用拋棄式 git repo（core.hooksPath 設為空目錄），PATH 放假的 gitleaks 與 test-runner（記錄到 $TEST_LOG），絕不呼叫真的 pi、codex、claude、gh。每個 review 找出的 bug 都要補回歸測試（集中在 test_review_regressions.py）；每個新增 commit 的測試必須斷言該 commit 仍可達（reachable）。Reviewer 必須與 writer 不同公司（selection 強制），僅當所有候選都與 writer 同公司才允許同公司審查。（why：從 Hindsight 知識頁 Conventions and patterns 萃取（2026-11-13）；記錄於 2026-11-13）
+- af 專案測試約定：離線 unittest 套件以 `bash tests/run.sh` 執行（包裝 tests/run.py，預設同時跑 3 份、每份各用自己的暫時 HOME 跑 unittest discover，AF_TEST_JOBS 可改份數）；測試用拋棄式 git repo（core.hooksPath 設為空目錄），PATH 放假的 gitleaks 與 test-runner（記錄到 $TEST_LOG），絕不呼叫真的 pi、codex、claude、gh。每個 review 找出的 bug 都要補回歸測試（集中在 test_review_regressions.py）；每個新增 commit 的測試必須斷言該 commit 仍可達（reachable）。Reviewer 必須與 writer 不同公司（selection 強制），僅當所有候選都與 writer 同公司才允許同公司審查。（why：從 Hindsight 知識頁 Conventions and patterns 萃取（2026-11-13）；記錄於 2026-11-13）
 
 ### 事實
 

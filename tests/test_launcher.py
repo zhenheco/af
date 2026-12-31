@@ -7,6 +7,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+TINY_TESTS = [f"test_{number}" for number in range(7)]
 
 
 class LauncherTests(unittest.TestCase):
@@ -36,6 +37,121 @@ class LauncherTests(unittest.TestCase):
                     result = subprocess.run([str(copy / "scripts/ci.sh")], cwd=temp_dir, text=True,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     self.assertEqual((result.returncode == 0, ran.exists()), (passes, True), result.stderr)
+
+
+class PartsTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.copy = Path(temp_dir.name) / "a checkout"
+        for name in ("scripts/ci.sh", "tests/run.sh", "tests/run.py"):
+            (self.copy / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / name, self.copy / name)
+        self.log = self.copy / "ran.log"
+
+    def write_tests(self, bodies=None):
+        """Two files, seven tests; bodies maps a test name to the statement it ends with."""
+        for file, names in (("a", TINY_TESTS[:3]), ("b", TINY_TESTS[3:])):
+            lines = ["import os, signal, time, unittest", "class Tiny(unittest.TestCase):"]
+            for name in names:
+                lines += [f"    def {name}(self):",
+                          f"        with open({str(self.log)!r}, 'a') as log:",
+                          f"            log.write('{name}|' + os.environ['HOME'] + '\\n')",
+                          f"        {(bodies or {}).get(name, 'pass')}"]
+            (self.copy / f"tests/test_{file}.py").write_text("\n".join(lines) + "\n")
+
+    def run_suite(self, jobs=None, script="tests/run.sh"):
+        self.log.unlink(missing_ok=True)
+        env = {key: value for key, value in os.environ.items() if key != "AF_TEST_JOBS"}
+        if jobs is not None:
+            env["AF_TEST_JOBS"] = jobs
+        result = subprocess.run(["bash", str(self.copy / script)], cwd=self.copy.parent, env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        ran = [line.split("|") for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        return result, sorted(name for name, _ in ran), {home for _, home in ran}
+
+    def test_every_test_runs_once_and_each_part_has_its_own_home(self):
+        self.write_tests()
+        for jobs, parts, homes_used in ((None, 3, 3), ("1", 1, 1), ("2", 2, 2), ("9", 9, 7)):
+            with self.subTest(jobs=jobs):
+                result, ran, homes = self.run_suite(jobs)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(ran, TINY_TESTS)
+                self.assertEqual(len(homes), homes_used)
+                self.assertNotIn(os.environ.get("HOME"), homes)
+                self.assertEqual(result.stdout.splitlines()[-1], f"7 of 7 tests ran in {parts} parts: all passed")
+
+    def test_a_failure_in_any_part_fails_both_scripts_and_the_other_tests_still_run(self):
+        for position in range(3):
+            self.write_tests({TINY_TESTS[position]: "self.fail('tiny failure text')"})
+            for script in ("tests/run.sh", "scripts/ci.sh"):
+                with self.subTest(position=position, script=script):
+                    result, ran, _ = self.run_suite(script=script)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(ran, TINY_TESTS)
+                    self.assertIn("tiny failure text", result.stdout)
+                    self.assertEqual(result.stdout.splitlines()[-1],
+                                     f"7 of 7 tests ran in 3 parts: FAILED part {position + 1} (exit 1)")
+
+    def test_a_file_that_cannot_be_imported_fails_and_the_other_tests_still_run(self):
+        self.write_tests()
+        (self.copy / "tests/test_broken.py").write_text("import no_such_module_here\n")
+        result, ran, _ = self.run_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(ran, TINY_TESTS)
+        self.assertIn("no_such_module_here", result.stdout)
+
+    def test_a_part_that_ends_early_fails_and_the_other_parts_still_run(self):
+        # Part 2 holds tests 1 and 4, so test 4 is the only one lost.
+        for body, reason in (("os._exit(0)", "exit 0, no report"),
+                             ("os.kill(os.getpid(), signal.SIGKILL)", "signal 9, no report")):
+            with self.subTest(body=body):
+                self.write_tests({"test_1": body})
+                result, ran, _ = self.run_suite()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(ran, [name for name in TINY_TESTS if name != "test_4"])
+                self.assertEqual(result.stdout.splitlines()[-1],
+                                 f"5 of 7 tests ran in 3 parts: FAILED part 2 ({reason})")
+
+    def test_tests_that_did_not_run_fail_the_suite(self):
+        self.write_tests()
+        with (self.copy / "tests/test_b.py").open("a") as file:
+            file.write("    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest('all')\n")
+        result, ran, _ = self.run_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(ran, TINY_TESTS[:3])
+        self.assertIn("3 of 7 tests ran", result.stdout.splitlines()[-1])
+
+    def test_parts_that_discover_different_tests_fail_the_suite(self):
+        self.write_tests()
+        with (self.copy / "tests/test_b.py").open("a") as file:
+            file.write(f"try:\n    os.mkdir({str(self.copy / 'first')!r})\n"
+                       "    Tiny.test_extra = lambda self: None\nexcept FileExistsError:\n    pass\n")
+        result, _, _ = self.run_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("parts discovered different numbers of tests", result.stdout.splitlines()[-1])
+
+    def test_no_tests_is_a_failure(self):
+        result, _, _ = self.run_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1], "0 of 0 tests ran in 3 parts: FAILED no tests discovered")
+
+    def test_invalid_job_count_runs_nothing(self):
+        self.write_tests()
+        for jobs in ("0", "-1", "two", "1.5", ""):
+            with self.subTest(jobs=jobs):
+                result, ran, _ = self.run_suite(jobs)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(ran, [])
+                self.assertIn("AF_TEST_JOBS must be a positive integer", result.stdout)
+
+    def test_output_of_parts_does_not_interleave(self):
+        self.write_tests({name: f"print('{name} says', flush=True); time.sleep(0.1)" for name in TINY_TESTS})
+        result, _, _ = self.run_suite()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        said = [int(line.split("test_")[-1][0]) % 3 for line in result.stdout.splitlines() if line.endswith(" says")]
+        self.assertEqual(len(said), 7)
+        self.assertEqual(sum(a != b for a, b in zip(said, said[1:])), 2, result.stdout)
 
 
 if __name__ == "__main__":
