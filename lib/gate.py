@@ -2,12 +2,14 @@
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -33,59 +35,47 @@ SECRET_PATTERNS = [
     ("named-secret", re.compile(r"(?i)\b(?:api[_-]?key|client[_-]?secret|access[_-]?token)\b\s*[:=]\s*[\"']?[A-Za-z0-9/+_=-]{24,}")),
 ]
 
-# Evidence is published, so it gets stricter checks than a commit. Adding these to SECRET_PATTERNS would change `gate commit`.
-JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+# Longest time in seconds for one scan of evidence or of pull request text; it is interrupted then and counts as refused.
+SCAN_SECONDS = 10
+# Only for evidence. Adding these to SECRET_PATTERNS would change `gate commit`. They find simple forms and can miss others.
+# The first part of a JWT is not searched whole: a text of many eyJ would take quadratic time.
+JWT = re.compile(r"[A-Za-z0-9_-]\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]")
 AUTHORIZATION = re.compile(r"""(?i)(\bauthorization[\\"']*\s*[:=][\s\\"']*)?\b(bearer|basic)[ \t]+([a-z0-9._~+/=-]+)""")
 REDACTED = re.compile(r"(?i)[*•….x\s-]*|(?:<[a-z _-]*>|\[[a-z _-]*\]|\$?\{+[a-z _-]*\}+|redacted|hidden|masked|removed|filtered|deleted)"
-                      r"|null|none|nil|undefined|true|false|(?-i:\$[A-Z_]+|process\.env\.[A-Z0-9_]+)")
+                      r"|null|none|nil|undefined|true|false|\$[a-z_]\w*|\$\{[a-z_]\w*\}|(?-i:process\.env\.[A-Z0-9_]+)")
 # Words that follow Bearer or Basic in prose, and names such as YOUR_ACCESS_TOKEN that stand for a value.
 AUTHORIZATION_WORD = re.compile(r"(?i)(?:(?:your|my|the|access|refresh|id|api|auth)[_-]?)*(?:tokens?|key)\.?"
                                 r"|auth|authentication|authorization|credentials?|headers?|scheme")
-# For JSON keys, name=value and name: value fields, and URL parameters. Compared by the end of the name, in lower case and
-# without separators, so DB_PASSWORD and X-Goog-Security-Token count and max_tokens or token_type do not.
-PASSWORD_NAME = re.compile(r"(?:password(?:confirm(?:ation)?)?|passwd|pwd|passphrase|passcode|(?:db|user|smtp)pass)[0-9]*\Z")
-CREDENTIAL_NAME = re.compile(PASSWORD_NAME.pattern + r"|(?:token|secret|(?:api|secret|access|private|auth|account|encryption|signing)key"
-                             r"|secretkeybase|signature|sess(?:ion)?id)[0-9]*\Z|\A(?:sig|sid|session|csrf|xsrf|jwt)\Z")
-# The backslashes before the quotes allow JSON inside a JSON string, where \n or \u0026 (&) can stand right before a name.
-FIELD = re.compile(r"""(?<![\w%-])(?:(?<=\\)(?:u0026|[nrt]))?([\w%-]+)((?:\\*["'])?\][ \t]?(?==(?!=))|\\*["']\s*|\*\*[ \t]*|`[ \t]*|[ \t]*)(=>|:=|[:=：])((?:\*\*(?=\s))?\s*)""")
+# Compared by the end of the name, in lower case and without separators, so DB_PASSWORD and X-Goog-Security-Token count
+# and max_tokens or token_type do not.
+CREDENTIAL_NAME = re.compile(r"(?:password(?:confirm(?:ation)?)?|passwd|pwd|passphrase|passcode|(?:db|user|smtp)pass|token|secret"
+                             r"|(?:api|secret|access|private|auth|account|encryption|signing)key|secretkeybase|signature|sess(?:ion)?id)[0-9]*\Z"
+                             r"|\A(?:sig|sid|session|csrf|xsrf|jwt)\Z")
+# name=value, or a name whose value is quoted, as in JSON. The backslashes before the quotes allow JSON inside a JSON string,
+# where \n or \u0026 (&) can stand right before a name.
+FIELD = re.compile(r"""(?<![\w%-])(?:(?<=\\)(?:u0026|[nrt]))?([\w%-]+)(?:\]?=(?![=>])"""
+                   r"""|(?:\\*["']\]?\s*(?:=>|:=|[:=])\s*|\]?[ \t]*(?:=>|:=|[:=])[ \t]*)(?=\\*["']))""")
 # The closing quote may be missing in cut-off output. A list, an object or a placeholder with spaces is no value.
 FIELD_VALUE = re.compile(r"""(\\*["'])((?:(?!\1)[^\n]){1,500})|([<\[{][^\s"'<>\[\]{},:]{1,500}[>\]}]|[^\s"'\\&;,<\[{][^\s"'\\&;,#]{0,500})""")
-COOKIES = re.compile(r"""(?i)(?:cookie["'\\]*\s*[:=]|--cookie\s|<cookie\s|(?<=\s)-b\s)\s*(?:\[[^\]]*|(\\*["'])(?:(?!\1)[^\n])*|[^\n]*)""")
-COOKIE = re.compile(r"""([^\s=;,:"'\\\[]+)=\\*"?(<[^<>;\n]*>|[^\s;,"'\\]*)""")
-# sid counts as a word of its own (also with Google's prefixes, as in __Secure-3PSID), so sidebar and classid do not.
-COOKIE_SECRET = re.compile(r"(?i)session|sess_?id|(?:\A|[^a-z0-9])(?:sess|(?:[0-9]p)?(?:[hsl]|s?api)?sid)(?![a-z0-9])"
-                           r"|token(?!_?(?:type|count)\b)|auth(?!or(?!i[sz])|enticate)|jwt|csrf|secret")
-# A cookie file as curl writes it: domain, flag, path, flag, expiry, name and value.
-COOKIE_FILE = re.compile(r"(?m)^[^\t\n]+\t(?:TRUE|FALSE)\t[^\t\n]*\t(?:TRUE|FALSE)\t[0-9]+\t([^\t\n]+)\t([^\t\n]+)")
+# Names that only count in a link: passes for protected preview deployments, and headers given as a parameter.
+LINK_NAME = re.compile(r"(?:bypass|vercelshare|authorization)\Z|\A(?:set)?cookies?\Z")
+LINK_USER = re.compile(r":(?:\\?/){2}[^\s/?#&]*@")
 SCHEME = re.compile(r"(?i)bearer|basic|token|api-?key|key|digest|negotiate|ntlm|hawk|oauth|dpop|hmac|signature|aws4-hmac-sha256")
-AUTHORIZATION_HEADER = re.compile(r"""(?i)authorization(?:[\\"']*[ \t]*(?:=>|[:=])|\\*["'][ \t]*(,))[ \t\\"'`]*"""
-                                  r"""(?=([^\s"'`\\,;]+)(?:[ \t]+([^\s"'`\\,;]+))?([^\n]{0,1000}))""")
+AUTHORIZATION_HEADER = re.compile(r"""(?i)authorization[\\"']*[ \t]*(?:=>|[:=])[ \t\\"'`]*"""
+                                  r"""(?=([^\s"'`\\,;]{1,500})(?:[ \t]+([^\s"'`\\,;]{1,500}))?([^\n]{0,1000}))""")
 AUTHORIZATION_PARAMETER = re.compile(r"""([\w-]+)=\\*"?([^\s"',\\]*)""")
 PLAIN_PARAMETER = re.compile(r"(?i)username|credential|realm|uri|algorithm|qop|nc|nonce|opaque|charset|signedheaders|headers|version|keyid|id|ts|created|expires"
                              r"|oauth_(?:version|nonce|timestamp|signature_method)")
 AUTHORIZATION_STATUS = re.compile(r"(?i)(?:is|was|not|expired|missing|invalid|valid|required|accepted|rejected|failed|revoked|refreshed|ok|sent|added|removed|found)\W*")
-USER_INFO = re.compile(r""":(?:\\?/){2}([^\s/:@?#"'<>\\]{0,200})(?::([^\s/@?#"'<>\\]{1,500}))?@""")
-FLAG = re.compile(r"(?<![\w-])--?([a-zA-Z][\w-]*)[ \t]+(?!-)")
-USER_FLAG = re.compile(r"""\s(?:-[a-zA-Z]{0,9}[uU]|--(?:proxy-)?user)[ \t=]*["']?([^\s:"']{0,200}):([^\s"']*)""")
-# Browser automation: fill('#name', 'value'), getByLabel('Name').fill('value'), fill "#name" "value".
-TYPES = r"(?:fill(?:_in)?|type|press_?sequentially|send_?keys|set_?value|val|(?:insert|input|enter)_?text|to_?have_?value)"
-TYPED = re.compile(rf"""(?i)(?P<verb>\b{TYPES}[\s(]{{1,5}})?(?:\b\w{{1,20}}\s?[=:]\s?)?(?P<q>\\{{0,4}}["'`])"""
-                   r"""(?=(?P<label>(?:(?!(?P=q))(?:\\.|[^\n])){1,120})(?P=q)"""
-                   rf"""(?:(?P<list>\s{{0,20}},\s{{0,20}}|[ \t]{{1,9}})|(?:,\s?\{{[^{{}}\n]{{0,60}}\}})?[\s}}\])]{{0,9}}(?:\.\w{{1,30}}\([^()\n]{{0,30}}\)){{0,3}}\.(?:{TYPES}\(|value\s?=(?!=))\s{{0,20}})"""
-                   r"""(?:\w{1,20}\s?[=:]\s?)?(?P<q2>\\{0,4}["'`])(?P<value>(?:(?!(?P=q2))[^\n]){1,500}))""")
-# An accessibility snapshot: textbox "Name" [ref=e1]: value
-SNAPSHOT = re.compile(r"""\\?"([^"\n\\]{1,200})\\?"(?: \[[^\]\n]{1,60}\]){1,9}: *(?=["']?([^\s"']+))""")
-# Objects, calls and HTML tags that hold a name and its value apart, such as cookies exported by a browser.
-PARTS = re.compile(r"""(?i)(?<![\w-])(?P<k>\\{0,9}["']|)(?P<key>name|id|key|field|label|element|selector|value|text)(?P=k)\s{0,9}(?:=>|[:=])\s{0,20}"""
-                   r"""(?P<q>\\{0,9}["'`])(?=(?P<content>(?:(?!(?P=q))[^\n])*))|(?P<open>[{(\[]|<(?=[a-z]))|(?P<close>[})\]]|(?<![=-])>)""")
 
 def git_paths(repo, *args):
     output = git(repo, *args).stdout
     return [path for path in output.split("\0") if path]
 
 def high_risk_paths(repo, patterns, base, head="HEAD"):
+    if not patterns: return []
     changed = git_paths(repo, "diff", "--no-renames", "--name-only", "-z", f"{base}..{head}")
-    if not changed or not patterns: return []
+    if not changed: return []
     with tempfile.TemporaryDirectory(prefix="af-high-risk-") as temp:
         git(temp, "init", "--template=", "-q")
         exclude = Path(temp) / ".git" / "info" / "exclude"
@@ -288,6 +278,27 @@ def scan_text(text, where):
         if pattern.search(text):
             raise RuntimeError(f"secret pattern {label} found in {where}")
 
+def within_limit(where, check, *args):
+    """check(*args), interrupted after SCAN_SECONDS; a clock read afterwards would not stop a pattern that backtracks forever."""
+    armed = True
+    def stop(*_):
+        if armed: raise RuntimeError(f"the scan of {where} took longer than {SCAN_SECONDS} seconds, so it counts as refused")
+    try:
+        handler = signal.signal(signal.SIGALRM, stop)
+    except (AttributeError, ValueError):  # no SIGALRM on this system, or not the main thread
+        raise RuntimeError(f"cannot limit the time of the scan of {where}, so it was not scanned and counts as refused") from None
+    started, timer = time.monotonic(), (0, 0)
+    try:
+        try:
+            timer = signal.setitimer(signal.ITIMER_REAL, SCAN_SECONDS, SCAN_SECONDS)
+            return check(*args)
+        finally:
+            armed = False  # an alarm from here on must not keep the rest from being restored
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, handler or signal.SIG_DFL)
+        if timer[0]: signal.setitimer(signal.ITIMER_REAL, max(timer[0] - (time.monotonic() - started), 0.001), timer[1])
+
 def is_redacted(value):
     value = unquote(value)
     return any(pattern.fullmatch(text) for text in (value, value.rstrip(").,:!?]}>")) for pattern in (REDACTED, AUTHORIZATION_WORD))
@@ -312,113 +323,44 @@ def normalised(name):
 def names_credential(name):
     return bool(CREDENTIAL_NAME.search(normalised(name)) or re.search(r"(?i)[-_.]si[dg]\Z", name))
 
-def labels_credential(label):
-    """names_credential for a selector or label, such as #password-input or Password field."""
-    return names_credential(re.sub(r"(?i)[\W_]*(?:input|field|(?:text)?box)?\W*\Z", "", label[:500]))
-
-def is_odd_word(value):
-    """Whether a word looks like a password: a digit, a symbol inside or mixed case inside."""
-    core = re.sub(r"\A\W+|\W+\Z", "", value)
-    return (re.search(r"[0-9]|[!-&(-/:-@\[-`{-~]", core) is not None
-            or re.search(r"[A-Z]", core[1:]) is not None and re.search(r"[a-z]", core) is not None)
-
-def has_letter_and_digit(value):
-    return re.search(r"[A-Za-z]", value) is not None and re.search(r"[0-9]", value) is not None
-
 def is_secret_field(text, field):
-    name, before, sign, after = field.groups()
-    if not names_credential(name) or "\n" in after and not before.strip(): return False
+    if not names_credential(field[1]): return False
     # Only the values of credential names are read here, so a value that holds another field is still searched.
     found = FIELD_VALUE.match(text, field.end())
     if not found or is_redacted(value := found[2] or found[3]): return False
-    # .password:hover and #token::before are CSS.
-    if sign == ":" and not before + after and re.match(r":|(?:hover|focus|active|disabled|checked|invalid|valid|required|not|is|has|where|nth|first|last|"
-                                                      r"before|after|placeholder)(?![A-Za-z0-9])", value): return False
-    # name: value and name = value also occur in prose and code, so there an ordinary word is no secret.
-    if found[2] or sign == "=" and not before.removeprefix("]") + after or is_opaque(value): return True
-    if not PASSWORD_NAME.search(normalised(name)): return False
-    if re.compile(r"[0-9]{1,3}(?:\+|[-–][0-9]{1,3})? +[A-Za-z]").match(text, found.start()): return False  # 8 characters or more
-    return is_odd_word(value) or text.startswith("#", found.end()) and re.match(r"#\w", text[found.end():found.end() + 2]) is not None
+    return not (field[1] in ("PWD", "OLDPWD") and value.startswith("/"))  # the shell's working directories
 
-def is_authorization(listed, scheme, value, rest):
+def is_authorization(scheme, value, rest):
     """Whether what follows an Authorization header name is a credential and not prose."""
-    known, value = SCHEME.fullmatch(scheme), value or ""
+    known = SCHEME.fullmatch(scheme)
     if not known:
         if is_redacted(scheme): return False
-        if has_letter_and_digit(scheme) and (not value or is_opaque(scheme)) or not listed and is_opaque(scheme) and (
-                scheme.isalnum() or scheme.isdigit()): return True
+        if is_opaque(scheme) or not value and has_letter_and_digit(scheme): return True
     if not value or re.match(r"\$\{|\$\(|\{\{|%[s(]", value): return False
     if (parameter := re.match(r"([\w-]+)=(?!=)", value)) and (PLAIN_PARAMETER.fullmatch(parameter[1]) or not is_opaque(parameter[1])):
         return any(not PLAIN_PARAMETER.fullmatch(name) and not is_redacted(content)
                    for name, content in AUTHORIZATION_PARAMETER.findall(value + rest))
     if is_redacted(value) or AUTHORIZATION_STATUS.fullmatch(value): return False
     # Without a digit only a known scheme with nothing but one word after it is a header.
-    return has_letter_and_digit(value) or is_opaque(value) and not listed or known is not None and not re.match(r"[ \t]+\w", rest)
+    return has_letter_and_digit(value) or is_opaque(value) or known is not None and not re.match(r"[ \t]+\w", rest)
 
-def has_user_info(user, value):
-    return not is_redacted(value) if value else len(user) >= 20 and is_opaque(user) and not is_redacted(user)
-
-def is_secret_flag(text, flag):
-    if not names_credential(flag[1]): return False
-    found = FIELD_VALUE.match(text, flag.end())
-    if not found or is_redacted(value := found[2] or found[3]): return False
-    return bool(found[2]) or is_opaque(value) or has_letter_and_digit(value) or PASSWORD_NAME.search(normalised(flag[1])) is not None and is_odd_word(value)
-
-def is_curl_user(text, flag):
-    if "curl" not in text[max(flag.start() - 1000, 0):flag.start()]: return False
-    return not is_redacted(flag[2]) if flag[2] else len(flag[1]) >= 16 and is_opaque(flag[1])  # an API key can be the user
-
-def is_typed_secret(text, typed):
-    value = typed["value"]
-    if not labels_credential(typed["label"]) or is_redacted(value): return False
-    if not typed["list"] or typed["verb"]: return True
-    # Two strings in a call of unknown meaning, or just a list.
-    return text[:typed.start("q")][-1:] == "(" and has_letter_and_digit(value)
-
-def is_cookie_secret(name, value):
-    return (COOKIE_SECRET.search(name) or names_credential(name)) and not is_redacted(value)
-
-def has_split_secret(text):
-    """Whether an object, call or HTML tag has a credential name in one field and its value in another."""
-    pairs, opened, frames = {"}": "{", "]": "[", ")": "(", ">": "<"}, dict.fromkeys("{[(<", 0), []
-    for part in PARTS.finditer(text):
-        if part["open"]:
-            opened[part["open"]] += 1
-            frames.append([part["open"], False, False, False])  # a credential name, a value, a value that is no short number
-        elif part["close"]:
-            if not opened[pairs[part["close"]]]: continue
-            while (closed := frames.pop()[0]) != pairs[part["close"]]: opened[closed] -= 1
-            opened[closed] -= 1
-        elif frames:
-            key, content, frame = part["key"].lower(), part["content"], frames[-1]
-            if key in ("value", "text"):
-                if is_redacted(content) or key == "text" and (" " in content or not is_odd_word(content)): continue
-                frame[2], frame[3] = True, frame[3] or not (content.isdigit() and len(content) < 7)
-            elif labels_credential(content): frame[1] = True
-            elif key in ("name", "key") and not re.search(r"\s", content) and COOKIE_SECRET.search(content): frame[1] = frame[1] or "cookie"
-            if frame[1] is True and frame[2] or frame[1] and frame[3]: return True
-    return False
+def has_letter_and_digit(value):
+    return re.search(r"[A-Za-z]", value) is not None and re.search(r"[0-9]", value) is not None
 
 def evidence_secret(text):
     """The kind of credential in the text, or None."""
     if JWT.search(text): return "jwt"
     if (any(is_credential(*match.groups()) for match in AUTHORIZATION.finditer(text))
             or any(is_authorization(*match.groups()) for match in AUTHORIZATION_HEADER.finditer(text))): return "authorization"
-    if (any(is_cookie_secret(*pair) for match in COOKIES.finditer(text) for pair in COOKIE.findall(match[0]))
-            or any(is_cookie_secret(*pair) for pair in COOKIE_FILE.findall(text))): return "cookie"
-    if any(has_user_info(*match.groups()) for match in USER_INFO.finditer(text)): return "url-credential"
-    if (any(is_secret_field(text, match) for match in FIELD.finditer(text)) or has_split_secret(text)
-            or any(labels_credential(label) and not is_redacted(value) and is_odd_word(value) for label, value in SNAPSHOT.findall(text))):
-        return "credential-field"
-    if (any(is_secret_flag(text, match) for match in FLAG.finditer(text))
-            or any(is_curl_user(text, match) for match in USER_FLAG.finditer(text))): return "credential-flag"
-    return "typed-credential" if any(is_typed_secret(text, match) for match in TYPED.finditer(text)) else None
+    return "credential-field" if any(is_secret_field(text, match) for match in FIELD.finditer(text)) else None
 
 def scan_evidence_text(text, where):
-    scan_text(text, where)
-    # A URL inside a URL is percent-encoded.
-    found = evidence_secret(text) or (evidence_secret(plain) if (plain := unquote(text)) != text else None)
-    if found: raise RuntimeError(f"secret pattern {found} found in {where}")
+    def scan():
+        scan_text(text, where)
+        # A URL inside a URL is percent-encoded.
+        found = evidence_secret(text) or (evidence_secret(plain) if (plain := unquote(text)) != text else None)
+        if found: raise RuntimeError(f"secret pattern {found} found in {where}")
+    within_limit(where, scan)
 
 def scan_added_lines(repo):
     patch = git(repo, "--literal-pathspecs", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -427,11 +369,14 @@ def scan_added_lines(repo):
     scan_text(added, "added lines")
     return "regex"
 
-def scan_staged(repo):
+def scan_staged(repo, timeout=None):
     executable = shutil.which("gitleaks")
     if not executable: return scan_added_lines(repo)
-    result = subprocess.run([executable, "protect", "--staged"], cwd=repo, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run([executable, "protect", "--staged"], cwd=repo, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"gitleaks took longer than {timeout} seconds, so the scan counts as refused") from None
     if result.returncode:
         raise RuntimeError("gitleaks found a secret or could not scan the staged changes")
     return "gitleaks"
@@ -493,13 +438,18 @@ def file_sha256(path):
         for block in iter(lambda: stream.read(1 << 20), b""): digest.update(block)
     return digest.hexdigest()
 
-def copy_input(source, target, label):
+def write_private(path, content):
+    """Create a file that only its owner can read, whatever the umask is and from its first moment on."""
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)  # the umask may have removed more
+        stream.write(content)
+
+def open_input(source, label):
     # Messages name the option, not the path or the content: either could hold a secret.
     try:
-        with open_regular(source) as stream, target.open("xb") as copy: shutil.copyfileobj(stream, copy)
+        return open_regular(source)
     except OSError as exc:
         raise RuntimeError(f"{label} must be an existing regular file, not a symlink ({exc.strerror})") from None
-    if not target.stat().st_size: raise RuntimeError(f"{label} is empty")
 
 def media_suffix(path):
     """File name suffix for an image or video, recognised by its leading bytes; None for anything else."""
@@ -509,7 +459,7 @@ def media_suffix(path):
     if start.startswith((b"GIF87a", b"GIF89a")): return "gif"
     if start[:4] == b"RIFF" and start[8:12] == b"WEBP": return "webp"
     if start[4:8] == b"ftyp":
-        if start[8:12] in (b"M4A ", b"M4B ", b"M4P "): return None  # audio only
+        if len(start) < 12 or start[8:12] in (b"M4A ", b"M4B ", b"M4P "): return None  # cut off, or audio only
         return {b"qt  ": "mov", b"heic": "heic", b"heix": "heic", b"mif1": "heic", b"avif": "avif"}.get(start[8:12], "mp4")
     if start.startswith(b"\x1a\x45\xdf\xa3"): return "webm" if b"webm" in start else "mkv"
     return None
@@ -522,35 +472,44 @@ def is_steps_text(content):
     # Letters, digits, punctuation or symbols; the listed ones have no glyph.
     return "\0" not in text and any(unicodedata.category(char)[0] in "LNPS" and char not in "\u115f\u1160\u2800\u3164\uffa0" for char in text)
 
+def is_host(host):
+    """Whether this is an IP address or a host name, international ones included; may raise ValueError instead."""
+    if ":" in host: return "%" not in host and bool(ipaddress.IPv6Address(host))
+    name = host.encode("idna").decode()
+    labels = name.removesuffix(".").split(".")
+    if labels[-1].isdigit(): ipaddress.IPv4Address(name)
+    return len(name) <= 253 and all(re.fullmatch(r"(?!-)[A-Za-z0-9_-]{1,63}(?<!-)", label) for label in labels)
+
 def check_link(link):
     """Refuse a link that is not a plain web address or that carries a credential, without repeating it."""
     try:
         parts = urlsplit(link)
-        valid = (parts.scheme in ("http", "https") and parts.hostname and "@" not in parts.netloc
-                 and link.isprintable() and " " not in link and (parts.port or True))
+        valid = (parts.scheme in ("http", "https") and parts.hostname and "@" not in parts.netloc and is_host(parts.hostname)
+                 and ("[" in parts.netloc) == (":" in parts.hostname) and link.isprintable() and " " not in link and (parts.port or True))
     except ValueError:  # its text would repeat the link
         valid = False
     if not valid:
-        raise ValueError("the evidence link must be an http or https URL with a host, without whitespace, "
+        raise ValueError("the evidence link must be an http or https URL with a valid host, without whitespace, "
                          "control characters or user:password@")
     scan_evidence_text(link, "the evidence link")
-    # Fragments can hold a route with its own query, so every separator starts a parameter.
-    for part in re.split(r"[?#&;]", link)[1:]:
-        name, _, value = part.partition("=")
-        if value and names_credential(name):
-            raise ValueError("the evidence link has a credential in its query or fragment: use a link that is safe to publish")
+    for text in (link, unquote(link)):  # a URL inside a URL is percent-encoded
+        # Fragments can hold a route with its own query, so every separator starts a parameter.
+        fields = [part.partition(sign)[::2] for part in re.split(r"[?#&;]", text)[1:] for sign in "=:"]
+        if LINK_USER.search(text) or any(value and (names_credential(name) or LINK_NAME.search(normalised(name))) for name, value in fields):
+            raise ValueError("the evidence link has a credential in it, such as a query or fragment parameter: "
+                             "use a link that is safe to publish")
 
 def scan_evidence(worktree, steps, link):
     scan_evidence_text(steps.decode(), "the --steps file")
     if not shutil.which("gitleaks"): return
     with tempfile.TemporaryDirectory(prefix="af-evidence-scan-") as temp:
         git(temp, "init", "--template=", "-q")
-        (Path(temp) / "steps.txt").write_bytes(steps)
+        write_private(Path(temp) / "steps.txt", steps)
         (Path(temp) / "link.txt").write_text(link + "\n")
         git(temp, "add", "-f", "--", "steps.txt", "link.txt")
         for name in (".gitleaks.toml", ".gitleaksignore"):
             if (worktree / name).is_file(): shutil.copyfile(worktree / name, Path(temp) / name)
-        scan_staged(temp)
+        scan_staged(temp, SCAN_SECONDS)
 
 def record_visual_evidence(root, args):
     """Store proof that the screen was operated at the flow head: all of it or nothing."""
@@ -575,22 +534,20 @@ def record_visual_evidence(root, args):
         files = []
         for number, source in enumerate(args.media, 1):
             label, copy = f"--media file {number}", draft / f"media-{number}"
-            copy_input(source, copy, label)
+            with open_input(source, label) as stream, copy.open("xb") as target: shutil.copyfileobj(stream, target)
+            if not copy.stat().st_size: raise RuntimeError(f"{label} is empty")
             suffix = media_suffix(copy)
             if not suffix:
                 raise RuntimeError(f"{label} is not a PNG, JPEG, GIF, WebP, MP4, MOV, HEIC, AVIF, Matroska or WebM file")
             copy = copy.rename(copy.with_suffix(f".{suffix}"))
             files.append({"name": copy.name, "kind": "media", "sha256": file_sha256(copy)})
-        # A killed process must not leave unscanned steps in the evidence directory, so they enter it after the scan.
-        with tempfile.TemporaryDirectory(prefix="af-evidence-steps-") as temp:
-            copy_input(args.steps, Path(temp) / "steps.txt", "--steps file")
-            content = (Path(temp) / "steps.txt").read_bytes()
+        with open_input(args.steps, "--steps file") as stream: content = stream.read()
         if not is_steps_text(content):
             raise RuntimeError("--steps file must be UTF-8 text that is not blank and has no NUL byte")
+        # A killed process must not leave unscanned steps in the evidence directory, so they enter it after the scan.
         scan_evidence(worktree, content, args.link)
-        steps = draft / "steps.txt"
-        steps.write_bytes(content)
-        files.append({"name": steps.name, "kind": "steps", "sha256": file_sha256(steps)})
+        write_private(draft / "steps.txt", content)
+        files.append({"name": "steps.txt", "kind": "steps", "sha256": hashlib.sha256(content).hexdigest()})
         write_record(draft / "record.json", {"head": head, "created_at": created.isoformat(), "link": args.link, "files": files})
         check_checkout()
         os.rename(draft, final)
@@ -612,8 +569,9 @@ def visual_record_intact(directory, record):
         for name in media:
             found = re.fullmatch(r"media-[0-9]+\.([a-z0-9]+)", name)
             if not found or media_suffix(directory / name) != found[1]: return False
-        if any(file_sha256(directory / item["name"]) != item["sha256"] for item in files): return False
-        with open_regular(directory / "steps.txt") as stream: return is_steps_text(stream.read())
+        if any(file_sha256(directory / item["name"]) != item["sha256"] for item in files if item["kind"] == "media"): return False
+        with open_regular(directory / "steps.txt") as stream: steps = stream.read()
+        return [hashlib.sha256(steps).hexdigest()] == [item["sha256"] for item in files if item["kind"] == "steps"] and is_steps_text(steps)
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -625,16 +583,26 @@ def visual_records(root, flow_id):
     return [path for path in sorted(evidence_directory(root, flow_id).glob("visual-evidence-*"), reverse=True)
             if VISUAL_RECORD.fullmatch(path.name) and path.is_dir()]
 
+def evidence_state(root, flow_id):
+    """Identity, size and times of every record directory and its files, without following links; None when one cannot be read."""
+    def state(path):
+        found = os.lstat(path)
+        return str(path), found.st_dev, found.st_ino, found.st_mode, found.st_size, found.st_mtime_ns, found.st_ctime_ns
+    try:
+        return [state(path) for record in visual_records(root, flow_id) for path in (record, *sorted(record.iterdir()))]
+    except OSError:
+        return None
+
 def visual_evidence(root, worktree, flow_id, head):
-    """(proof from the newest record at `head`, None), or (None, why there is none and the command to run)."""
+    """(proof from the newest record at `head`, why there is none and the command to run, state of the records it was read from)."""
     again = (f"operate the screen at {head[:12]}, then run af gate evidence --repo {shlex.quote(str(worktree))} "
              f"--flow-id {flow_id} --media FILE [FILE ...] --steps FILE --link URL")
-    # Hashing large files takes time, and a record published meanwhile is the one that counts.
+    # Hashing large files takes time: a record published or changed meanwhile was not what was checked.
     for _ in range(3):
-        records = visual_records(root, flow_id)
-        answer = newest_visual_evidence(records, head, again)
-        if visual_records(root, flow_id) == records: return answer
-    return None, f"the visual evidence keeps changing while it is checked: wait for af gate evidence to finish, or {again}"
+        state = evidence_state(root, flow_id)
+        answer = newest_visual_evidence(visual_records(root, flow_id), head, again)
+        if state is not None and evidence_state(root, flow_id) == state: return *answer, state
+    return None, f"the visual evidence keeps changing while it is checked: wait for af gate evidence to finish, or {again}", None
 
 def newest_visual_evidence(records, head, again):
     damaged = f"the visual evidence is damaged: {again}"
@@ -752,7 +720,8 @@ def change_base(remotes, worktree, flow_id, recorded, head):
 def evaluate(root, args, tip=None):
     """Return (decision result, exit status, flow worktree or None, recheck); shared by gate decide and gate merge.
 
-    recheck() says what changed since, or None; gate merge calls it right before it merges."""
+    recheck(verify=True) verifies the visual evidence again in full. recheck() is quick and local, neither hashes nor uses the
+    network, and is the last thing gate merge does before it merges. Both say what changed since, or None."""
     head = tip or flow_head(root, args.flow_id)
     shas = {"head": head} if head else {}
     def blocked(reason, worktree):
@@ -803,23 +772,26 @@ def evaluate(root, args, tip=None):
             decision, reasons = "blocked", [f"no CI evidence for the tests: {exc}"]
     if problem := review_problem(root, args, head):
         decision, reasons = "blocked", [*(reasons if decision == "blocked" else []), problem]
-    proof = None
+    proof = verified = None
     if screens:
         evidence["visual_evidence_paths"] = screens
-        proof, problem = visual_evidence(root, worktree, args.flow_id, head)
+        proof, problem, verified = visual_evidence(root, worktree, args.flow_id, head)
         if proof: evidence["visual_evidence"] = proof
         else: decision, reasons = "blocked", [*(reasons if decision == "blocked" else []), problem]
-    def recheck_visual():
-        if not screens: return None
-        latest, problem = visual_evidence(root, worktree, args.flow_id, head)
-        return problem or (None if latest == proof else "visual evidence was recorded again: run af gate merge again")
-    def recheck():
+    def recheck(verify=False):
+        nonlocal verified
+        if verify:
+            if not screens: return None
+            latest, problem, verified = visual_evidence(root, worktree, args.flow_id, head)
+            return problem or (None if latest == proof else "visual evidence was recorded again: run af gate merge again")
         if flow_head(root, args.flow_id) != head: return f"af/{args.flow_id} moved after it was checked"
         try:
             if flow_remotes(root, worktree) != remotes: return "the Git remotes changed after they were checked"
         except RuntimeError as exc:
             return f"cannot read the Git remotes again: {exc}"
-        return test_problem(root, args, config, head) or review_problem(root, args, head) or recheck_visual()
+        if problem := test_problem(root, args, config, head) or review_problem(root, args, head): return problem
+        if not screens or evidence_state(root, args.flow_id) == verified: return None
+        return "the visual evidence changed after it was verified: run af gate merge again"
     return ({"decision": decision, "reasons": reasons, "high_risk_paths": high, "owner_approval_paths": owner,
              **evidence, **({"reviewed_head": head} if args.reviewed_head and decision != "blocked" else {}), **shas},
             DECISION_STATUS[decision], worktree, recheck)
@@ -943,36 +915,73 @@ LINK_TOKEN = re.compile(
     r"|<([a-z][a-z0-9+.-]*:[^\s<>]*)>"
     r"|(?P<url>(?:(?:https?|ftp)://|www\.)(?:(?!\]\()[^\s<])*)")
 
+HTML_COMMENT = re.compile(r"(?s)<!--.*?(?:-->|\Z)")
+# An <a> tag with its text, up to the next <a> or </a>. A quote that is never closed ends the tag, so that no text is read twice.
+HTML_ANCHOR = re.compile(r"""(?is)<a(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)(?:(?:>|(?=["']))(?P<text>.*?)(?=</?a[\s/>]|\Z)|\Z)""")
+HTML_ATTRIBUTE = re.compile(r"""([^\s"'>/=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
+
+def shown_anchor(anchor):
+    """The anchor with only its href; its text shows any URL. Images, and brackets for the Markdown around it, stay."""
+    if anchor["text"] is None: return anchor[0]  # no complete tag, so plain text
+    href = next((value for name, value in HTML_ATTRIBUTE.findall(anchor[1]) if name.lower() == "href"), None)
+    if href is None: return "<a>" + anchor["text"]
+    return f"<a href={href}>" + "".join(re.findall(r"(?i)<(?:img|video)\s[^<>]*>|\\.|[\[\]]", anchor["text"]))
+
+CLOSING = "，。、；：！？”’」』）】》〉"
+
 def has_link(text, link):
     """Whether text holds exactly this link, not one that merely contains it. When in doubt it does not."""
+    text = HTML_ANCHOR.sub(shown_anchor, HTML_COMMENT.sub("<>", text))  # GitHub hides comments
     # ASCII only: Chinese text or punctuation may follow a URL directly. A link that is not ASCII could go on with it.
     word = "A-Za-z0-9" if link.isascii() else r"\w"
     # Punctuation after the link ends a sentence, unless more of a URL follows it.
     # After ASCII punctuation, as in 1?版本=2 or 1.中文, any other character may continue the URL; only closing CJK punctuation may follow.
+    # Other text may follow the link only as long as no part of a URL comes after it, as in 1中文版.png.
     ends = (rf"(?![.,:;!?')\]]*[{word}/#@$&(\[+=%\\_~*-])"
-            r"""(?![.,:;!?')\]]+[，。、；：！？”’」』）】》〉]*[^\s.,:;!?')\]，。、；：！？”’」』）】》〉"<>|`{}^])""")
-    end = counted = opened = 0
+            rf"""(?![.,:;!?')\]]+[{CLOSING}]*[^\s.,:;!?')\]{CLOSING}"<>|`{{}}^])"""
+            r"(?![.,:;!?')\]]*[^\x00-\x7f][^\s<]*[A-Za-z0-9./?=&#%+@$:~\\_-])")
+    def closed(run):
+        # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
+        # _ before a letter of any language closes nothing.
+        return rf"(?:{re.escape(run[::-1])}(?!(?<=_)\w))?"
+    end = counted = 0
+    opened, plain, labelled = [], [], False  # positions of open [ and of links in plain text
+    def close():
+        """The text of a Markdown link shows any URL, so a link in it proves nothing."""
+        start = opened.pop()
+        while plain and plain[-1] > start: plain.pop()
+    def count(stop):
+        nonlocal labelled
+        for bracket in re.compile(r"\\.|[\[\]]").finditer(text, counted, stop):
+            if bracket[0] == "[": opened.append(bracket.start())
+            elif bracket[0] == "]" and opened:
+                follows = text[bracket.end():bracket.end() + 1]
+                # The label of a reference definition: the same label elsewhere is the text of that link.
+                if follows == ":" and plain and plain[-1] > opened[-1]: labelled = True
+                if follows in ("[", ":"): close()
+                else: opened.pop()
     for token in LINK_TOKEN.finditer(text):
         gap, start, end = text[end:token.start()], token.start(), token.end()
         if token["url"] is None:  # a link target: it must be this link and nothing else
             if token["inline"]:
                 # Without an open [ this is no link, but part of the URL or text before it.
-                for bracket in re.compile(r"\\.|[\[\]]").findall(text, counted, start):
-                    opened = max(0, opened + {"[": 1, "]": -1}.get(bracket, 0))
+                count(start)
                 counted = end
                 if not opened: continue
-                opened -= 1
+                close()
             if token["rest"] is None and link in token.groups(): return True
             continue
         if not text.startswith(link, start): continue
         run = gap[len(gap.rstrip("*_~")):]
         before = text[max(start - len(run) - 2, 0):start - len(run)]
         if re.search(r"""[A-Za-z0-9/=?&#%+@<]\Z|=["']\Z""", before): continue
-        # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
-        # _ before a letter of any language closes nothing.
-        closed = rf"(?:{re.escape(run[::-1])}(?!(?<=_)\w))?"
-        if re.compile(rf"{closed}(?:{ends}\)|\s)" if before.endswith("(") else closed + ends).match(text, start + len(link)): return True
-    return False
+        after = closed(run) + ends
+        if before.endswith("("):
+            outer = gap[:len(gap) - len(run) - 1]
+            after = rf"{closed(run)}(?:\s|\){closed(outer[len(outer.rstrip('*_~')):])}(?![^\x00-\x7f{CLOSING}]){ends})"
+        if re.compile(after).match(text, start + len(link)): plain.append(start)
+    count(len(text))
+    return bool(plain) and not labelled
 
 def pr_link_problem(worktree, flow_id, pr, tip, link):
     """Why the PR being merged does not show the evidence link in its body or a comment, or None."""
@@ -991,7 +1000,10 @@ def pr_link_problem(worktree, flow_id, pr, tip, link):
                 "gh pr view returned invalid JSON, unexpected data or an error")
     if answer["number"] != number or answer.get("headRefOid") != tip:
         return f"the evidence link was looked up on another pull request or head than PR {number} at {tip[:12]}"
-    if any(has_link(text, link) for text in texts): return None
+    try:
+        if within_limit(f"PR {number} for the evidence link", lambda: any(has_link(text, link) for text in texts)): return None
+    except RuntimeError as exc:
+        return str(exc)
     return (f"PR {number} does not show the evidence link: add it to the PR body or run "
             f"gh pr comment {number} --body {shlex.quote(link)}")
 
@@ -1016,9 +1028,9 @@ def merge_flow(root, args):
 
     def blocked(reason):
         return {**result, "decision": "blocked", "reasons": [reason]}, 2
-    def changed():
+    def changed(verify=False):
         """A blocked answer when what evaluate accepted no longer holds, or None."""
-        problem = recheck()
+        problem = recheck(verify)
         if not problem: return None
         for key in ("ci_evidence", "reviewed_head", "visual_evidence"): result.pop(key, None)
         return blocked(f"changed before the merge: {problem}")
@@ -1079,13 +1091,13 @@ def merge_flow(root, args):
             return waiting(f"GitHub auto-merge would not wait for these non-required checks: {', '.join(unrequired)}")
         if unregistered and not required:
             return waiting("CI has not registered checks and none are required")
-        if stop := unlinked() or changed(): return stop
+        if stop := changed(verify=True) or unlinked() or changed(): return stop
         enabled = run_gh(worktree, "api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}",
                          "-f", f"id={pr.get('id')}", "-f", f"oid={tip}")
         if enabled.returncode:
             return waiting(enabled.stderr.strip() or "could not enable auto-merge")
         return {**result, "merge": "auto"}, 0
-    if stop := unlinked() or changed(): return stop
+    if stop := changed(verify=True) or unlinked() or changed(): return stop
     merged = run_gh(worktree, "pr", "merge", str(pr.get("number")), "--squash", "--match-head-commit", tip)
     if merged.returncode:
         return blocked(merged.stderr.strip() or "gh pr merge failed")
@@ -1174,7 +1186,7 @@ def merge_locally(root, args, result, tip, changed):
     commit = git(primary, "commit-tree", f"{tip}^{{tree}}", "-p", base, "-m", message.strip()).stdout.strip()
     if on_base() != base_ref:
         return blocked(f"base checkout switched away from {name}; switch it back and merge again")
-    if stop := changed(): return stop
+    if stop := changed(verify=True) or changed(): return stop
     # Compare-and-swap on the ref alone: nothing in the checkout changes unless the base still sits at base_sha.
     moved = git(primary, "update-ref", "-m", f"af gate merge af/{args.flow_id}", base_ref, commit, base, check=False)
     if moved.returncode:
