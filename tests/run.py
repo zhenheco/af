@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ class PartLoader(unittest.TestLoader):
     def discover(self, *args, **kwargs):
         tests = list(flatten(super().discover(*args, **kwargs)))
         self.discovered = len(tests)
+        self.digest = hashlib.sha256(json.dumps([test.id() for test in tests]).encode()).hexdigest()
         return self.suiteClass(tests[self.index::self.parts])
 
 
@@ -32,14 +34,15 @@ def run_part(index, parts, report):
     loader = PartLoader(index, parts)
     result = unittest.main(module=None, testLoader=loader, exit=False, argv=[
         "tests/run.py", "discover", "-s", "tests", "-p", "test_*.py", "-v"]).result
-    Path(report).write_text(json.dumps({"discovered": loader.discovered, "ran": result.testsRun}))
+    Path(report).write_text(json.dumps({"discovered": loader.discovered, "digest": loader.digest,
+                                        "ran": result.testsRun}))
     return 0 if result.wasSuccessful() else 1
 
 
 def start_part(root, index, parts):
     home, log, report = root / f"{index}", root / f"{index}.log", root / f"{index}.json"
     home.mkdir()
-    env = dict(os.environ, HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
+    env = dict(os.environ, HOME=str(home), PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
     with log.open("wb") as output:
         code = subprocess.run([sys.executable, __file__, "--part", str(index), str(parts), str(report)],
                               env=env, stdout=output, stderr=subprocess.STDOUT).returncode
@@ -52,6 +55,7 @@ def start_part(root, index, parts):
 
 def run_all(root, parts):
     problems, reports = {}, []
+    print(f"part logs until the run ends: {root}", flush=True)
     with ThreadPoolExecutor(parts) as pool:
         for done in as_completed([pool.submit(start_part, root, index, parts) for index in range(parts)]):
             index, code, counts, output = done.result()
@@ -66,8 +70,8 @@ def run_all(root, parts):
     failed = [problems[index] for index in sorted(problems)]
     discovered = max((counts["discovered"] for counts in reports), default=0)
     ran = sum(counts["ran"] for counts in reports)
-    if len({counts["discovered"] for counts in reports}) > 1:
-        failed.append("parts discovered different numbers of tests")
+    if len({counts["digest"] for counts in reports}) > 1:
+        failed.append("parts discovered different tests")
     if reports and not discovered:
         failed.append("no tests discovered")
     if ran != discovered and not failed:

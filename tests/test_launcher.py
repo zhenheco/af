@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -36,7 +37,7 @@ class LauncherTests(unittest.TestCase):
                         f"    def test_it(self):\n        Path({str(ran)!r}).touch()\n        self.assertTrue({passes})\n")
                     result = subprocess.run([str(copy / "scripts/ci.sh")], cwd=temp_dir, text=True,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    self.assertEqual((result.returncode == 0, ran.exists()), (passes, True), result.stderr)
+                    self.assertEqual((result.returncode == 0, ran.exists()), (passes, True), result.stdout)
 
 
 class PartsTests(unittest.TestCase):
@@ -129,7 +130,43 @@ class PartsTests(unittest.TestCase):
                        "    Tiny.test_extra = lambda self: None\nexcept FileExistsError:\n    pass\n")
         result, _, _ = self.run_suite()
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("parts discovered different numbers of tests", result.stdout.splitlines()[-1])
+        self.assertIn("parts discovered different tests", result.stdout.splitlines()[-1])
+
+    def test_parts_that_discover_as_many_but_other_tests_fail_the_suite(self):
+        first = self.copy / "first"
+        for difference, code in (
+                ("names", "setattr(Tiny, f'test_extra_{os.getpid()}', lambda self: None)\n"),
+                ("order", f"try:\n    os.mkdir({str(first)!r})\n"
+                          "    def load_tests(loader, tests, pattern):\n"
+                          "        names = loader.getTestCaseNames(Tiny)\n"
+                          "        return unittest.TestSuite(map(Tiny, reversed(names)))\n"
+                          "except FileExistsError:\n    pass\n")):
+            with self.subTest(difference=difference):
+                self.write_tests()
+                with (self.copy / "tests/test_b.py").open("a") as file:
+                    file.write(code)
+                result, _, _ = self.run_suite()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("parts discovered different tests", result.stdout.splitlines()[-1])
+
+    def test_a_killed_run_has_said_where_the_part_logs_are(self):
+        self.write_tests({"test_1": "print('last words', flush=True); os.killpg(0, signal.SIGKILL)"})
+        temp = self.copy / "temp"
+        temp.mkdir()
+        # One part: another part that finished before the kill would have its output printed too.
+        result = subprocess.run(["bash", str(self.copy / "tests/run.sh")],
+                                env=dict(os.environ, TMPDIR=str(temp), AF_TEST_JOBS="1"),
+                                start_new_session=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stdout)
+        self.assertRegex(result.stdout, r"\Apart logs until the run ends: .+\n\Z")
+        logs = Path(result.stdout.rstrip("\n").split(": ", 1)[1])
+        self.assertIn("last words", "".join(log.read_text() for log in logs.glob("*.log")))
+
+    def test_unflushed_output_of_a_part_that_ends_early_is_shown(self):
+        self.write_tests({"test_1": "print('last words'); os._exit(0)"})
+        result, _, _ = self.run_suite()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("last words", result.stdout)
 
     def test_no_tests_is_a_failure(self):
         result, _, _ = self.run_suite()
