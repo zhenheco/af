@@ -409,7 +409,8 @@ class CloudFixture(unittest.TestCase):
 
     def out_of_time(self, when="unfinished"):
         """Return a runner whose clock stands still until an event and then is exactly --timeout later, however slow the
-        machine is: once a fetched transcript was "unfinished", or once the client that submits has "started"."""
+        machine is: once a fetched transcript was "unfinished", or once the client that submits has "started".
+        A deadline other than start + --timeout ends the runner without a result, which run_cloud never accepts."""
         return self.patched("import time, types\nfrom pathlib import Path\n"
                             f"calls = Path({str(self.fake / 'calls.jsonl')!r})\n"
                             "real, unfinished = cloud_writer.finished, []\n"
@@ -424,7 +425,14 @@ class CloudFixture(unittest.TestCase):
                             "cloud_writer.finished = finished\n"
                             "start, timeout = time.monotonic(), float(sys.argv[sys.argv.index('--timeout') + 1])\n"
                             "cloud_writer.time = types.SimpleNamespace(\n"
-                            "    sleep=time.sleep, monotonic=lambda: start + timeout if late() else start)")
+                            "    sleep=time.sleep, monotonic=lambda: start + timeout if late() else start)\n"
+                            "real_step = cloud_writer.run_step\n"
+                            "def run_step(*args):\n"
+                            "    *_, deadline, _ = args\n"
+                            "    if deadline != start + timeout:\n"  # SystemExit: main() reports an Exception as a result
+                            "        raise SystemExit(f'the deadline is {deadline}, not {start + timeout}')\n"
+                            "    return real_step(*args)\n"
+                            "cloud_writer.run_step = run_step")
 
     def af(self, *args):
         return [sys.executable, str(ROOT / "lib/af.py"), *map(str, args)]
