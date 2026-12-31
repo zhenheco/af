@@ -959,6 +959,12 @@ class DispatchCommandTests(unittest.TestCase):
         self.assertGreater(run.call_args.kwargs["timeout"], 0)
         with ps(" 10 Ss\n 77 Z\n 77 S+\n"):
             self.assertTrue(dispatch_module.group_has_live_member(77))
+        # macOS shows a member that is still exiting as "?E", with further flags around the E.
+        with ps(" 10 Ss\n 77 ?E\n 77 ?Es\n 77 ?NE+\n 77 Z\n"):
+            self.assertFalse(dispatch_module.group_has_live_member(77))
+        for live in ("S", "?", "?s", "E"):
+            with ps(f" 10 ?E\n 77 ?E\n 77 {live}\n"):
+                self.assertTrue(dispatch_module.group_has_live_member(77), live)
         # Apple ps can print an error, exit 0 and emit nothing; ps -A always lists at least itself.
         for unusable in ("", "  \n\n", "garbage\n 1 2 3\n"):
             with ps(unusable):
