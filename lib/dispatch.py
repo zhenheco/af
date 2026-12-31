@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from cloud_writer import Stop, no_cloud_work, read_segments
 from config import load_recorded_config
@@ -172,12 +173,7 @@ def invoke(candidate, worktree, prompt, timeout, paths, flow_id=None, allow_file
                 process.communicate(input=prompt, timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                signal_group(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=0.25)
-                except subprocess.TimeoutExpired:
-                    pass
-                signal_group(process.pid, signal.SIGKILL)
+                stop_group(process.pid, 0.25)
             process.communicate()
     finally:
         if gemini_home:
@@ -203,6 +199,16 @@ def signal_group(process_id, signal_number):
         # Only macOS answers EPERM for a zombie-only group (Linux succeeds); elsewhere EPERM is real, so no probe.
         if sys.platform != "darwin" or group_has_live_member(process_id):
             raise
+
+def stop_group(process_id, grace, first=signal.SIGTERM):
+    """End a process group: `first`, up to `grace` seconds for all its live members, then SIGKILL.
+
+    The caller must not have reaped the leader: until then the system cannot give the group id to other processes."""
+    signal_group(process_id, first)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and group_has_live_member(process_id):
+        time.sleep(0.1)
+    signal_group(process_id, signal.SIGKILL)  # always: the look at the members can miss one forked meanwhile
 
 def group_has_live_member(process_group):
     # Fails closed: if ps cannot answer, report a live member. Limit: a snapshot, so a member forked after it is missed.

@@ -1,6 +1,7 @@
 """Test, commit, and merge-decision gates for flow worktrees."""
 
 import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -14,12 +15,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from config import load_recorded_config
+from dispatch import stop_group
 from related import FILES_PLACEHOLDER, quoted, select, split_files_command, unproven
 from loop import append_decision, decision_target, flow_head, has_reflection, log_decision
 from state import add_flow_args, edit_flow, evidence_directory, read_record, state_path
@@ -37,6 +40,8 @@ SECRET_PATTERNS = [
 
 # Longest time in seconds for one scan of evidence or of pull request text; it is interrupted then and counts as refused.
 SCAN_SECONDS = 10
+STOP_GRACE_SECONDS = 5  # for tests to clean up after a timeout or a signal to af, and then for the rest of their output
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # Only for evidence. Adding these to SECRET_PATTERNS would change `gate commit`. They find simple forms and can miss others.
 # The first part of a JWT is not searched whole: a text of many eyJ would take quadratic time.
 JWT = re.compile(r"[A-Za-z0-9_-]\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]")
@@ -115,15 +120,46 @@ def focused_command(repo, command, files):
     check_test_files(repo, files)
     return before + quoted(files) + after
 
+def read_output(stream, chunks):
+    """Collect a stream until its end; only this thread closes it, so its descriptor is not reused under the read."""
+    with stream:
+        while chunk := os.read(stream.fileno(), 65536): chunks.append(chunk)
+
 def run_command(repo, command, timeout, env=None):
-    """(exit status, timed out, output) of a shell command run in repo; 124 when it timed out."""
-    # Bytes, because tests may print anything and a decoding error would lose their result.
+    """(exit status, timed out, output) of a shell command run in repo; 124 when it timed out.
+
+    A timeout, a signal to af or an error here stops the whole process group of the command."""
+    received, previous, chunks, timed_out = [], {}, [], False
     try:
-        result = subprocess.run(command, cwd=repo, shell=True, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-        return result.returncode, False, result.stdout.decode(errors="replace")
-    except subprocess.TimeoutExpired as exc:
-        return 124, True, (exc.output or b"").decode(errors="replace")
+        for number in STOP_SIGNALS:
+            handler = signal.getsignal(number)
+            if handler in (signal.SIG_IGN, None): continue  # ignored (nohup) stays ignored
+            previous[number] = handler
+            # Only noted, so that no exception can hit between the start of the command and its cleanup.
+            signal.signal(number, lambda caught, _: received.append(caught))
+        process = subprocess.Popen(command, cwd=repo, shell=True, env=env, start_new_session=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + timeout
+            reader = threading.Thread(target=read_output, args=(process.stdout, chunks), daemon=True)
+            reader.start()
+            while process.returncode is None and not received and not timed_out:
+                if reader.is_alive():
+                    reader.join(0.1)
+                else:  # reaps the shell, and from then on nothing is signalled
+                    with contextlib.suppress(subprocess.TimeoutExpired): process.wait(timeout=0.1)
+                timed_out = process.returncode is None and time.monotonic() >= deadline
+        finally:
+            if process.returncode is None:
+                # The tests are in their own session, so Ctrl-C reaches them only from here.
+                stop_group(process.pid, STOP_GRACE_SECONDS, signal.SIGINT if signal.SIGINT in received[:1] else signal.SIGTERM)
+                process.wait()
+        reader.join(STOP_GRACE_SECONDS)  # ends with the output; a process that left the group may hold the pipe for ever
+    finally:
+        for number, handler in previous.items(): signal.signal(number, handler)
+        if received: raise KeyboardInterrupt if received[0] == signal.SIGINT else SystemExit(128 + received[0])
+    # Bytes, because tests may print anything and a decoding error would lose their result.
+    return 124 if timed_out else process.returncode, timed_out, b"".join(tuple(chunks)).decode(errors="replace")
 
 def run_test_suite(repo, config, suite, files, begin):
     """Run one configured suite; begin(command) is called once the command is final and before it runs."""
