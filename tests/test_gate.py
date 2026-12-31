@@ -6,6 +6,7 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -2396,6 +2397,46 @@ case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self
         self.assertTrue(has_link("https://x/圖。", "https://x/圖"))
         self.assertFalse(has_link("https://xa1", "https://x.1"))
 
+    def test_a_link_target_or_url_that_only_holds_the_evidence_link_does_not_count(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import has_link
+        link = "https://proof.example/1"
+        for text in ("[proof]( {} )", "[proof](\n{}\n)", "[proof]( <{}> 'title')", "[proof]({} (title))", "[proof]: {}", "[proof]: <{}> \"title\"",
+                     "[proof][1]\n\n[1]:\n  {}\n", "<img src='{}'>", "<a class=x HREF = \"{}\">x</a>", "<a href={}>x</a>",
+                     "[![shot](https://img.example/a.png)]({})", "- [ ] [proof]({})", "[a \\] b]({})", "[see https://other.example/]({})",
+                     "[done]: [proof]({})", "[a](https://other.example/) {}", "[proof](https://other.example/1版) and {}", "<b>{}</b>",
+                     "https://other.example/ {}", "proof:{}"):
+            with self.subTest(text=text): self.assertTrue(has_link(text.replace("{}", link), link))
+        for text in ("[proof]( {}中文版)", "[proof](https://viewer.example/#url:{})", "[proof]({}中文版)", "[proof](\n{}中文版)", "[proof](<{}中文版>)",
+                     "[proof]( <{}中文版> 'title')", "[proof](<https://viewer.example/ {}>)", "[proof](viewer:{})", "[proof]({}((a)))",
+                     "[proof](https://viewer.example/((a:{})))", "[proof](https://viewer.example/(a:{}))", "[proof](https://viewer.example/ \"{}\")",
+                     "[proof](https://viewer.example/ '\n{}')", "[proof]({}\\)a)", "[proof]: {}中文版", "[proof]: viewer:{}", "[proof]: <{}。>",
+                     "[proof]: https://viewer.example/ \"{}\"", "[proof]:\n{}中文版", '<a href="{}中文版">x</a>', "<a href='viewer:{}'>x</a>",
+                     '<a href=" https://viewer.example/#url:{}">x</a>', "<img src={}中文版>", '<a data-from="{}">x</a>', '<a href="{}',
+                     "<{}中文版>", "<viewer:{}>", "<{}", "https://viewer.example/#url:{}", "HTTPS://viewer.example/#url:{}",
+                     "www.viewer.example/#url:{}", "https://viewer.example/:{}", "https://viewer.example/，{}", "https://viewer.example/]({})",
+                     "https://viewer.example/?href=\"{}\"", "https://viewer.example/|{}|", "https://viewer.example/>{}", "[{}](https://viewer.example/)"):
+            with self.subTest(text=text): self.assertFalse(has_link(text.replace("{}", link), link))
+        self.assertTrue(has_link("[proof](https://x/a_(b))", "https://x/a_(b)"))
+        self.assertFalse(has_link("[proof](https://x/a_(b))", "https://x/a_"))
+
+    def test_the_evidence_link_is_looked_up_in_linear_time(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import has_link
+        link = "https://x/1"
+        parts = ("[", "(", "<", "](", "](<", "]( ", "[(<", "]:", "]: ", "*", "_", " ", "\\", "a", ")", "]", '"', link, link + "0", link + "0 ",
+                 "**" + link + "0 ", "[p](" + link + "0)", "](" + link + "(", '](x "', "](x '", "](x (", ' href="', " href='", " href=", " src ",
+                 "<" + link, "<a:", "www.", "[a](b) ", link + ")" * 50, '[p](x "\\"')
+        for part in parts:
+            with self.subTest(part=part):
+                text = part * (200_000 // len(part))
+                started = time.process_time()
+                has_link(text, link)
+                has_link("[" + text, link)
+                self.assertLess(time.process_time() - started, 3)
+
     def test_owner_approval_never_replaces_the_evidence(self):
         for number, (config, decision, status) in enumerate((
                 ({"high_risk_paths": ["ui/"]}, "ask", 0), ({"auto_merge": False}, "ask", 0),
@@ -2493,6 +2534,55 @@ case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self
                     self.assert_leaves_no_trace(result, "visual-credentials", value)
             (self.bin / "gitleaks").unlink(missing_ok=True)
 
+    def test_every_named_credential_in_the_steps_is_refused(self):
+        tree, _ = self.screen_flow("visual-named")
+        opaque, short = "q7Rt" + "9Zk2" * 5, "hun" + "ter2"
+        names = ("token", "access_token", "refresh-token", "idToken", "auth_token", "private_token", "session_token", "csrf_token", "bearer_token",
+                 "api_key", "x-api-key", "secret", "client_secret", "private_key", "password", "passwd", "pwd", "sig", "signature", "session",
+                 "sessionid", "SID", "X-Amz-Signature", "X-Amz-Security-Token", "X-Goog-Signature")
+        cases = [(form.format(name=name, value=value), value) for name in names for form, value in (
+            ('{{"{name}":"{value}"}}', short), ("{name}: {value}", opaque), ("GET https://x/1?a=b&{name}={value}&c=d", short))]
+        cases += [(text.replace("{}", opaque), opaque) for text in (
+            "Set-Cookie: sessionid={}; HttpOnly", "set-cookie: theme=dark, my_sid={}", "Cookie: theme=dark; app-auth={}", "-H 'Cookie: XSRF_CSRF={}'",
+            '{"set-cookie": ["theme=dark", "jwt.v1={}; Path=/"]}', '{"headers": "a: b\\r\\nSet-Cookie: appsecret={}"}', 'Cookie: usertoken="{}"',
+            '{"url": "/reset?token={}"}', '{"body": "{\\"token\\": \\"{}\\"}"}', "url: https://x/1#sid={}", "https://x/1?access%5Ftoken={}",
+            "https://x/1?a=b&amp;token={}", "https://x/1?a=b\\u0026token={}", "GET /reset?token={}", "{'token': '{}'}", "token = {}", "password={}",
+            "'token' => '{}'", "token: [{}]", "a=b,sid={}", "note: token={}", "?token={}#top", '"token":\n  "{}"')]
+        cases += [(text.replace("{}", short), short) for text in (
+            "password={}", "PASSWORD='{}'", 'password: "{}"', "Cookie: sid={}", "https://x/1#/done?token={}")]
+        self.disable_gitleaks()
+        for text, value in cases:
+            with self.subTest(text=text):
+                result = self.record_evidence(tree, "visual-named", steps=self.evidence_file("leak", text + "\n"))
+                self.assert_not_recorded(result, "visual-named", "found in the --steps file")
+                self.assert_leaves_no_trace(result, "visual-named", value)
+
+    def test_ordinary_output_with_credential_names_is_no_secret(self):
+        tree, _ = self.screen_flow("visual-ordinary")
+        lines = ["Set-Cookie: theme=dark", "Set-Cookie: theme=dark; Path=/; Max-Age=3600; SameSite=Lax", "Set-Cookie: sessionid=; Max-Age=0",
+                 "Set-Cookie: sessionid=***; HttpOnly", "Cookie: sid=<session id>; theme=dark", "Cookie: token=[REDACTED]", "Cookie: csrf=null",
+                 "Set-Cookie: sessionid=deleted; Max-Age=0", '{"set-cookie": "theme=dark", "url": "/?author=Ann"}', "cookies: 3", "cookie banner closed",
+                 '{"token": "***"}', '{"token": ""}', '{"token": null, "session": true, "password": false}', '{"tokens": 512}', '{"token": 512}',
+                 '{"session": {"id": 5, "started": "2026-12-31"}}', '{"session": [1, 2, 20261231]}', '{"token_type": "Bearer"}',
+                 "tokens: 512", "token: 512", "password: ok", "session: started", "session:\n  2026-12-31 opened", "signature: valid", "secret: <your secret>",
+                 "token: ", "token=", "token=***", "(token=***).", "token=<token>", "token=$TOKEN", "token=${TOKEN}", "token={{token}}", "token=null",
+                 "token=YOUR_TOKEN", "token = started", "GET /reset?token=<token>", "GET https://x/1?token=&a=b", "GET https://x/1?token=***&a=b#top",
+                 "GET https://x/1?token=%3Ctoken%3E", "the session: it started", "password == confirmation", "design=q7Rt9Zk29Zk2"]
+        for line in lines:
+            with self.subTest(line=line):
+                self.recorded(tree, "visual-ordinary", steps=self.evidence_file("fine", line + "\n"))
+
+    def test_the_steps_are_scanned_in_linear_time(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        from gate import scan_evidence_text
+        for part in ("a", "token", "token ", "token:", "token: ", 'token:"', "token=<", '"token":', "cookie:", "cookie:[", "cookie ", "\\", '\\"', "%", "-", " ", "a="):
+            with self.subTest(part=part):
+                started = time.process_time()
+                try: scan_evidence_text(part * (200_000 // len(part)), "the text")
+                except RuntimeError: pass
+                self.assertLess(time.process_time() - started, 3)
+
     def test_redacted_credentials_and_prose_are_no_secret(self):
         tree, _ = self.screen_flow("visual-redacted")
         lines = ["Authorization: Bearer ***", "Authorization: Bearer <token>", "Authorization: Bearer [REDACTED]", "Bearer <access-token>",
@@ -2524,6 +2614,35 @@ case "$*" in *{query}) head -c 3000000 /dev/zero | tr '\\0' '[';; *) exec '{self
             (self.bin / "gitleaks").unlink(missing_ok=True)
         for link in ("https://x/token/1", "https://x/1?token=", "https://x/1?tokens=5&design=signature#password", "https://x/1?a=sig#top"):
             with self.subTest(link=link): self.recorded(tree, "visual-signed", link=link)
+
+    def test_a_link_uses_the_same_credential_names_as_the_steps(self):
+        tree, _ = self.screen_flow("visual-link-names")
+        value = "hun" + "ter2"
+        self.disable_gitleaks()
+        for name in ("auth_token", "private_token", "session-token", "csrfToken", "x-api-key", "private_key", "passwd", "pwd", "session", "sessionid", "sid"):
+            for link in (f"https://x/1?{name}={value}", f"https://x/1#a=b&{name}={value}"):
+                with self.subTest(link=link):
+                    result = self.record_evidence(tree, "visual-link-names", link=link)
+                    self.assert_not_recorded(result, "visual-link-names", "the evidence link")
+                    self.assert_leaves_no_trace(result, "visual-link-names", value)
+
+    def test_a_record_with_an_odd_head_or_time_is_damaged_and_never_repeated(self):
+        tree, tip = self.screen_flow("visual-odd")
+        stored = Path(self.recorded(tree, "visual-odd")["path"]) / "record.json"
+        good = json.loads(stored.read_text())
+        changes = [{"created_at": value} for value in ("", "oddvalue", "2026-12-31", "2026-12-31T10:00:00", "2026-13-31T10:00:00+00:00", None)]
+        changes += [{"head": value} for value in ("", "oddvalue", "oddvalue" * 5, tip[:12], tip.upper().replace("0", "A"), tip + "\n", "f" * 41, "f" * 63)]
+        for change in changes:
+            with self.subTest(change=change):
+                stored.write_text(json.dumps({**good, **change}))
+                self.assert_visual_blocked(tree, "visual-odd", "damaged")
+                for run in (self.decide, self.gate_merge):
+                    result, _ = run(tree, "visual-odd")
+                    self.assertNotIn("oddvalue", result.stdout + result.stderr)
+                self.assertNotIn("oddvalue", (stored.parent.parent / "decisions.tsv").read_text())
+        for head in ("f" * 40, "f" * 64):
+            stored.write_text(json.dumps({**good, "head": head}))
+            self.assert_visual_blocked(tree, "visual-odd", "recorded for another head (ffffffffffff)")
 
     def test_a_stored_link_with_credentials_is_damaged_and_never_repeated(self):
         tree, tip = self.screen_flow("visual-edited")

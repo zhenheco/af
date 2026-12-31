@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from config import load_recorded_config
 from related import FILES_PLACEHOLDER, quoted, select, split_files_command, unproven
@@ -35,16 +35,22 @@ SECRET_PATTERNS = [
 # Evidence is published, so it gets stricter checks than a commit. Adding these to SECRET_PATTERNS would change `gate commit`.
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 AUTHORIZATION = re.compile(r"""(?i)(\bauthorization[\\"']*\s*[:=][\s\\"']*)?\b(bearer|basic)[ \t]+([a-z0-9._~+/=-]+)""")
-# The backslashes before the quotes allow JSON inside a JSON string. The closing quote may be missing in cut-off output.
-JSON_SECRET = re.compile(r"""(?i)(?<!\\)(\\*)"(?:(?:access|refresh|id)[_-]?token|api[_-]?key|client[_-]?secret|password|secret)\1\""""
-                         r"""\s*:\s*\1"((?:(?!\1")[^\n])+)""")
-REDACTED = re.compile(r"(?i)[*•.x\s-]*|(?:<[a-z _-]*>|\[[a-z _-]*\]|\$?\{+[a-z _-]*\}+|redacted|hidden|masked|removed|filtered)")
+REDACTED = re.compile(r"(?i)[*•….x\s-]*|(?:<[a-z _-]*>|\[[a-z _-]*\]|\$?\{+[a-z _-]*\}+|redacted|hidden|masked|removed|filtered|deleted)"
+                      r"|null|none|nil|undefined|true|false|(?-i:\$[A-Z_]+)")
 # Words that follow Bearer or Basic in prose, and names such as YOUR_ACCESS_TOKEN that stand for a value.
 AUTHORIZATION_WORD = re.compile(r"(?i)(?:(?:your|my|the|access|refresh|id|api|auth)[_-]?)*(?:tokens?|key)\.?"
                                 r"|auth|authentication|authorization|credentials?|headers?|scheme")
-# Compared without - and _, in lower case.
-LINK_SECRETS = {"accesstoken", "refreshtoken", "idtoken", "token", "apikey", "clientsecret", "secret", "password", "sig",
-                "signature", "xamzsignature", "xamzsecuritytoken", "xgoogsignature"}
+# For JSON keys, name=value and name: value fields, and URL parameters. Compared without - and _, in lower case.
+CREDENTIAL_NAMES = set("""token accesstoken refreshtoken idtoken authtoken xauthtoken privatetoken sessiontoken bearertoken csrftoken xcsrftoken
+    xsrftoken xxsrftoken apikey xapikey secret clientsecret secretkey secretaccesskey awssecretaccesskey privatekey password passwd passphrase pwd
+    sig signature session sessionid jsessionid phpsessid sid xamzsignature xamzsecuritytoken xgoogsignature""".split())
+# The backslashes before the quotes allow JSON inside a JSON string, where \n or \u0026 (&) can stand right before a name.
+FIELD = re.compile(r"""(?<![\w%-])(?:(?<=\\)(?:u0026|[nrt]))?([\w%-]+)(\\*["']\s*|[ \t]*)(=>|[:=])(\s*)""")
+# The closing quote may be missing in cut-off output. A list, an object or a placeholder with spaces is no value.
+FIELD_VALUE = re.compile(r"""(\\*["'])((?:(?!\1)[^\n]){1,500})|([<\[{][^\s"'<>\[\]{},:]{1,500}[>\]}]|[^\s"'\\&;,<\[{][^\s"'\\&;,#]{0,500})""")
+COOKIES = re.compile(r"""(?i)cookie["'\\]*\s*[:=]\s*(?:\[[^\]]*|(\\*["'])(?:(?!\1)[^\n])*|[^\n]*)""")
+COOKIE = re.compile(r"""([^\s=;,:"'\\\[]+)=\\*"?(<[^<>;\n]*>|[^\s;,"'\\]*)""")
+COOKIE_SECRET = re.compile(r"(?i)session|sid|token|auth|jwt|csrf|secret")
 
 def git_paths(repo, *args):
     output = git(repo, *args).stdout
@@ -255,6 +261,13 @@ def scan_text(text, where):
         if pattern.search(text):
             raise RuntimeError(f"secret pattern {label} found in {where}")
 
+def is_redacted(value):
+    value = unquote(value)
+    return any(pattern.fullmatch(text) for text in (value, value.rstrip(").,:!?]}>")) for pattern in (REDACTED, AUTHORIZATION_WORD))
+
+def is_opaque(value):
+    return re.search(r"[A-Za-z]{20}", value) is not None or len(value) >= 8 and re.search(r"[0-9]|[a-z][A-Z]", value) is not None
+
 def is_credential(header, scheme, value):
     if REDACTED.fullmatch(value) or AUTHORIZATION_WORD.fullmatch(value): return False
     if header: return True
@@ -264,13 +277,27 @@ def is_credential(header, scheme, value):
         except ValueError:
             return False
         return ":" in decoded and decoded.isprintable()
-    return re.search(r"[A-Za-z]{20}", value) is not None or len(value) >= 8 and re.search(r"[0-9]|[a-z][A-Z]", value) is not None
+    return is_opaque(value)
+
+def names_credential(name):
+    return re.sub(r"[-_\s/!]", "", unquote_plus(name)).lower() in CREDENTIAL_NAMES
+
+def is_secret_field(text, field):
+    name, before, sign, after = field.groups()
+    if not names_credential(name) or "\n" in after and not before.strip(): return False
+    # Only the values of credential names are read here, so a value that holds another field is still searched.
+    found = FIELD_VALUE.match(text, field.end())
+    if not found or is_redacted(value := found[2] or found[3]): return False
+    # name: value and name = value also occur in prose and code, so there an ordinary word is no secret.
+    return bool(found[2]) or sign == "=" and not before + after or is_opaque(value)
 
 def scan_evidence_text(text, where):
     scan_text(text, where)
     found = ("jwt" if JWT.search(text) else
              "authorization" if any(is_credential(*match.groups()) for match in AUTHORIZATION.finditer(text)) else
-             "json-secret" if any(not REDACTED.fullmatch(match[2]) for match in JSON_SECRET.finditer(text)) else None)
+             "cookie" if any(COOKIE_SECRET.search(name) and not is_redacted(value)
+                             for match in COOKIES.finditer(text) for name, value in COOKIE.findall(match[0])) else
+             "credential-field" if any(is_secret_field(text, match) for match in FIELD.finditer(text)) else None)
     if found: raise RuntimeError(f"secret pattern {found} found in {where}")
 
 def scan_added_lines(repo):
@@ -389,7 +416,7 @@ def check_link(link):
     # Fragments can hold a route with its own query, so every separator starts a parameter.
     for part in re.split(r"[?#&;]", link)[1:]:
         name, _, value = part.partition("=")
-        if value and re.sub(r"[-_\s/!]", "", unquote_plus(name)).lower() in LINK_SECRETS:
+        if value and names_credential(name):
             raise ValueError("the evidence link has a credential in its query or fragment: use a link that is safe to publish")
 
 def scan_evidence(worktree, steps, link):
@@ -454,7 +481,7 @@ def visual_record_intact(directory, record):
     try:
         check_link(record["link"])
         files = record["files"]
-        if not isinstance(record["created_at"], str) or directory.is_symlink(): return False
+        if datetime.fromisoformat(record["created_at"]).utcoffset() is None or directory.is_symlink(): return False
         names = [item["name"] for item in files]
         media = [item["name"] for item in files if item["kind"] == "media"]
         if (not media or len(set(names)) != len(names)
@@ -469,6 +496,7 @@ def visual_record_intact(directory, record):
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
+FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 VISUAL_RECORD = re.compile(r"visual-evidence-[0-9]{8}T[0-9]{12}Z")
 
 def visual_evidence(root, worktree, flow_id, head):
@@ -484,7 +512,7 @@ def visual_evidence(root, worktree, flow_id, head):
         except RecursionError:
             record = None
         # An unreadable record may be the newest one of this head, so an older one does not replace it.
-        if record is None or not isinstance(record.get("head"), str): return None, damaged
+        if record is None or not isinstance(record.get("head"), str) or not FULL_SHA.fullmatch(record["head"]): return None, damaged
         if record["head"] == head:
             if not visual_record_intact(directory, record): return None, damaged
             return {"head": head, "link": record["link"], "path": str(directory)}, None
@@ -772,25 +800,42 @@ def ci_evidence(root, worktree, args, config, head, remotes):
     checks = passed_checks(worktree, repo, settings["checks"], pr, head)
     return {"repo": repo, "pr": pr["number"], "checks": checks, "local_test": settings["local_test"]}
 
+LINK_TITLE = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\))"""
+# Link targets and URLs, leftmost first. `rest` is what makes an inline target malformed; it still belongs to it.
+LINK_TOKEN = re.compile(
+    r"(?is)(?P<inline>\]\()\s*(?:<([^<>\n]*)>|((?!<)(?:[^\s()\\]|\\\S|\((?:[^\s()\\]|\\\S)*\))*))"
+    rf"(?:(?=[\s)]|\Z)(?:\s+{LINK_TITLE}\s*\))?|(?P<rest>\S+))"
+    rf"|\]:\s*(?:<([^<>\n]*)>|((?!\[)\S+))(?:\s+{LINK_TITLE})?"  # reference definition
+    r"""|(?<!\S)(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"""
+    r"|<([a-z][a-z0-9+.-]*:[^\s<>]*)>"
+    r"|(?P<url>(?:(?:https?|ftp)://|www\.)(?:(?!\]\()[^\s<])*)")
+
 def has_link(text, link):
-    """Whether text holds exactly this link, not one that merely contains it."""
+    """Whether text holds exactly this link, not one that merely contains it. When in doubt it does not."""
     # ASCII only: Chinese text or punctuation may follow a URL directly. A link that is not ASCII could go on with it.
     word = "A-Za-z0-9" if link.isascii() else r"\w"
     # Punctuation after the link ends a sentence, unless more of a URL follows it.
     ends = rf"(?![.,:;!?')\]]*[{word}/#@$&(\[+=%\\_~*-])"
-    for match in re.finditer(re.escape(link), text):
-        before = text[:match.start()].rstrip("*_~")
-        run = text[len(before):match.start()]
-        if re.fullmatch(r"[A-Za-z0-9/=?&#%+@]", before[-1:]): continue
-        target = re.search(r"""\]\(\Z|<\Z|=["']\Z""", before[-2:])
-        if target:  # a Markdown or HTML link target: it must be this link and nothing else
-            if run: continue
-            end = {"](": r"[)\s]", "<": ">"}.get(target[0], target[0][-1])
-        else:
-            # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
-            closed = f"(?:{re.escape(run[::-1])})?"
-            end = rf"{closed}(?:\){ends}|\s)" if before.endswith("(") else closed + ends
-        if re.compile(end).match(text, match.end()): return True
+    end = counted = opened = 0
+    for token in LINK_TOKEN.finditer(text):
+        gap, start, end = text[end:token.start()], token.start(), token.end()
+        if token["url"] is None:  # a link target: it must be this link and nothing else
+            if token["inline"]:
+                # Without an open [ this is no link, but part of the URL or text before it.
+                for bracket in re.compile(r"\\.|[\[\]]").findall(text, counted, start):
+                    opened = max(0, opened + {"[": 1, "]": -1}.get(bracket, 0))
+                counted = end
+                if not opened: continue
+                opened -= 1
+            if token["rest"] is None and link in token.groups(): return True
+            continue
+        if not text.startswith(link, start): continue
+        run = gap[len(gap.rstrip("*_~")):]
+        before = text[max(start - len(run) - 2, 0):start - len(run)]
+        if re.search(r"""[A-Za-z0-9/=?&#%+@<]\Z|=["']\Z""", before): continue
+        # * _ ~ may be part of a URL, so they close markup only when the same run opened it right before the link.
+        closed = f"(?:{re.escape(run[::-1])})?"
+        if re.compile(rf"{closed}(?:\){ends}|\s)" if before.endswith("(") else closed + ends).match(text, start + len(link)): return True
     return False
 
 def pr_link_problem(worktree, flow_id, pr, tip, link):
