@@ -407,6 +407,24 @@ class CloudFixture(unittest.TestCase):
         return ("-c", f"import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import cloud_writer\n{code}\n"
                       "raise SystemExit(cloud_writer.main())")
 
+    def out_of_time(self, when="unfinished"):
+        """Return a runner whose clock passes the deadline at an event, however slow the machine is: once a fetched
+        transcript was "unfinished", or once the client that submits has "started"."""
+        return self.patched("import time, types\nfrom pathlib import Path\n"
+                            f"calls = Path({str(self.fake / 'calls.jsonl')!r})\n"
+                            "real, unfinished = cloud_writer.finished, []\n"
+                            "def finished(*args):\n"
+                            "    done = real(*args)\n"
+                            "    if not done: unfinished.append(True)\n"
+                            "    return done\n"
+                            "def started():\n"
+                            "    lines = calls.read_text().splitlines(True) if calls.exists() else []\n"
+                            "    return any(line.startswith('{\"kind\": \"cloud\"') and line.endswith('\\n') for line in lines)\n"
+                            f"late = {'started' if when == 'started' else 'lambda: unfinished'}\n"
+                            "cloud_writer.finished = finished\n"
+                            "cloud_writer.time = types.SimpleNamespace(\n"
+                            "    sleep=time.sleep, monotonic=lambda: time.monotonic() + (3600 if late() else 0))")
+
     def af(self, *args):
         return [sys.executable, str(ROOT / "lib/af.py"), *map(str, args)]
 
@@ -431,6 +449,22 @@ class CloudFixture(unittest.TestCase):
 
     def dispatch_command(self, role="writer", *extra, prompt="shared"):
         return self.af("dispatch", "--worktree", self.worktree, "--flow-id", FLOW, "--role", role, "--prompt", prompt, *extra)
+
+    def timed_out_dispatch_command(self, event):
+        """Return a dispatch command whose worker timeout passes once the file event exists, not after real time."""
+        code = ("import subprocess, sys\nfrom pathlib import Path\n"
+                f"sys.path.insert(0, {str(ROOT / 'lib')!r})\nimport af\n"
+                "real = subprocess.Popen.communicate\n"
+                "def communicate(self, input=None, timeout=None):\n"
+                "    if timeout != 3600: return real(self, input, timeout)\n"  # the default worker_timeout_minutes
+                "    while True:\n"
+                "        try: return real(self, input, 0.02)\n"
+                "        except subprocess.TimeoutExpired:\n"
+                f"            if Path({str(event)!r}).exists(): raise\n"
+                "            input = None\n"  # Popen refuses to be given it twice
+                "subprocess.Popen.communicate = communicate\n"
+                "raise SystemExit(af.main())")
+        return [sys.executable, "-c", code, *self.dispatch_command()[2:]]
 
     def dispatches(self):
         return json.loads((self.job.parents[2] / "flows" / f"{FLOW}.json").read_text()).get("dispatches", 0)
@@ -741,7 +775,7 @@ class CloudWriterTests(CloudFixture):
                 (self.fake / "calls.jsonl").unlink(missing_ok=True)
                 self.mode(submit=how)
                 self.assert_stop(status, 1, state="submitting", again="submission_unknown",
-                                 timeout=3 if how == "hang" else 60)
+                                 runner=self.out_of_time("started") if how == "hang" else (str(SCRIPT),))
 
     def test_a_task_that_mentions_limits_is_not_read_as_a_quota_stop(self):
         self.mode(submit="quota")
@@ -807,7 +841,7 @@ class CloudWriterTests(CloudFixture):
 
     def test_timeout_keeps_the_session_for_a_later_run(self):
         self.mode(fetch="running")
-        self.assert_stop("timeout", 1, timeout=3)
+        self.assert_stop("timeout", 1, runner=self.out_of_time())
         self.mode()
         self.assertEqual(self.run_cloud()["status"], "applied")
         self.assertEqual(len(self.calls()), 1)
@@ -2105,7 +2139,7 @@ class CloudWriterTests(CloudFixture):
     def test_a_job_with_excluded_paths_is_resumed_with_the_recorded_list(self):
         self.add_shots()
         self.mode(fetch="running")
-        first = self.assert_stop("timeout", 1, timeout=3, exclude=self.SHOTS)
+        first = self.assert_stop("timeout", 1, runner=self.out_of_time(), exclude=self.SHOTS)
         self.mode()
         before = self.fingerprint()
         for other in ((), ("shots/",), (*self.SHOTS, "docs/guide.txt")):
@@ -2120,7 +2154,7 @@ class CloudWriterTests(CloudFixture):
     def test_a_changed_excluded_list_in_the_record_never_applies(self):
         self.add_shots()
         self.mode(fetch="running")
-        self.run_cloud(timeout=3, exclude=self.SHOTS)
+        self.run_cloud(runner=self.out_of_time(), exclude=self.SHOTS)
         self.mode()
         before, original = self.fingerprint(), self.job.read_text()
         for status, lists in (("integrity_failed", ([], ["shots/"], ["docs/run.sh", "shots"], [*self.SHOTS, "docs/guide.txt"],
@@ -2141,7 +2175,7 @@ class CloudWriterTests(CloudFixture):
 
     def test_a_record_of_the_version_without_excluded_paths_is_resumed(self):
         self.mode(fetch="running")
-        self.run_cloud(timeout=3)
+        self.run_cloud(runner=self.out_of_time())
         record = self.record()
         record.pop("excluded")
         self.assertEqual(record["request"], hashlib.sha256(json.dumps(
@@ -2513,7 +2547,7 @@ class CloudWriterTests(CloudFixture):
 
     def test_a_submitted_job_resumes_with_a_refused_upload_directory(self):
         self.mode(fetch="running")
-        self.assertEqual(self.run_cloud(timeout=3)["status"], "timeout")
+        self.assertEqual(self.run_cloud(runner=self.out_of_time())["status"], "timeout")
         self.mode()
         for path in ("relative", str(self.home / ".claude-cloud/up")):
             with self.subTest(path=path):
@@ -2776,10 +2810,12 @@ class OneWriterTests(CloudFixture):
         self.assertEqual((self.dispatch().returncode, self.run_cloud()["status"]), (0, "applied"))
 
     def test_the_lock_is_released_after_a_local_writer_timed_out(self):
-        self.start_flow(WAITING_PI.replace("LOCK", repr(str(self.job.with_name("lock")))), worker_timeout_minutes=0.05)
-        writer = self.start(self.dispatch_command())
+        self.start_flow(WAITING_PI.replace("LOCK", repr(str(self.job.with_name("lock")))))
+        late = self.fake / "late"
+        writer = self.start(self.timed_out_dispatch_command(late))
         self.wait_for((self.fake / "started").exists, writer)
         self.assertEqual(self.handover()["status"], "busy")
+        late.touch()
         writer.communicate(timeout=60)
         self.assertEqual((writer.returncode, self.handover()["status"]), (124, "invalid_request"))
 
@@ -2892,8 +2928,9 @@ class OneWriterTests(CloudFixture):
                         "fake = Path(os.environ['HOME'], 'fake')\n"
                         "def stop(*_):\n    time.sleep(0.05)\n    (fake / 'graceful').touch()\n    sys.exit(0)\n"
                         "signal.signal(signal.SIGTERM, stop)\n(fake / 'pid').write_text(str(os.getpid()))\n"
-                        "time.sleep(60)\n", worker_timeout_minutes=0.05)
-        result = self.dispatch()
+                        "(fake / 'ready').touch()\ntime.sleep(60)\n")
+        result = subprocess.run(self.timed_out_dispatch_command(self.fake / "ready"), env=self.env,
+                                capture_output=True, text=True, timeout=120)
         self.assertEqual((result.returncode, (self.fake / "graceful").exists()), (124, True), result.stderr)
         self.assertFalse(self.running(int((self.fake / "pid").read_text())))
         self.assertEqual(self.handover()["status"], "invalid_request")  # not busy
@@ -3081,7 +3118,7 @@ class SegmentTests(CloudFixture):
 
     def test_a_run_interrupted_after_the_second_submission_resumes_that_session(self):
         self.second(fetch="running")
-        self.assertEqual(self.run_plan(timeout=6)["status"], "timeout")
+        self.assertEqual(self.run_plan(runner=self.out_of_time())["status"], "timeout")
         session = self.record()["session"]
         self.second()
         result = self.run_plan()
@@ -3530,7 +3567,7 @@ class SegmentTests(CloudFixture):
 
     def test_a_voided_job_never_fetches_its_late_result(self):
         self.second(fetch="running")
-        self.assertEqual(self.run_plan(timeout=6)["status"], "timeout")
+        self.assertEqual(self.run_plan(runner=self.out_of_time())["status"], "timeout")
         first = self.handover()
         self.assertEqual((first["status"], self.state()), ("handed_over", "void"), first)
         self.assertEqual(first["files"], ["src/a.txt", "src/new.txt"])

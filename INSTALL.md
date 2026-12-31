@@ -44,4 +44,4 @@ af doctor --repo .
 
 Config resolution is `--config`, `$AF_CONFIG`, the primary checkout's `af.config.json`, then `~/.config/af/af.config.json`. A file inside an `af/<flow-id>` worktree is never selected. `af state start` stores the resolved config path in the flow record.
 
-See [skills/af/SKILL.md](skills/af/SKILL.md) for the flow procedure and [README.md](README.md) for supported config fields and safety behavior. Run `bash tests/run.sh` for offline verification.
+See [skills/af/SKILL.md](skills/af/SKILL.md) for the flow procedure and [README.md](README.md) for supported config fields and safety behavior. Run `bash tests/run.sh` for offline verification; `scripts/ci.sh` is the entry the af gate uses and runs the same suite.

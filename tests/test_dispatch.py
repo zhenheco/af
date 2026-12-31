@@ -383,8 +383,9 @@ class DispatchCommandTests(unittest.TestCase):
                 self.assertEqual((result.returncode, self.dispatches() - before, self.pi_args_file.exists()),
                                  (2, 0, False) if refused else (0, 1, True), result.stderr)
                 if refused:
-                    self.assertIn(f"cloud_writer.py handover --worktree {self.worktree} --flow-id dispatch-001",
-                                  result.stderr)
+                    self.assertEqual(shlex.split(result.stderr.partition("Command: ")[2]),
+                                     ["python3", str(ROOT / "lib/cloud_writer.py"), "handover", "--worktree",
+                                      str(self.worktree.resolve()), "--flow-id", "dispatch-001"])
                 if name == "submitted":
                     review = self.run_af("dispatch", "--worktree", self.worktree, "--flow-id", "dispatch-001",
                                          "--role", "small_review", "--prompt", "x", "--writer-company", "OpenAI")
