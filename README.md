@@ -235,7 +235,7 @@ af dispatch --worktree "$AF_WORKTREE" --flow-id "$AF_FLOW_ID" \
 
 A native smoke observed a two-stage read-only handoff and wake; it does not establish the af/Claude/release chain. The offline tests cover the af dispatch handoff JSON only and do not execute this coordinator recipe.
 
-Run `bash tests/run.sh` for the offline suite.
+Run `bash tests/run.sh` for the offline suite; `scripts/ci.sh` is the entry the af gate uses and runs the same suite.
 
 ## Credits and license
 

@@ -213,7 +213,9 @@ def group_has_live_member(process_group):
         return True
     rows = [fields for fields in (line.split() for line in listing.splitlines()) if len(fields) == 2]
     # ps -A always lists at least itself; Apple ps can exit 0 with empty stdout when sysctl fails.
-    return not rows or any(fields[0] == str(process_group) and not fields[1].startswith("Z") for fields in rows)
+    # Zombies (state Z) and members trying to exit (flag E after the state, seen as "?E") are not live.
+    return not rows or any(group == str(process_group) and not stat.startswith("Z") and "E" not in stat[1:]
+                           for group, stat in rows)
 
 def quota_stop(exit_status, stderr, config, prompt):
     settings = config.get("quota_stop", {})
