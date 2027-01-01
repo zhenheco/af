@@ -20,14 +20,16 @@ import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 from config import load_recorded_config
 from dispatch import stop_group
 from related import FILES_PLACEHOLDER, quoted, select, split_files_command, unproven
 from loop import append_decision, decision_target, flow_head, has_reflection, log_decision
 from state import add_flow_args, edit_flow, evidence_directory, read_record, state_path
-from worktree import chosen_remote, common_dir, fetch_default_branch, flow_remotes, git, primary_checkout, remove_flow, repository_root
+from workflows import SAFE_EVENTS, workflow_events
+from worktree import (chosen_remote, commit_of, common_dir, fetch_branch, fetch_default_branch, flow_remotes, git, git_bytes,
+                      primary_checkout, remove_flow, repository_root)
 
 SECRET_PATTERNS = [
     ("private-key", re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----")),
@@ -894,7 +896,12 @@ def gh_json(worktree, *args):
 
 def required_checks(worktree, base, repo="{owner}/{repo}"):
     """Names GitHub auto-merge waits for on the base branch (protection plus rulesets); raises when unreadable."""
+    return base_branch_rules(worktree, base, repo)[0]
+
+def base_branch_rules(worktree, base, repo="{owner}/{repo}"):
+    """(required check names, the branch's SHA on GitHub or None, types of its rules); raises when the checks are unreadable."""
     if not base: raise RuntimeError("cannot read required checks: the pull request has no base branch")
+    base = quote(base)  # gh api would replace {owner}, {repo} and {branch} in it
     branch = gh_json(worktree, "api", f"repos/{repo}/branches/{base}")
     # The rules endpoint returns 30 rules per page; --slurp wraps all pages in one outer array.
     pages = gh_json(worktree, "api", f"repos/{repo}/rules/branches/{base}", "--paginate", "--slurp")
@@ -915,7 +922,7 @@ def required_checks(worktree, base, repo="{owner}/{repo}"):
         raise RuntimeError("cannot read required checks: unexpected response shape")
     protection = shaped(shaped(branch.get("protection"), dict, "protection")
                         .get("required_status_checks"), dict, "required_status_checks")
-    names = set()
+    names, kinds = set(), []
     legacy = shaped(protection.get("contexts"), list, "contexts")
     if not all(isinstance(name, str) for name in legacy):
         raise RuntimeError("cannot read required checks: unexpected contexts")
@@ -924,10 +931,62 @@ def required_checks(worktree, base, repo="{owner}/{repo}"):
         names.update(legacy, checks)
     for rule in (rule for page in pages for rule in page):
         if not isinstance(rule, dict): raise RuntimeError("cannot read required checks: unexpected rule")
+        kinds.append(rule.get("type"))
         if rule.get("type") == "required_status_checks":
             parameters = shaped(rule.get("parameters"), dict, "rule parameters")
             names.update(contexts(shaped(parameters.get("required_status_checks"), list, "rule checks"), "rule checks"))
-    return names
+    commit = branch.get("commit")
+    return names, commit.get("sha") if isinstance(commit, dict) else None, kinds
+
+# Rules that demand a check without naming it.
+UNNAMED_CHECK_RULES = ("workflows", "code_scanning", "code_quality")
+
+def workflow_triggers(worktree, remotes, base, tip):
+    """What the workflow files at the flow head, on the PR's base and on the default branch say about checks to come.
+
+    None when there is no file at all, else (what could not be fetched or read from Git or None, why a pull request or push may
+    start one or None, why none does, SHA of the fetched base or None)."""
+    def why(exc): return " ".join(str(exc).split())
+    remote, tips, failures, causes = chosen_remote(remotes), {}, [], []
+    try:
+        # GitHub runs pull_request_target from the default branch, whatever the base of the PR.
+        default, tracking = fetch_default_branch(remotes, remote)
+        tips[default] = commit_of(worktree, tracking)
+    except (RuntimeError, ValueError) as exc:
+        failures.append(f"cannot read the default branch: {why(exc)}")
+    if base not in tips:
+        try:
+            tips[base] = commit_of(worktree, fetch_branch(remotes, remote, base))
+        except (RuntimeError, ValueError) as exc:
+            failures.append(f"cannot read branch {base}: {why(exc)}")
+    sides = [("at the flow head", tip), *((f"on {name}", tips[name]) for name in sorted(tips, key=lambda name: name != base))]
+    events, found = set(), False
+    for side, sha in sides:
+        try:
+            entries = git_bytes(worktree, "ls-tree", "-r", "-z", sha, "--", ".github/workflows/").split(b"\0")[:-1]
+        except RuntimeError as exc:
+            failures.append(f"cannot read the workflow files {side}: {why(exc)}")
+            continue
+        for entry in entries:
+            found = True
+            details, _, path = entry.partition(b"\t")
+            name = f"{path.decode(errors='replace')} {side}"
+            try:
+                _, kind, blob = details.decode().split()
+                if kind == "commit": raise ValueError("it is a submodule")
+                # A symlink's blob is its target, which does not read as a workflow.
+                starts = workflow_events(git_bytes(worktree, "cat-file", "blob", blob))
+            except RuntimeError as exc:
+                failures.append(f"cannot read {name}: {why(exc)}")
+                continue
+            except ValueError as exc:
+                causes.append(f"{name}: cannot read its `on`: {why(exc)}")
+                continue
+            events.update(starts)
+            causes += [f"{name} starts on {event}" for event in starts if event not in SAFE_EVENTS]
+    if not found and not failures: return None
+    return (failures[0] if failures else None, causes[0] if causes else None,
+            f"every workflow file {', '.join(side for side, _ in sides)} starts only by: {', '.join(sorted(events))}", tips.get(base))
 
 PR_FIELDS = "id,number,url,state,headRefOid,baseRefName,statusCheckRollup"
 
@@ -935,6 +994,11 @@ def check_outcome(item):
     if "state" in item: return item["state"] or "unknown"
     if item.get("status") != "COMPLETED": return item.get("status") or "unknown"
     return item.get("conclusion") or "unknown"
+
+def checks_without_success(rollup):
+    """Every finished check that did not succeed, with its outcome; GitHub itself counts SKIPPED and NEUTRAL as passed."""
+    return [f"{check_name(item)} ({check_outcome(item)})" for item in rollup
+            if check_outcome(item) != "SUCCESS" and not classify_checks([item])[1]]
 
 def passed_checks(worktree, repo, names, pr, head):
     """Names of the listed and GitHub-required checks when all of them succeeded on this PR at head; else raises."""
@@ -1091,8 +1155,8 @@ def merge_flow(root, args):
         return {**result, "reasons": [*result["reasons"], "not merged: rerun af gate merge with --owner-approved "
                                       "after the owner approves"]}, OWNER_STATUS
 
-    def blocked(reason):
-        return {**result, "decision": "blocked", "reasons": [reason]}, 2
+    def blocked(*reasons):
+        return {**result, "decision": "blocked", "reasons": list(reasons)}, 2
     def changed(verify=False):
         """A blocked answer when what evaluate accepted no longer holds, or None."""
         problem = recheck(verify)
@@ -1107,7 +1171,8 @@ def merge_flow(root, args):
         return blocked(problem) if problem else None
 
     # A remote in either the primary checkout's or the flow worktree's config means the PR path.
-    if not flow_remotes(root, worktree):
+    remotes = flow_remotes(root, worktree)
+    if not remotes:
         return merge_locally(root, args, result, tip, changed)
     need_pr = "push the tested tip and open the PR first"
     view = run_gh(worktree, "pr", "view", f"af/{args.flow_id}", "--json", PR_FIELDS)
@@ -1133,14 +1198,23 @@ def merge_flow(root, args):
             return blocked(f"CI evidence changed before the merge: {exc}")
 
     failing, pending = classify_checks(rollup)
-    if failing: return blocked(f"CI is failing: {', '.join(failing)}")
+    payment = bool(result["owner_approval_paths"])
+    stops = [f"CI is failing: {', '.join(failing)}"] if failing else []
+    if payment and (listed := checks_without_success(rollup)):
+        stops.append(f"payment changes need every check to succeed: {', '.join(listed)}")
+    if stops: return blocked(*stops)
     if stop := unlinked(): return stop
     # An empty rollup with workflow files means CI may not have registered on the PR yet.
-    unregistered = not rollup and bool(git(worktree, "ls-tree", "-r", "--name-only", tip, "--",
-                                           ".github/workflows/").stdout.strip())
+    unregistered = None if rollup else workflow_triggers(worktree, remotes, pr.get("baseRefName"), tip)
+    no_checks = {}
     if pending or unregistered:
-        def waiting(reason):
-            return {**result, "merge": "waiting_for_ci", "reasons": [reason]}, 4
+        def waiting(reason, **extra):
+            return {**result, **extra, "merge": "waiting_for_ci", "reasons": [reason]}, 4
+        def waiting_payment(names):
+            # GitHub counts a skipped required check as passed, so auto-merge could merge without it.
+            return waiting(f"payment changes never use GitHub auto-merge; checks not finished: {', '.join(names)}; "
+                           "run af gate merge again when they are finished")
+        if payment and pending: return waiting_payment(pending)
         # The rollup does not say which app produced a check, so a pending twin could hide behind a required name.
         names = [check_name(item) for item in rollup]
         twins = sorted({name for name in pending if names.count(name) > 1})
@@ -1148,20 +1222,38 @@ def merge_flow(root, args):
             return waiting(f"the same check name appears more than once and one is pending: {', '.join(twins)}")
         # GitHub auto-merge waits for required checks only; any other pending check could be skipped.
         try:
-            required = required_checks(worktree, pr.get("baseRefName"))
+            required, github_sha, kinds = base_branch_rules(worktree, pr.get("baseRefName"))
         except RuntimeError as exc:
             return waiting(str(exc))
         unrequired = [name for name in pending if name not in required]
         if unrequired:
             return waiting(f"GitHub auto-merge would not wait for these non-required checks: {', '.join(unrequired)}")
+        failure, cause, manual, base_sha = unregistered or (None,) * 4
+        if failure and required:
+            return waiting(f"CI has not registered checks and the workflow files could not be read: {failure}",
+                           pr_checks={"expected": True, "why": failure})
         if unregistered and not required:
-            return waiting("CI has not registered checks and none are required")
-        if stop := changed(verify=True) or unlinked() or changed(): return stop
-        enabled = run_gh(worktree, "api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}",
-                         "-f", f"id={pr.get('id')}", "-f", f"oid={tip}")
-        if enabled.returncode:
-            return waiting(enabled.stderr.strip() or "could not enable auto-merge")
-        return {**result, "merge": "auto"}, 0
+            base, cause = pr["baseRefName"], failure or cause
+            # The fetched branch proves something only when it is the one GitHub merges into; origin can be a fork.
+            if not cause and github_sha != base_sha:
+                cause = f"{base} was fetched at {base_sha[:12]}, but GitHub does not report it at that commit"
+            if not cause and (rule := next((kind for kind in kinds if kind in UNNAMED_CHECK_RULES), None)):
+                cause = f"{base} has a rule of type {rule}, which can demand checks"
+            if not cause and not all(isinstance(kind, str) for kind in kinds):
+                cause = f"{base} has a rule with no readable type"
+            if not cause and "required_status_checks" in kinds:
+                cause = f"{base} has a rule of type required_status_checks, but no check name could be read from it"
+            if cause:
+                return waiting("CI has not registered checks and none are required", pr_checks={"expected": True, "why": cause})
+            no_checks = {"pr_checks": {"expected": False, "why": manual}}
+        elif payment: return waiting_payment(sorted(required))
+        else:
+            if stop := changed(verify=True) or unlinked() or changed(): return stop
+            enabled = run_gh(worktree, "api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}",
+                             "-f", f"id={pr.get('id')}", "-f", f"oid={tip}")
+            if enabled.returncode:
+                return waiting(enabled.stderr.strip() or "could not enable auto-merge")
+            return {**result, "merge": "auto"}, 0
     if stop := changed(verify=True) or unlinked() or changed(): return stop
     merged = run_gh(worktree, "pr", "merge", str(pr.get("number")), "--squash", "--match-head-commit", tip)
     if merged.returncode:
@@ -1173,8 +1265,8 @@ def merge_flow(root, args):
     except (ValueError, AttributeError):
         done = False
     if not done:
-        return {**result, "merge": "queued"}, 0
-    return {**result, "merge": "merged", "cleanup": clean_up(root, args.flow_id)}, 0
+        return {**result, **no_checks, "merge": "queued"}, 0
+    return {**result, **no_checks, "merge": "merged", "cleanup": clean_up(root, args.flow_id)}, 0
 
 def clean_up(root, flow_id, merged_tip=None):
     # The merge already happened: a refused or failed cleanup is reported, never raised, and `af cleanup --worktrees` retries it.

@@ -511,6 +511,7 @@ class GateCommandTests(unittest.TestCase):
                       "printf '%s\\n' \"$*\" >> \"$GH_LOG\"\n"
                       "case \"$1 $2\" in\n"
                       "  'pr view') out=$FAKE_GH_VIEW_OUT err=$FAKE_GH_VIEW_ERR code=${FAKE_GH_VIEW_EXIT:-0}\n"
+                      "    [ -z \"$FAKE_GH_VIEW_RUN\" ] || sh -c \"$FAKE_GH_VIEW_RUN\" >&2\n"
                       "    [ -z \"$FAKE_GH_VIEW_LATER\" ] || [ \"$(grep -c '^pr view' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_VIEW_LATER\n"
                       "    case \"$*\" in *' --json state') out=$FAKE_GH_STATE_OUT code=${FAKE_GH_STATE_EXIT:-0};;\n"
                       "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};;\n"
@@ -519,7 +520,8 @@ class GateCommandTests(unittest.TestCase):
                       "  'api graphql') out=$FAKE_GH_GRAPHQL_OUT err=$FAKE_GH_GRAPHQL_ERR code=${FAKE_GH_GRAPHQL_EXIT:-0};;\n"
                       "  'api repos/{owner}/{repo}/branches/'*|'api repos/o/r/branches/'*) out=$FAKE_GH_BRANCH_OUT err=$FAKE_GH_BRANCH_ERR code=${FAKE_GH_BRANCH_EXIT:-0}\n"
                       "    [ -z \"$FAKE_GH_BRANCH_LATER\" ] || [ \"$(grep -c '/branches/main$' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_BRANCH_LATER;;\n"
-                      "  'api repos/{owner}/{repo}/rules/branches/'*|'api repos/o/r/rules/branches/'*) out=$FAKE_GH_RULES_OUT err=$FAKE_GH_RULES_ERR code=${FAKE_GH_RULES_EXIT:-0};;\n"
+                      "  'api repos/{owner}/{repo}/rules/branches/'*|'api repos/o/r/rules/branches/'*) out=$FAKE_GH_RULES_OUT err=$FAKE_GH_RULES_ERR code=${FAKE_GH_RULES_EXIT:-0}\n"
+                      "    [ -z \"$FAKE_GH_RULES_RUN\" ] || sh -c \"$FAKE_GH_RULES_RUN\" >&2;;\n"
                       "  'pr merge') [ -z \"$FAKE_GH_MERGE_TOUCH\" ] || touch \"$FAKE_GH_MERGE_TOUCH\"\n"
                       "    out=$FAKE_GH_MERGE_OUT err=$FAKE_GH_MERGE_ERR code=${FAKE_GH_MERGE_EXIT:-0};;\n"
                       "  *) echo \"unexpected gh call: $*\" >&2; exit 99;;\n"
@@ -538,7 +540,9 @@ class GateCommandTests(unittest.TestCase):
         protection = {"enabled": bool(contexts), "required_status_checks": {
             "contexts": list(contexts), "checks": [{"context": name, "app_id": None} for name in contexts],
             "enforcement_level": "non_admins"}} if contexts else {"enabled": False}
-        self.env["FAKE_GH_BRANCH_OUT"] = json.dumps({"name": "main", "protection": protection})
+        fixture = self.base / "gh-fixture.git"
+        tip = git(fixture, "rev-parse", "refs/heads/main") if fixture.exists() else "0" * 40
+        self.env["FAKE_GH_BRANCH_OUT"] = json.dumps({"name": "main", "commit": {"sha": tip}, "protection": protection})
         # gh api --paginate --slurp wraps the pages in one outer array.
         self.env["FAKE_GH_RULES_OUT"] = json.dumps([
             [{"type": "required_status_checks",
@@ -2132,6 +2136,387 @@ exit $code
         self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), report)
         self.assertIn("CI evidence changed", report["reasons"][0])
         self.assertFalse([call for call in self.gh_calls() if call.startswith("pr merge")])
+
+    MANUAL = "name: Release\non:\n  workflow_dispatch:\njobs: {}\n"
+    ON_PR = "on: [pull_request]\njobs: {}\n"
+    NOT_REGISTERED = ["CI has not registered checks and none are required"]
+
+    def tip_workflows(self, worktree, flow_id, files):
+        """Commit exactly these workflow files on the flow branch and open the PR at the new, tested tip."""
+        self.commit_workflows(worktree, files)
+        self.run_full(worktree, flow_id)
+        tip = git(worktree, "rev-parse", "HEAD")
+        self.gh_pr(tip)
+        return tip
+
+    def commit_workflows(self, checkout, files):
+        folder = checkout / ".github" / "workflows"
+        shutil.rmtree(folder, ignore_errors=True)
+        for name, text in files.items():
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+        git(checkout, "add", "-A")
+        git(checkout, "commit", "-q", "--allow-empty", "-m", "workflows")
+
+    def push_workflows(self, files, branch="main"):
+        """The remote's branch gets exactly these workflow files; nothing in self.repo learns about it."""
+        other = self.base / "workflow-clone"
+        if not other.exists():
+            git(self.base, "clone", "-q", str(self.base / "gh-fixture.git"), str(other))
+            for key, value in (("user.email", "other@example.invalid"), ("user.name", "Other"),
+                               ("core.hooksPath", str(self.hooks))):
+                git(other, "config", key, value)
+        git(other, "checkout", "-q", "-B", branch, "origin/main")
+        self.commit_workflows(other, files)
+        git(other, "push", "-q", "-f", "origin", branch)
+        self.required_checks()
+        return git(other, "rev-parse", "HEAD")
+
+    def manual_flow(self, flow_id, head=None, base=None, path="docs/notes.md"):
+        """A flow with an open PR without checks; its tip and the remote's main have a manual-only workflow by default."""
+        worktree, _ = self.merge_flow(flow_id, path, full=False)
+        tip = self.tip_workflows(worktree, flow_id, {"release.yml": self.MANUAL} if head is None else head)
+        self.push_workflows({"release.yml": self.MANUAL} if base is None else base)
+        return worktree, tip
+
+    def assert_merged_without_checks(self, worktree, flow_id, tip, *extra):
+        self.gh_log.unlink(missing_ok=True)
+        result, report = self.gate_merge(worktree, flow_id, *extra)
+        self.assertEqual((result.returncode, report.get("merge")), (0, "merged"), (report, result.stderr))
+        self.assertIs(report["pr_checks"]["expected"], False)
+        self.assertEqual([call.split(" --")[0] for call in self.gh_calls()][:4], [
+            f"pr view af/{flow_id}", "api repos/{owner}/{repo}/branches/main",
+            "api repos/{owner}/{repo}/rules/branches/main", "pr merge 7"])
+        self.assertIn(f"pr merge 7 --squash --match-head-commit {tip}", self.gh_calls())
+        return report
+
+    def assert_waits_for_checks(self, worktree, flow_id, *why, extra=()):
+        self.gh_log.unlink(missing_ok=True)
+        result, report = self.gate_merge(worktree, flow_id, *extra)
+        self.assertEqual((result.returncode, report.get("merge"), report["reasons"]),
+                         (4, "waiting_for_ci", self.NOT_REGISTERED), (report, result.stderr))
+        self.assertIs(report["pr_checks"]["expected"], True)
+        for part in why: self.assertIn(part, report["pr_checks"]["why"])
+        self.assert_nothing_merged()
+
+    def test_merge_without_any_workflow_file_reports_no_pr_checks(self):
+        worktree, tip = self.merge_flow("wf-none")
+        result, report = self.gate_merge(worktree, "wf-none")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+        self.assertNotIn("pr_checks", report)
+        self.assertFalse([call for call in self.gh_calls() if call.startswith("api")])
+
+    def test_merge_goes_on_when_every_workflow_is_manual(self):
+        worktree, tip = self.manual_flow("wf-manual")
+        report = self.assert_merged_without_checks(worktree, "wf-manual", tip)
+        self.assertEqual(report["pr_checks"]["why"],
+                         "every workflow file at the flow head, on main starts only by: workflow_dispatch")
+        self.push_workflows({"a.yml": "on: [workflow_call, 'repository_dispatch']\n",
+                             "b.yaml": "on:\n  schedule:\n    - cron: '0 0 * * *'\n"})
+        report = self.assert_merged_without_checks(worktree, "wf-manual", tip)
+        self.assertTrue(report["pr_checks"]["why"].endswith(
+            ": repository_dispatch, schedule, workflow_call, workflow_dispatch"), report)
+        self.env["FAKE_GH_STATE_OUT"] = json.dumps({"state": "OPEN"})
+        report = self.gate_merge(worktree, "wf-manual")[1]
+        self.assertEqual((report["merge"], report["pr_checks"]["expected"]), ("queued", False))
+
+    def test_merge_of_a_manual_only_payment_change_needs_the_owner(self):
+        self.write_gate_config(owner_approval_paths=["payments/"])
+        worktree, tip = self.manual_flow("wf-manual-pay", path="payments/a.py")
+        result, report = self.gate_merge(worktree, "wf-manual-pay")
+        self.assertEqual((result.returncode, report["decision"]), (3, "owner"))
+        self.assertNotIn("pr_checks", report)
+        self.assertEqual(self.gh_calls(), [])
+        self.assert_merged_without_checks(worktree, "wf-manual-pay", tip, "--owner-approved")
+
+    def test_merge_waits_for_every_workflow_that_is_not_certainly_manual(self):
+        worktree, tip = self.manual_flow("wf-uncertain")
+        for label, text, why in (
+                ("pull request", self.ON_PR, "starts on pull_request"), ("push", "on: push\n", "starts on push"),
+                ("push to a branch", "on:\n  push:\n    branches: [main]\n", "starts on push"),
+                ("manual and push", "on: [workflow_dispatch, push]\n", "starts on push"),
+                ("workflow_run", "on:\n  workflow_run:\n    workflows: [x]\n", "starts on workflow_run"),
+                ("unknown", "on: brand_new\n", "starts on brand_new"),
+                ("unreadable", "on: {workflow_dispatch: }\n", "cannot read its `on`")):
+            with self.subTest(label):
+                self.push_workflows({"release.yml": self.MANUAL, "zz.yml": text})
+                self.assert_waits_for_checks(worktree, "wf-uncertain", ".github/workflows/zz.yml on main", why)
+        self.push_workflows({"release.yml": self.MANUAL, "README.md": "# Our workflows\n"})
+        self.assert_waits_for_checks(worktree, "wf-uncertain", "README.md", "cannot read its `on`")
+        self.push_workflows({"release.yml": self.MANUAL})
+        self.tip_workflows(worktree, "wf-uncertain", {"release.yml": self.MANUAL, "ci.yml": self.ON_PR})
+        self.assert_waits_for_checks(worktree, "wf-uncertain", ".github/workflows/ci.yml at the flow head", "pull_request")
+
+    def test_merge_reads_workflow_files_as_git_stores_them(self):
+        worktree, tip = self.manual_flow("wf-stored")
+        folder = worktree / ".github" / "workflows"
+        (folder / "link.yml").symlink_to("../../shared.yml")
+        (folder / os.fsdecode("caf\u00e9 x.yml".encode())).write_text(self.MANUAL)
+        git(worktree, "add", "-A")
+        git(worktree, "update-index", "--add", "--cacheinfo", f"160000,{tip},.github/workflows/module")
+        git(worktree, "commit", "-qm", "odd files")
+        (folder / "module").mkdir()
+        self.run_full(worktree, "wf-stored")
+        self.gh_pr(git(worktree, "rev-parse", "HEAD"))
+        self.assert_waits_for_checks(worktree, "wf-stored", "link.yml at the flow head", "cannot read its `on`")
+        (folder / "link.yml").unlink()
+        git(worktree, "commit", "-qam", "only the submodule")
+        self.run_full(worktree, "wf-stored")
+        self.gh_pr(git(worktree, "rev-parse", "HEAD"))
+        self.assert_waits_for_checks(worktree, "wf-stored", "module at the flow head", "cannot read its `on`")
+        # It has no blob to read, which is no failure of Git: required checks can still be waited for.
+        self.required_checks(contexts=["unit"])
+        result, report = self.gate_merge(worktree, "wf-stored")
+        self.assertEqual((result.returncode, report["merge"]), (0, "auto"), report)
+        self.assertNotIn("pr_checks", report)
+
+    def test_merge_waits_when_the_pr_removes_the_pull_request_workflow(self):
+        worktree, _ = self.manual_flow("wf-removed", head={}, base={"ci.yml": self.ON_PR})
+        self.assert_waits_for_checks(worktree, "wf-removed", "ci.yml on main", "pull_request")
+        self.tip_workflows(worktree, "wf-removed", {"release.yml": self.MANUAL})
+        self.assert_waits_for_checks(worktree, "wf-removed", "ci.yml on main", "pull_request")
+        self.tip_workflows(worktree, "wf-removed", {"ci.yml": self.MANUAL})
+        self.assert_waits_for_checks(worktree, "wf-removed", "ci.yml on main", "pull_request")
+
+    def test_merge_reads_the_default_branch_when_the_pr_has_another_base(self):
+        worktree, tip = self.manual_flow("wf-other-base")
+        dev = self.push_workflows({"release.yml": self.MANUAL}, branch="dev")
+        self.gh_pr(tip, baseRefName="dev")
+        answer = json.loads(self.env["FAKE_GH_BRANCH_OUT"])
+        self.env["FAKE_GH_BRANCH_OUT"] = json.dumps({**answer, "commit": {"sha": dev}})
+        result, report = self.gate_merge(worktree, "wf-other-base")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+        self.assertIn("at the flow head, on dev, on main", report["pr_checks"]["why"])
+        self.push_workflows({"target.yml": "on: pull_request_target\n"})
+        self.env["FAKE_GH_BRANCH_OUT"] = json.dumps({**answer, "commit": {"sha": dev}})
+        self.assert_waits_for_checks(worktree, "wf-other-base", "target.yml on main", "pull_request_target")
+
+    def test_merge_waits_when_the_base_branch_cannot_be_proven(self):
+        worktree, tip = self.manual_flow("wf-base")
+        self.gh_pr(tip, baseRefName="gone")
+        self.assert_waits_for_checks(worktree, "wf-base", "cannot read branch gone")
+        self.gh_pr(tip)
+        answer = json.loads(self.env["FAKE_GH_BRANCH_OUT"])
+        for label, commit in (("missing", {}), ("null", {"commit": None}), ("no sha", {"commit": {}}),
+                              ("not an object", {"commit": [1]}), ("different", {"commit": {"sha": "1" * 40}})):
+            with self.subTest(label):
+                del answer["commit"]
+                answer.update(commit)
+                self.env["FAKE_GH_BRANCH_OUT"] = json.dumps(answer)
+                answer.setdefault("commit", None)
+                self.assert_waits_for_checks(worktree, "wf-base", "main", "GitHub")
+
+    def test_merge_waits_for_an_unreadable_base_even_without_any_workflow_file(self):
+        worktree, tip = self.merge_flow("wf-base-none")
+        self.gh_pr(tip, baseRefName="gone")
+        self.assert_waits_for_checks(worktree, "wf-base-none", "cannot read branch gone")
+
+    def assert_waits_for_unreadable_workflows(self, worktree, flow_id, *why, extra=()):
+        """The same wait with a required check, which auto-merge would otherwise wait for, and without one."""
+        self.required_checks(contexts=["unit"])
+        self.gh_log.unlink(missing_ok=True)
+        result, report = self.gate_merge(worktree, flow_id, *extra)
+        self.assertEqual((result.returncode, report.get("merge")), (4, "waiting_for_ci"), (report, result.stderr))
+        self.assertIs(report["pr_checks"]["expected"], True)
+        for part in why: self.assertIn(part, report["pr_checks"]["why"])
+        self.assertEqual(report["reasons"], ["CI has not registered checks and the workflow files could not be read: "
+                                             + report["pr_checks"]["why"]])
+        self.assert_nothing_merged()
+        self.required_checks()
+        self.assert_waits_for_checks(worktree, flow_id, *why, extra=extra)
+
+    def test_merge_waits_for_an_unreadable_base_also_with_a_required_check(self):
+        worktree, tip = self.manual_flow("wf-gone", head={"ci.yml": self.ON_PR})
+        self.gh_pr(tip, baseRefName="gone")
+        self.assert_waits_for_unreadable_workflows(worktree, "wf-gone", "cannot read branch gone")
+        self.write_gate_config(owner_approval_paths=["payments/"])
+        worktree, tip = self.manual_flow("wf-gone-pay", path="payments/a.py")
+        self.gh_pr(tip, baseRefName="gone")
+        self.assert_waits_for_unreadable_workflows(worktree, "wf-gone-pay", "cannot read branch gone", extra=("--owner-approved",))
+
+    def test_merge_waits_for_an_unreadable_default_branch_also_with_a_required_check(self):
+        worktree, tip = self.manual_flow("wf-no-default")
+        fixture = shlex.quote(str(self.base / "gh-fixture.git"))
+        # Only after the decision, which reads the default branch too.
+        self.env["FAKE_GH_VIEW_RUN"] = f"git -C {fixture} symbolic-ref HEAD refs/heads/none"
+        for contexts in (["unit"], []):
+            git(self.base / "gh-fixture.git", "symbolic-ref", "HEAD", "refs/heads/main")
+            self.required_checks(contexts=contexts)
+            result, report = self.gate_merge(worktree, "wf-no-default")
+            self.assertEqual((result.returncode, report.get("merge")), (4, "waiting_for_ci"), (report, result.stderr))
+            self.assertIn("cannot read the default branch", report["pr_checks"]["why"])
+            self.assert_nothing_merged()
+
+    def test_merge_waits_for_a_missing_git_object_also_with_a_required_check(self):
+        worktree, tip = self.manual_flow("wf-lost")
+        remote = git(self.repo, "remote").split()[0]
+        # The pull_request file sorts first: a failure of Git counts more than a cause found before it.
+        for label, lost, why in (("blob", ".github/workflows/zz.yml", "zz.yml on main"),
+                                 ("tree", ".github/workflows", "cannot read the workflow files on main")):
+            with self.subTest(label):
+                sha = self.push_workflows({"ci.yml": self.ON_PR, "zz.yml": f"# {label}\n{self.MANUAL}"})
+                git(worktree, "fetch", "-q", remote, f"+refs/heads/main:refs/remotes/{remote}/main")
+                name = git(worktree, "rev-parse", f"{sha}:{lost}")
+                (self.repo / ".git" / "objects" / name[:2] / name[2:]).unlink()
+                self.assert_waits_for_unreadable_workflows(worktree, "wf-lost", why)
+
+    def test_merge_with_an_ordinary_cause_and_a_required_check_enables_auto_merge(self):
+        worktree, tip = self.manual_flow("wf-ordinary")
+        for label, text in (("pull request", self.ON_PR), ("unclear", "on: {push: }\n")):
+            with self.subTest(label):
+                self.push_workflows({"ci.yml": text})
+                self.required_checks(contexts=["unit"])
+                result, report = self.gate_merge(worktree, "wf-ordinary")
+                self.assertEqual((result.returncode, report["merge"]), (0, "auto"), report)
+                self.assertNotIn("pr_checks", report)
+
+    def test_merge_without_checks_waits_for_a_rule_it_cannot_name(self):
+        worktree, tip = self.manual_flow("wf-rules")
+        for rule, why in (({}, "no readable type"), ({"type": None}, "no readable type"), ({"type": ["x"]}, "no readable type"),
+                          ({"type": "required_status_checks"}, "rule of type required_status_checks"),
+                          ({"type": "required_status_checks", "parameters": {"required_status_checks": []}},
+                           "rule of type required_status_checks")):
+            with self.subTest(rule=rule):
+                self.env["FAKE_GH_RULES_OUT"] = json.dumps([[{"type": "deletion"}], [rule]])
+                self.assert_waits_for_checks(worktree, "wf-rules", why)
+        self.env["FAKE_GH_RULES_OUT"] = json.dumps([[{"type": "deletion"}]])
+        self.assert_merged_without_checks(worktree, "wf-rules", tip)
+
+    def test_merge_encodes_the_base_branch_in_both_endpoints(self):
+        worktree, tip = self.manual_flow("wf-braces")
+        sha = self.push_workflows({"release.yml": self.MANUAL}, branch="rel/x-{owner}#1%")
+        self.gh_pr(tip, baseRefName="rel/x-{owner}#1%")
+        self.env["FAKE_GH_BRANCH_OUT"] = json.dumps({"commit": {"sha": sha}, "protection": {}})
+        result, report = self.gate_merge(worktree, "wf-braces")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+        self.assertEqual([call for call in self.gh_calls() if call.startswith("api")], [
+            "api repos/{owner}/{repo}/branches/rel/x-%7Bowner%7D%231%25",
+            "api repos/{owner}/{repo}/rules/branches/rel/x-%7Bowner%7D%231%25 --paginate --slurp"])
+
+    def test_merge_of_a_manual_only_repository_still_follows_required_checks(self):
+        self.write_gate_config(owner_approval_paths=["payments/"])
+        worktree, tip = self.manual_flow("wf-required")
+        self.required_checks(contexts=["unit"])
+        result, report = self.gate_merge(worktree, "wf-required")
+        self.assertEqual((result.returncode, report["merge"]), (0, "auto"), report)
+        self.assertNotIn("pr_checks", report)
+        self.assertTrue(self.gh_calls()[-1].startswith("api graphql "))
+
+        self.env.update(FAKE_GH_BRANCH_EXIT="1", FAKE_GH_BRANCH_ERR="HTTP 403")
+        result, report = self.gate_merge(worktree, "wf-required")
+        self.assertEqual((result.returncode, report["merge"], report["reasons"]), (4, "waiting_for_ci", ["HTTP 403"]))
+        self.assertNotIn("pr_checks", report)
+        for name in ("FAKE_GH_BRANCH_EXIT", "FAKE_GH_BRANCH_ERR"): del self.env[name]
+
+        self.required_checks()
+        for kind in ("workflows", "code_scanning", "code_quality"):
+            with self.subTest(kind):
+                self.env["FAKE_GH_RULES_OUT"] = json.dumps([[{"type": "pull_request"}], [{"type": kind}]])
+                self.assert_waits_for_checks(worktree, "wf-required", f"rule of type {kind}")
+
+        self.commit_file(worktree, "wf-required", "payments/a.py")
+        self.run_full(worktree, "wf-required")
+        self.gh_pr(git(worktree, "rev-parse", "HEAD"))
+        self.required_checks(contexts=["unit"])
+        self.gh_log.unlink()
+        result, report = self.gate_merge(worktree, "wf-required", "--owner-approved")
+        self.assertEqual((result.returncode, report["merge"]), (4, "waiting_for_ci"), report)
+        self.assertIn("unit", report["reasons"][0])
+        self.assertIn("run af gate merge again", report["reasons"][0])
+        self.assertNotIn("pr_checks", report)
+        self.assert_nothing_merged()
+
+    def test_merge_of_a_manual_only_repository_blocks_when_the_head_moves_meanwhile(self):
+        worktree, tip = self.manual_flow("wf-moving")
+        self.env["FAKE_GH_RULES_RUN"] = f"git -C {shlex.quote(str(worktree))} commit -q --allow-empty -m moved"
+        result, report = self.gate_merge(worktree, "wf-moving")
+        self.assertEqual((result.returncode, report["decision"]), (2, "blocked"), report)
+        self.assertIn("moved after it was checked", report["reasons"][0])
+        self.assertNotIn("pr_checks", report)
+        self.assert_nothing_merged()
+
+    def pay_and_plain(self, flow_id, full=True):
+        """Two flows, one that changes payment code and one that does not: ((name, worktree, tip, options), ...)."""
+        pay, pay_tip = self.merge_flow(f"{flow_id}-pay", "payments/a.py", full=full)
+        plain, plain_tip = self.merge_flow(f"{flow_id}-plain", full=full)
+        return (f"{flow_id}-pay", pay, pay_tip), (f"{flow_id}-plain", plain, plain_tip)
+
+    def test_merge_of_a_payment_change_needs_every_finished_check_to_succeed(self):
+        self.write_gate_config(owner_approval_paths=["payments/"])
+        pay, plain = self.pay_and_plain("pay-skip")
+        ok = self.check_run("ok")
+        cases = {
+            "lint (SKIPPED), unit (NEUTRAL)": [ok, self.check_run("lint", conclusion="SKIPPED"),
+                                               self.check_run("unit", conclusion="NEUTRAL")],
+            "lint (unknown)": [ok, self.check_run("lint", conclusion="")],
+            "lint (BRAND_NEW)": [self.check_run("lint", conclusion="BRAND_NEW")],
+            "ok (SKIPPED)": [ok, self.check_run("ok", conclusion="SKIPPED")],
+            "legacy (unknown)": [{"__typename": "StatusContext", "context": "legacy", "state": ""}],
+            "legacy (ODD)": [ok, {"__typename": "StatusContext", "context": "legacy", "state": "ODD"}],
+        }
+        for listed, rollup in cases.items():
+            with self.subTest(listed):
+                self.gh_log.unlink(missing_ok=True)
+                self.gh_pr(pay[2], rollup)
+                self.assertEqual(self.gate_merge(pay[1], pay[0])[0].returncode, 3)
+                result, report = self.gate_merge(pay[1], pay[0], "--owner-approved")
+                self.assertEqual((result.returncode, report["decision"], report["reasons"]), (
+                    2, "blocked", [f"payment changes need every check to succeed: {listed}"]))
+                self.assertNotIn("pr_checks", report)
+                self.assert_nothing_merged()
+                self.gh_pr(plain[2], rollup)
+                result, report = self.gate_merge(plain[1], plain[0])
+                self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+        self.gh_pr(pay[2], [ok, {"__typename": "StatusContext", "context": "legacy", "state": "SUCCESS"}])
+        result, report = self.gate_merge(pay[1], pay[0], "--owner-approved")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+
+    def test_merge_with_a_failed_check_lists_every_outcome_of_a_payment_change(self):
+        self.write_gate_config(owner_approval_paths=["payments/"])
+        rollup = [self.check_run("unit", conclusion="FAILURE"), self.check_run("lint", conclusion="SKIPPED")]
+        extra = {"pay-fail-pay": ["payment changes need every check to succeed: unit (FAILURE), lint (SKIPPED)"],
+                 "pay-fail-plain": []}
+        for flow_id, worktree, tip in self.pay_and_plain("pay-fail"):
+            with self.subTest(flow_id):
+                self.gh_pr(tip, rollup)
+                result, report = self.gate_merge(worktree, flow_id, "--owner-approved")
+                self.assertEqual((result.returncode, report["decision"], report["reasons"]),
+                                 (2, "blocked", ["CI is failing: unit", *extra[flow_id]]))
+        self.assert_nothing_merged()
+
+    def test_merge_of_a_payment_change_never_enables_auto_merge_while_checks_run(self):
+        self.write_gate_config(owner_approval_paths=["payments/"])
+        pay, plain = self.pay_and_plain("pay-pending")
+        running = [self.check_run("ok"), self.check_run("unit", "IN_PROGRESS", ""),
+                   {"__typename": "StatusContext", "context": "legacy", "state": "PENDING"}]
+        self.required_checks(contexts=["unit", "legacy"])
+        self.gh_pr(pay[2], running)
+        result, report = self.gate_merge(pay[1], pay[0], "--owner-approved")
+        self.assertEqual((result.returncode, report["merge"]), (4, "waiting_for_ci"), report)
+        self.assertIn("unit, legacy", report["reasons"][0])
+        self.assertIn("run af gate merge again", report["reasons"][0])
+        self.assertNotIn("pr_checks", report)
+        self.gh_pr(pay[2], [*running, self.check_run("lint", conclusion="SKIPPED")])
+        result, report = self.gate_merge(pay[1], pay[0], "--owner-approved")
+        self.assertEqual((result.returncode, report["reasons"]),
+                         (2, ["payment changes need every check to succeed: lint (SKIPPED)"]))
+        self.assert_nothing_merged()
+        self.gh_pr(plain[2], running)
+        result, report = self.gate_merge(plain[1], plain[0])
+        self.assertEqual((result.returncode, report["merge"]), (0, "auto"), report)
+
+    def test_merge_of_a_payment_change_with_ci_tests_refuses_an_unlisted_skipped_check(self):
+        self.write_gate_config(ci_evidence=self.CI, owner_approval_paths=["payments/"])
+        for flow_id, worktree, tip in self.pay_and_plain("pay-ci", full=False):
+            with self.subTest(flow_id):
+                self.ci_pr(tip, [self.check_run(), self.check_run("lint", conclusion="SKIPPED")])
+                result, report = self.gate_merge(worktree, flow_id, "--owner-approved", tests="ci")
+                if flow_id.endswith("plain"):
+                    self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+                else:
+                    self.assertEqual((result.returncode, report["reasons"]),
+                                     (2, ["payment changes need every check to succeed: lint (SKIPPED)"]))
+                    self.assert_nothing_merged()
 
     def test_ci_tests_change_neither_reviews_nor_owner_approval(self):
         self.write_gate_config(ci_evidence=self.CI, owner_approval_paths=["payments/"], high_risk_paths=["auth/"])

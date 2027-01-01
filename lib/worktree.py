@@ -108,10 +108,14 @@ def fetch_default_branch(remotes, remote):
     found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$",
                       network_git(remotes[remote], remote, "ls-remote", "--symref", remote, "HEAD"), re.M)
     if not found: raise RuntimeError(f"{remote} does not report a default branch")
-    default, tracking = found[1], f"refs/remotes/{remote}/{found[1]}"
+    return found[1], fetch_branch(remotes, remote, found[1])
+
+def fetch_branch(remotes, remote, branch):
+    """Fetch one branch of the remote and return its tracking ref."""
+    tracking = f"refs/remotes/{remote}/{branch}"
     # --refmap= : a configured mirror refspec would otherwise also move local branches.
-    network_git(remotes[remote], remote, "fetch", "--no-tags", "--refmap=", remote, f"+refs/heads/{default}:{tracking}")
-    return default, tracking
+    network_git(remotes[remote], remote, "fetch", "--no-tags", "--refmap=", remote, f"+refs/heads/{branch}:{tracking}")
+    return tracking
 
 def commit_of(repo, rev):
     """The full SHA of a commit, or "" when rev names none."""
