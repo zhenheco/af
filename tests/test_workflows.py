@@ -1,8 +1,11 @@
 """Table tests of the reader that says which events start a workflow file."""
 
+import contextlib
 from pathlib import Path
+import signal
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
@@ -115,6 +118,76 @@ class WorkflowEventTests(unittest.TestCase):
                 self.events(f"on:\n  workflow_dispatch:\n    inputs:\n      a:\n        {opened}\n{closed}\n  push:\n{JOBS}")
         with self.assertRaises(ValueError):
             self.events(f"on:\n  workflow_dispatch: \"x\nenv: \"\n  push:\n{JOBS}")
+
+    def hostile_lines(self, size):
+        """(label, what follows `on:`) with one line of about size characters that makes some expression backtrack."""
+        gap, many = " " * size, lambda text: text * (size // len(text))
+        settings = {
+            "plain, blanks": f"hello{gap}world", "plain, many blank runs": many("a  ") + "b", "plain, blanks at the end": f"a{gap}",
+            "plain key, blanks": f"a{gap}: x: y", "plain key, blanks, long value": f"a{gap[1:size // 2]}: {many('b ')[size // 2:]}: c",
+            "plain value, blanks": f"a: b{gap}c: d", "plain, colons": "a" + many(":b") + ": ", "plain, blanks and colons": many("a :b") + ": x: y",
+            "plain, hashes": many("a#") + ": x: y", "comment, blanks": f"a: |{gap}x", "comment, hashes": "a: 'b'" + many(" #") + '"',
+            "double quoted, open": '"' + many("a"), "double quoted, escapes": '"' + many('\\"'), "double quoted, text after": '"' + many("a ") + '" x',
+            "single quoted, pairs": "'" + many("''") + "x", "single quoted, text after": "'" + many("''") + "' x",
+            "quoted key, blanks": f"'a'{gap}x", "quoted key, open value": "'a': \"" + many("\\\\"),
+            "flow items": "a: [" + many("b, ") + "{", "flow items, empty": "a: [" + many(",") + "x\"",
+            "flow items, blanks": f"a: [b{gap},{gap}'c'{gap}x]", "flow items, quoted": "a: [" + many("'b' ,") + "' ]",
+            "flow items, text after": "a: [" + many("b ,") + "] x", "flow mapping, blanks": f"a: {{{gap}x",
+            "dashes": many("- ") + "x: y: z", "dashes only": many("- "), "dashes, blanks": f"- -{gap}- -{gap}?", "dashes in a word": many("-") + " x: y: z",
+            "block scalar": "a: |" + many("1") + "x", "indentation": f"{gap}?",
+        }
+        cases = [(label, f"\n  push:\n    {line}") for label, line in settings.items()]
+        name = "a" * size
+        return cases + [
+            ("one event", f" {name}?"), ("one event, blanks", f"{gap}push{gap}x"), ("only blanks", f"{gap}?"),
+            ("flow list", " [" + many("a, ") + "?]"), ("flow list, blanks", f"{gap}[{gap}a{gap},{gap}b{gap}?"),
+            ("flow list, text after", " [" + many("a,") + f"a]{gap}x"), ("list item", f"\n  - {name}?"),
+            ("list item, blanks", f"\n  -{gap}push{gap}x"), ("event key", f"\n  {name}?"), ("event key, quoted", f"\n  '{name}"),
+            ("event key, blanks", f"\n  push:{gap}x{gap}y: z"), ("top line", f" push\nname:{gap}x\nenv{gap}:"),
+            ("marker", f" push\n---{gap}x")]
+
+    @contextlib.contextmanager
+    def within(self, seconds):
+        """Fail as soon as the time is over: an expression that is not linear could run for hours."""
+        def stop(*_): self.fail(f"not finished after {seconds} seconds")
+        previous = signal.signal(signal.SIGALRM, stop)
+        signal.alarm(seconds)
+        try:
+            yield
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def test_no_expression_needs_more_than_linear_time(self):
+        """Without the limit, so that every expression sees the whole line."""
+        import workflows
+        with mock.patch.object(workflows, "MAX_LINE", 10 ** 9, create=True):
+            for label, text in self.hostile_lines(300_000):
+                with self.subTest(label), self.within(5), contextlib.suppress(ValueError): self.events(f"on:{text}\n")
+
+    def test_refuses_a_longer_line_only_where_expressions_read_it(self):
+        from workflows import MAX_LINE
+        for label, text in self.hostile_lines(300_000):
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "longer than"): self.events(f"on:{text}\n")
+        for label, start, end in (("in `on`", "on:\n  push:\n", "    a: "), ("inline", "", "on: push # "),
+                                  ("top-level key", "on: push\n", "name: "), ("marker", "", "--- # ")):
+            with self.subTest(label):
+                line = end + "x" * (MAX_LINE - len(end))
+                rest = "" if "on:" in start + end else "\non: push"
+                self.assertEqual(self.events(f"{start}{line}{rest}\n"), ["push"])
+                with self.assertRaisesRegex(ValueError, "longer than"): self.events(f"{start}{line}x{rest}\n")
+        long = "x" * 300_000
+        self.assertEqual(self.events(f"# {long}\non:\n  # {long}\n  push:\n{JOBS}          {long}\n"), ["push"])
+
+    def test_many_lines_just_below_the_limit_are_read_in_linear_time(self):
+        from workflows import MAX_LINE
+        gap = " " * (MAX_LINE - 40)
+        for label, line in (("blanks", f"hello{gap}world"), ("blanks before a colon", f"a{gap}: b"), ("value", f"a: b{gap}c"),
+                            ("quotes", "'" + "''" * (len(gap) // 2) + "'"), ("list", "a: [" + "b ," * (len(gap) // 3) + "]"),
+                            ("dashes", "- " * (len(gap) // 2) + "x")):
+            with self.subTest(label), self.within(10):
+                text = "on:\n  push:\n" + f"    {line}\n" * (4_000_000 // MAX_LINE)
+                self.assertEqual(self.events(text), ["push"])
 
     def test_only_events_that_no_pull_request_or_push_starts_are_safe(self):
         from workflows import SAFE_EVENTS

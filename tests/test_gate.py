@@ -511,6 +511,7 @@ class GateCommandTests(unittest.TestCase):
                       "printf '%s\\n' \"$*\" >> \"$GH_LOG\"\n"
                       "case \"$1 $2\" in\n"
                       "  'pr view') out=$FAKE_GH_VIEW_OUT err=$FAKE_GH_VIEW_ERR code=${FAKE_GH_VIEW_EXIT:-0}\n"
+                      "    [ -z \"$FAKE_GH_VIEW_RUN\" ] || sh -c \"$FAKE_GH_VIEW_RUN\" >&2\n"
                       "    [ -z \"$FAKE_GH_VIEW_LATER\" ] || [ \"$(grep -c '^pr view' \"$GH_LOG\")\" -lt 2 ] || out=$FAKE_GH_VIEW_LATER\n"
                       "    case \"$*\" in *' --json state') out=$FAKE_GH_STATE_OUT code=${FAKE_GH_STATE_EXIT:-0};;\n"
                       "      *' --json state,headRefOid') out=${FAKE_GH_PROOF_OUT-$FAKE_GH_VIEW_OUT};;\n"
@@ -2263,6 +2264,11 @@ exit $code
         self.run_full(worktree, "wf-stored")
         self.gh_pr(git(worktree, "rev-parse", "HEAD"))
         self.assert_waits_for_checks(worktree, "wf-stored", "module at the flow head", "cannot read its `on`")
+        # It has no blob to read, which is no failure of Git: required checks can still be waited for.
+        self.required_checks(contexts=["unit"])
+        result, report = self.gate_merge(worktree, "wf-stored")
+        self.assertEqual((result.returncode, report["merge"]), (0, "auto"), report)
+        self.assertNotIn("pr_checks", report)
 
     def test_merge_waits_when_the_pr_removes_the_pull_request_workflow(self):
         worktree, _ = self.manual_flow("wf-removed", head={}, base={"ci.yml": self.ON_PR})
@@ -2304,6 +2310,88 @@ exit $code
         worktree, tip = self.merge_flow("wf-base-none")
         self.gh_pr(tip, baseRefName="gone")
         self.assert_waits_for_checks(worktree, "wf-base-none", "cannot read branch gone")
+
+    def assert_waits_for_unreadable_workflows(self, worktree, flow_id, *why, extra=()):
+        """The same wait with a required check, which auto-merge would otherwise wait for, and without one."""
+        self.required_checks(contexts=["unit"])
+        self.gh_log.unlink(missing_ok=True)
+        result, report = self.gate_merge(worktree, flow_id, *extra)
+        self.assertEqual((result.returncode, report.get("merge")), (4, "waiting_for_ci"), (report, result.stderr))
+        self.assertIs(report["pr_checks"]["expected"], True)
+        for part in why: self.assertIn(part, report["pr_checks"]["why"])
+        self.assertEqual(report["reasons"], ["CI has not registered checks and the workflow files could not be read: "
+                                             + report["pr_checks"]["why"]])
+        self.assert_nothing_merged()
+        self.required_checks()
+        self.assert_waits_for_checks(worktree, flow_id, *why, extra=extra)
+
+    def test_merge_waits_for_an_unreadable_base_also_with_a_required_check(self):
+        worktree, tip = self.manual_flow("wf-gone", head={"ci.yml": self.ON_PR})
+        self.gh_pr(tip, baseRefName="gone")
+        self.assert_waits_for_unreadable_workflows(worktree, "wf-gone", "cannot read branch gone")
+        self.write_gate_config(owner_approval_paths=["payments/"])
+        worktree, tip = self.manual_flow("wf-gone-pay", path="payments/a.py")
+        self.gh_pr(tip, baseRefName="gone")
+        self.assert_waits_for_unreadable_workflows(worktree, "wf-gone-pay", "cannot read branch gone", extra=("--owner-approved",))
+
+    def test_merge_waits_for_an_unreadable_default_branch_also_with_a_required_check(self):
+        worktree, tip = self.manual_flow("wf-no-default")
+        fixture = shlex.quote(str(self.base / "gh-fixture.git"))
+        # Only after the decision, which reads the default branch too.
+        self.env["FAKE_GH_VIEW_RUN"] = f"git -C {fixture} symbolic-ref HEAD refs/heads/none"
+        for contexts in (["unit"], []):
+            git(self.base / "gh-fixture.git", "symbolic-ref", "HEAD", "refs/heads/main")
+            self.required_checks(contexts=contexts)
+            result, report = self.gate_merge(worktree, "wf-no-default")
+            self.assertEqual((result.returncode, report.get("merge")), (4, "waiting_for_ci"), (report, result.stderr))
+            self.assertIn("cannot read the default branch", report["pr_checks"]["why"])
+            self.assert_nothing_merged()
+
+    def test_merge_waits_for_a_missing_git_object_also_with_a_required_check(self):
+        worktree, tip = self.manual_flow("wf-lost")
+        remote = git(self.repo, "remote").split()[0]
+        # The pull_request file sorts first: a failure of Git counts more than a cause found before it.
+        for label, lost, why in (("blob", ".github/workflows/zz.yml", "zz.yml on main"),
+                                 ("tree", ".github/workflows", "cannot read the workflow files on main")):
+            with self.subTest(label):
+                sha = self.push_workflows({"ci.yml": self.ON_PR, "zz.yml": f"# {label}\n{self.MANUAL}"})
+                git(worktree, "fetch", "-q", remote, f"+refs/heads/main:refs/remotes/{remote}/main")
+                name = git(worktree, "rev-parse", f"{sha}:{lost}")
+                (self.repo / ".git" / "objects" / name[:2] / name[2:]).unlink()
+                self.assert_waits_for_unreadable_workflows(worktree, "wf-lost", why)
+
+    def test_merge_with_an_ordinary_cause_and_a_required_check_enables_auto_merge(self):
+        worktree, tip = self.manual_flow("wf-ordinary")
+        for label, text in (("pull request", self.ON_PR), ("unclear", "on: {push: }\n")):
+            with self.subTest(label):
+                self.push_workflows({"ci.yml": text})
+                self.required_checks(contexts=["unit"])
+                result, report = self.gate_merge(worktree, "wf-ordinary")
+                self.assertEqual((result.returncode, report["merge"]), (0, "auto"), report)
+                self.assertNotIn("pr_checks", report)
+
+    def test_merge_without_checks_waits_for_a_rule_it_cannot_name(self):
+        worktree, tip = self.manual_flow("wf-rules")
+        for rule, why in (({}, "no readable type"), ({"type": None}, "no readable type"), ({"type": ["x"]}, "no readable type"),
+                          ({"type": "required_status_checks"}, "rule of type required_status_checks"),
+                          ({"type": "required_status_checks", "parameters": {"required_status_checks": []}},
+                           "rule of type required_status_checks")):
+            with self.subTest(rule=rule):
+                self.env["FAKE_GH_RULES_OUT"] = json.dumps([[{"type": "deletion"}], [rule]])
+                self.assert_waits_for_checks(worktree, "wf-rules", why)
+        self.env["FAKE_GH_RULES_OUT"] = json.dumps([[{"type": "deletion"}]])
+        self.assert_merged_without_checks(worktree, "wf-rules", tip)
+
+    def test_merge_encodes_the_base_branch_in_both_endpoints(self):
+        worktree, tip = self.manual_flow("wf-braces")
+        sha = self.push_workflows({"release.yml": self.MANUAL}, branch="rel/x-{owner}#1%")
+        self.gh_pr(tip, baseRefName="rel/x-{owner}#1%")
+        self.env["FAKE_GH_BRANCH_OUT"] = json.dumps({"commit": {"sha": sha}, "protection": {}})
+        result, report = self.gate_merge(worktree, "wf-braces")
+        self.assertEqual((result.returncode, report["merge"]), (0, "merged"), report)
+        self.assertEqual([call for call in self.gh_calls() if call.startswith("api")], [
+            "api repos/{owner}/{repo}/branches/rel/x-%7Bowner%7D%231%25",
+            "api repos/{owner}/{repo}/rules/branches/rel/x-%7Bowner%7D%231%25 --paginate --slurp"])
 
     def test_merge_of_a_manual_only_repository_still_follows_required_checks(self):
         self.write_gate_config(owner_approval_paths=["payments/"])

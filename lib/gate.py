@@ -20,7 +20,7 @@ import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 from config import load_recorded_config
 from dispatch import stop_group
@@ -901,6 +901,7 @@ def required_checks(worktree, base, repo="{owner}/{repo}"):
 def base_branch_rules(worktree, base, repo="{owner}/{repo}"):
     """(required check names, the branch's SHA on GitHub or None, types of its rules); raises when the checks are unreadable."""
     if not base: raise RuntimeError("cannot read required checks: the pull request has no base branch")
+    base = quote(base)  # gh api would replace {owner}, {repo} and {branch} in it
     branch = gh_json(worktree, "api", f"repos/{repo}/branches/{base}")
     # The rules endpoint returns 30 rules per page; --slurp wraps all pages in one outer array.
     pages = gh_json(worktree, "api", f"repos/{repo}/rules/branches/{base}", "--paginate", "--slurp")
@@ -943,43 +944,48 @@ UNNAMED_CHECK_RULES = ("workflows", "code_scanning", "code_quality")
 def workflow_triggers(worktree, remotes, base, tip):
     """What the workflow files at the flow head, on the PR's base and on the default branch say about checks to come.
 
-    None when there is no file at all, else (why a pull request or push may start one or None, why none does, SHA of the fetched
-    base or None). A branch that cannot be read counts as one that may start checks."""
+    None when there is no file at all, else (what could not be fetched or read from Git or None, why a pull request or push may
+    start one or None, why none does, SHA of the fetched base or None)."""
     def why(exc): return " ".join(str(exc).split())
-    remote, tips, causes = chosen_remote(remotes), {}, []
+    remote, tips, failures, causes = chosen_remote(remotes), {}, [], []
     try:
         # GitHub runs pull_request_target from the default branch, whatever the base of the PR.
         default, tracking = fetch_default_branch(remotes, remote)
         tips[default] = commit_of(worktree, tracking)
     except (RuntimeError, ValueError) as exc:
-        causes.append(f"cannot read the default branch: {why(exc)}")
+        failures.append(f"cannot read the default branch: {why(exc)}")
     if base not in tips:
         try:
             tips[base] = commit_of(worktree, fetch_branch(remotes, remote, base))
         except (RuntimeError, ValueError) as exc:
-            causes.append(f"cannot read branch {base}: {why(exc)}")
+            failures.append(f"cannot read branch {base}: {why(exc)}")
     sides = [("at the flow head", tip), *((f"on {name}", tips[name]) for name in sorted(tips, key=lambda name: name != base))]
     events, found = set(), False
     for side, sha in sides:
         try:
             entries = git_bytes(worktree, "ls-tree", "-r", "-z", sha, "--", ".github/workflows/").split(b"\0")[:-1]
         except RuntimeError as exc:
-            causes.append(f"cannot read the workflow files {side}: {why(exc)}")
+            failures.append(f"cannot read the workflow files {side}: {why(exc)}")
             continue
         for entry in entries:
             found = True
             details, _, path = entry.partition(b"\t")
             name = f"{path.decode(errors='replace')} {side}"
             try:
-                # A submodule has no blob and a symlink's blob is its target, so neither reads as a workflow.
-                starts = workflow_events(git_bytes(worktree, "cat-file", "blob", details.split()[2].decode()))
-            except (RuntimeError, ValueError) as exc:
+                _, kind, blob = details.decode().split()
+                if kind == "commit": raise ValueError("it is a submodule")
+                # A symlink's blob is its target, which does not read as a workflow.
+                starts = workflow_events(git_bytes(worktree, "cat-file", "blob", blob))
+            except RuntimeError as exc:
+                failures.append(f"cannot read {name}: {why(exc)}")
+                continue
+            except ValueError as exc:
                 causes.append(f"{name}: cannot read its `on`: {why(exc)}")
                 continue
             events.update(starts)
             causes += [f"{name} starts on {event}" for event in starts if event not in SAFE_EVENTS]
-    if not found and not causes: return None
-    return (causes[0] if causes else None,
+    if not found and not failures: return None
+    return (failures[0] if failures else None, causes[0] if causes else None,
             f"every workflow file {', '.join(side for side, _ in sides)} starts only by: {', '.join(sorted(events))}", tips.get(base))
 
 PR_FIELDS = "id,number,url,state,headRefOid,baseRefName,statusCheckRollup"
@@ -1222,14 +1228,21 @@ def merge_flow(root, args):
         unrequired = [name for name in pending if name not in required]
         if unrequired:
             return waiting(f"GitHub auto-merge would not wait for these non-required checks: {', '.join(unrequired)}")
+        failure, cause, manual, base_sha = unregistered or (None,) * 4
+        if failure and required:
+            return waiting(f"CI has not registered checks and the workflow files could not be read: {failure}",
+                           pr_checks={"expected": True, "why": failure})
         if unregistered and not required:
-            cause, manual, base_sha = unregistered
-            base = pr["baseRefName"]
+            base, cause = pr["baseRefName"], failure or cause
             # The fetched branch proves something only when it is the one GitHub merges into; origin can be a fork.
             if not cause and github_sha != base_sha:
                 cause = f"{base} was fetched at {base_sha[:12]}, but GitHub does not report it at that commit"
             if not cause and (rule := next((kind for kind in kinds if kind in UNNAMED_CHECK_RULES), None)):
                 cause = f"{base} has a rule of type {rule}, which can demand checks"
+            if not cause and not all(isinstance(kind, str) for kind in kinds):
+                cause = f"{base} has a rule with no readable type"
+            if not cause and "required_status_checks" in kinds:
+                cause = f"{base} has a rule of type required_status_checks, but no check name could be read from it"
             if cause:
                 return waiting("CI has not registered checks and none are required", pr_checks={"expected": True, "why": cause})
             no_checks = {"pr_checks": {"expected": False, "why": manual}}

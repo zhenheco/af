@@ -16,12 +16,14 @@ ONE_EVENT = re.compile(rf" +({EVENT}){COMMENT}")
 FLOW_LIST = re.compile(rf" +\[ *({EVENT} *(?:, *{EVENT} *)*)\]{COMMENT}")
 LIST_ITEM = re.compile(rf"( *)- +({EVENT}){COMMENT}")
 EVENT_KEY = re.compile(rf"( *)({EVENT}):(?: .*)?")
-BLANK = re.compile(r" *(?:#.*)?")
+# A longer line is refused before an expression reads it; lines that none reads (comments, text below other keys) may be longer.
+MAX_LINE = 2000
 
 # An event's own settings are skipped, but only lines that cannot leave a quote or bracket open: YAML lets such a value run
 # on over lines at column 0, and the real `on` with it. Other text is refused, also in a block scalar.
 QUOTED = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')"""
-PLAIN = r"""(?:[^\s"'\[\]{}&*!|>%@`?#,:-]|-(?=\S))(?:(?!:(?: |$)| #).)*"""
+# A plain value never ends in a blank: the blanks after it belong to what follows, or both would try each of them.
+PLAIN = r"""(?:[^\s"'\[\]{}&*!|>%@`?#,:-]|-(?=\S))(?: *(?!(?<= )#|:(?: |$))[^ ])*"""
 FLOW_ITEM = rf""" *(?:{QUOTED} *|[^\s\[\]{{}},"'#][^\[\]{{}},"'#]*)?"""
 VALUE = rf"(?:{QUOTED}|{PLAIN}|\[{FLOW_ITEM}(?:,{FLOW_ITEM})*\]|\{{ *\}}|[|>][0-9+-]*)"
 SETTING = re.compile(rf" *(?:- +)*(?:-|(?:{QUOTED}|{PLAIN}) *:(?: +{VALUE})?|{VALUE}){COMMENT}")
@@ -34,7 +36,9 @@ def workflow_events(data):
     section, seen, marker, value = None, set(), False, None
     lines = []  # what follows `on:` up to the next top-level key
     for line in text.split("\n"):
-        if BLANK.fullmatch(line): continue
+        if line.lstrip(" ")[:1] in ("", "#"): continue
+        if len(line) > MAX_LINE and (section == "on" or not line.startswith(" ")):
+            raise ValueError(f"line longer than {MAX_LINE} characters")
         if line.startswith(" ") or line.startswith("- "):
             # An indented first line could be the real root, and everything at column 0 something else.
             if section is None or (section != "on" and line[0] == "-"): raise ValueError("unexpected line outside a key")
